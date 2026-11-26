@@ -4,13 +4,13 @@
 > **Native SSH terminal, SFTP remote file workspace, and direct Agent ops suite for DeepSeek Harness.**
 
 [![DSH Verified](https://img.shields.io/badge/DSH-0.2.2--rc.5_Verified-brightgreen.svg)](#installation--setup--安装与配置)
-[![Test Coverage](https://img.shields.io/badge/tests-103%2F103%20passed%20(1593%20tests)-blue.svg)](#build--verification--构建与验证)
+[![Test Coverage](https://img.shields.io/badge/tests-105%2F105%20passed%20(1603%20tests)-blue.svg)](#build--verification--构建与验证)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![GitHub Topics](https://img.shields.io/badge/topics-dsh--plugin-purple.svg)](https://github.com/topics/dsh-plugin)
 
 [English](#english) | [中文说明](#中文说明)
 
-> **Release 0.3.3 (2026-11-23)** — DSH 0.2.2-rc.5 compatibility, concurrency and reliability release: local-host metrics when no SSH server is connected, concurrent-tool scheduling and multi-agent action tracking, recursive multi-hop jump hosts with cycle detection, hardened persistent-terminal admission (`cwd`, SubAgent refusal, per-Agent session cap), long-lived `ssh2` error guards, 5 MiB audit-log rotation and honest metrics/progress reporting. Full notes: [docs/releases/0.3.3.md](docs/releases/0.3.3.md).
+> **Release 0.4.0 (2026-11-26)** — Main-panel workspace release: the AT Terminal entry now lives in the left sidebar global panel list (`sidebar.panellist`), the workspace opens in the centre `main` column with its own asset/terminal/SFTP/monitor tabs, and the previous right-sidebar tab surfaces are removed. Full notes: [docs/releases/0.4.0.md](docs/releases/0.4.0.md).
 
 ---
 
@@ -159,7 +159,7 @@ independently toggled rows.
 | `at_terminal_sftp_create_directory` | SFTP | Create a remote directory after write authorization |
 | `at_terminal_sftp_rename` | SFTP | Move or rename a path; source and destination both need write authorization |
 | `at_terminal_sftp_delete` | SFTP | Delete a single file. Directories are refused — use `at_terminal_run_remote_command` with an explicit `rm` for one; the user always confirms |
-| `at_terminal_open_monitor` | UI | Open the monitor — `mode: "hud"` (default) floats it, `mode: "tab"` puts it in the right sidebar; answers `opened: false, reason: "no-client"` when no panel is connected |
+| `at_terminal_open_monitor` | UI | Open the monitor — `mode: "hud"` (default) floats it, `mode: "tab"` opens the AT Terminal main-panel monitor page; answers `opened: false, reason: "no-client"` when no panel is connected |
 | `at_terminal_get_hardware_metrics` | Metrics | Read CPU, memory, disk, network, and top processes for an SSH server, or for the local Host when no server is connected |
 | `at_terminal_get_agent_execution_status` | Audit | Report the live action, recent audits (with `source: file \| memory`), and active transfers |
 | `at_terminal_job_output` | Fallback job reader, registered only when the host's `job_output` is not visible. Reads what a background command has printed since the last read, with `wait` to block until it settles or the budget expires. Each call consumes what it returns |
@@ -237,7 +237,7 @@ independently toggled rows.
 - **监控按钮只给胶囊**：会话头部按钮、终端工具条按钮、资产右键「监控」与 `⌘⇧M` 都只把胶囊显示出来（此前关掉再开也会弹成展开态）；只有 `at_terminal_open_monitor` 这种明确要看窗口的入口才展开。
 - **胶囊可拖动**：六点 grip 是标称把手，胶囊的非按钮区域（内边距、仪表图标、服务器标签）也可以拖动；CPU / 内存 / 展开 / 关闭仍是各自独立的按钮，不会误触发拖动。展开后的窗口仍可按住标题栏拖动、双击标题栏收起。
 - **无连接时看本机**：没有连接任何 SSH 服务器时，监控显示 Host 所在机器的 CPU / 内存 / 磁盘 / 网络——macOS 走 `vm_stat` 与 `netstat`，Windows 走 PowerShell CIM，Linux 走 `/proc`；胶囊上标注「本机」（展开后在目标栏显示「本机 · 平台」），不再显示空胶囊或上一台已关闭资产的数据。
-- **两种呈现**：`at_terminal_open_monitor` 的 `mode: "hud"` 浮窗、`mode: "tab"` 落到右侧栏页签（页签自带目标服务器，不会被「最近连接的那台」顶掉）。
+- **两种呈现**：`at_terminal_open_monitor` 的 `mode: "hud"` 浮窗、`mode: "tab"` 落到左侧「AT Terminal」入口打开的**中栏工作台监控页**（监控页自带目标服务器，不会被「最近连接的那台」顶掉）。
 - **按连接隔离的审计历史**：Agent 执行页默认展示最近 4 条审计，「历史执行」可查看本次连接以来的全部记录，断线或重连后自动重置。`agent-audit.jsonl` 超过 5 MiB 时轮转到 `.1`，而最近记录在首次读文件后会由内存环形缓冲直接应答，HUD 的轮询开销不再随历史增长。
 - **并发执行可见**：多个 Agent / SubAgent 同时执行远程命令时，每个动作按 `actionId` 独立跟踪并带 `agentId` / `sessionId`；Agent 执行页会列出所有进行中的动作，不再让新动作覆盖旧动作。
 - **长内容折叠**：超长命令与容器挂载路径单行省略并提供展开按钮，面板不再出现横向滚动。
@@ -269,7 +269,7 @@ independently toggled rows.
 #### 1. 构建产物说明
 执行构建后，将在 `dsh/` 目录中生成供 DSH 运行的完整 bundle 产物：
 - [`dsh/host.bundle.js`](dsh/host.bundle.js)：宿主端核心 Bundle（汇聚 SSH 会话管理器、SFTP 协议引擎、安全策略评估器等）；
-- [`dsh/client.js`](dsh/client.js)：DSH 前端界面 Bundle（侧边栏 Tab 视图、面板与样式），首屏只取这一份；
+- [`dsh/client.js`](dsh/client.js)：DSH 前端界面 Bundle（主面板工作台、左侧栏入口与样式），首屏只取这一份；
 - [`dsh/client.xterm.js`](dsh/client.xterm.js)：按需加载的终端渲染 chunk（xterm 及其 addon，约 600 KB），首次打开终端面板才拉取；
 - [`dsh/policy-assets/`](dsh/policy-assets/)：安全策略规则库与白名单资产包；
 - [`cordis.patch.yml`](cordis.patch.yml)：DSH 插件规范清单与 Cordis 注入补丁。

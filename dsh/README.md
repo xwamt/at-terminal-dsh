@@ -97,7 +97,7 @@ node dsh/scripts/verify.mjs
    nothing but a `window.__ModuleLoader__` stub, `navigator` and `self` (xterm's
    platform detection reads those at init; `document` stays absent so any DOM touch
    at load time throws), and the factory must hand back a plugin with `apply()` and
-   an `inject` list naming `slots`, `sidebarRightTabs` and `locale`, with `react` as
+   an `inject` list naming `slots`, `locale`, `layout` and `shortcuts`, with `react` as
    the only external it requires. All of these failure modes are silent in a
    browser — a bundle registered under the wrong name is simply never required — so
    they are asserted here rather than reviewed.
@@ -448,9 +448,11 @@ Two consequences worth knowing:
 ## Client half (M3/M4 pipeline)
 
 `dsh/client.js` is the browser half, declared with `"dsh": { "client": { "platform": "web", "immediately": true } }`
-and shipped through `exports["./client"]`. It registers **one right-sidebar tab type** —
-kind `at-terminal`, its guide entry, the pane body and the chip title — and injects the
-panel's stylesheet once. Nothing else.
+and shipped through `exports["./client"]`. It registers the **global-panel pair** DSH
+specifies: a `sidebar.panellist` row (`id='at-terminal'`, `order=5`) and the `main` key
+with the same id, whose workspace owns the internal asset/terminal/SFTP/monitor tabs.
+It no longer registers anything in the right sidebar, and the stylesheet stays a lazy
+chunk loaded by the first surface that renders.
 
 It is a **built artifact, not hand-written**: `node dsh/esbuild.dsh.mjs` bundles
 `src/platform/dsh/client/**` — plus xterm and its addons, the reused `webview/terminal/*`
@@ -476,8 +478,13 @@ for either yet; a button that cannot work is worse than no button).
 
 ### Page layout
 
-Four surfaces, routed inside the pane body — the assets page is a **list and nothing
-else**, with management where the original plugin puts it:
+The main-panel workspace renders four internal pages behind its own tab strip — the
+assets page is a **list and nothing else**, with management where the original plugin
+puts it:
+
+- **工作台外壳** — `main[key='at-terminal']`: a 48px header (plus the host's
+  `--dsh-frame-top-clearance`) with the brand and an internal tab strip. The tab list,
+  selection and socket lifetimes live in `workspace.ts`/`sessions.ts`, not in React.
 
 - **资产 (default)** — the grouped server list. Rows carry label, `user@host:port`, the
   auth badge and the stored-password badge; no inline buttons. Toolbar: 新增 / 导入 /
@@ -508,11 +515,11 @@ Field-level details, each read out of the installed Harness rather than inferred
 |---|---|---|
 | loader entry | `window.__ModuleLoader__.load({ id, factory })`, `id` = package name | every official `lib/client.js`; `dsh-client-modules` keys factories by it |
 | `exports["./client"]` | the authoritative resolution point; accepts a string or a one-level `{ default }` | `clientExportOf()` in `dsh-client-modules/lib/index.js` |
-| `priority` | a **band**: `extension` (default) / `builtin` / `fallback` — not a sort key | `SidebarRightTabRegistry`'s `RANKS` / `coexists()` |
-| coexistence | one `builtin` and one `extension` may hold the same kind; a second registration in the *same* band throws | `coexists()` in `dsh-client-ui-sidebar-right/lib/client.js` |
-| `guide[]` | `order` and `title` required; `description` and `icon` optional (`icon` falls back to a cube glyph) | `EntryBox` reads `entry.icon ?? CubeGlyph` |
-| body seat | `ctx.slots.inject("sidebar.right.pane.tab", () => ctx.slots.register({ name, key }, Body))`, `key` = the definition `id` | `dsh-client-ui-sidebar-files/lib/client.js` |
-| chip seat | `sidebar.right.pane.tab.title`, same key | same |
+| panel row | `ctx.slots.inject("sidebar.panellist", () => ctx.slots.register({ name:"sidebar.panellist", id, order, label }, Icon))` | `dsh-client-ui-sidebar/README.md` §Global panel entries |
+| main panel | `ctx.slots.inject("main", () => ctx.slots.register({ name:"main", key: id, locale, inject }, Workspace))` | `dsh-client-ui-layout/README.md` §Use this package |
+| selection | `ctx.layout.selectPanel(id)`; `selectPanel(null)` returns to the Conversation | `dsh-client-ui-layout/src/client/service.ts` |
+| main-panel top clearance | `padding-top: var(--dsh-frame-top-clearance, 0px)` | `dsh-client-ui-layout/README.md` §Window-chrome seat |
+| panel row icon | the component registered under the same `sidebar.panellist` id receives `{ size, active }` | `dsh-client-ui-sidebar/src/client/contract/slots.ts` |
 
 ### Testing the browser half
 
@@ -524,7 +531,7 @@ protocol branch), the CSS scoper and the zh/en dictionary parity.
 
 `test/dsh/client-bundle.test.ts` executes the **built** `dsh/client.js` in a sandbox and
 drives the real Body through a small React shim: the loader registration, `apply()`'s
-five registrations, idempotent style injection (and its removal on dispose), the
+main/panellist registrations, idempotent style injection (and its removal on dispose), the
 list-only rows with toolbar and context menu, a failed Host read rendering **as a
 failure with its code** (the `services-unavailable` regression, pinned), form validation
 and the exact save payload, the import/export dialog RPCs, and the terminal websocket
@@ -654,7 +661,7 @@ The Desktop shell delivers client bundles through its own IPC carrier rather tha
 `--remote-debugging-port`, so there is no CDP endpoint to read the page's module graph
 from either.
 
-So "the sidebar tab did not appear" and "the client half never loaded" used to look
+So "the workspace did not appear" and "the client half never loaded" used to look
 identical. They no longer do: the client half announces itself on activation with
 `POST /dsh-at-terminal/rpc { method: 'client.hello' }`, the Host half records the
 arrival (`rpc client.status`, and `clientHellos`/`lastClientHello` in `rpc state.get`),
@@ -690,8 +697,7 @@ Corrections that plan made on contact with the installed Harness (it assumed
 - dsh **already ships** a local-shell terminal (`dsh-terminal` +
   `dsh-api-terminal-controller` + `dsh-client-ui-sidebar-terminal`) and a file
   sidebar. AT Terminal's differentiated value is the *remote SSH* terminal and
-  its asset/host-trust model, so the UI work should extend the official
-  right-sidebar tab registry (`ctx.sidebarRightTabs`) instead of shipping a
-  parallel terminal UI. `ctx.subprocess` accepts only one provider per
+  its asset/host-trust model, so the UI work extends the official global-panel
+  pair (`sidebar.panellist` + `main`) instead of shipping a parallel terminal UI. `ctx.subprocess` accepts only one provider per
   composition, so replacing the subprocess provider to route the shipped
   terminal over SSH is not an option.

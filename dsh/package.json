@@ -1,6 +1,6 @@
 {
   "name": "@at-series/dsh-at-terminal",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "type": "module",
   "description": "AT Terminal for DeepSeek Harness: SSH/SFTP assets and remote SSH terminals.",
   "icon": "./icon.svg",
@@ -73,10 +73,12 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-sidebar-right",
         "@deepseek-ai/dsh-client-shortcuts",
         "@deepseek-ai/dsh-client-ui-context-menu",
-        "@deepseek-ai/dsh-client-ui-file-actions"
+        "@deepseek-ai/dsh-client-ui-file-actions",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
       ]
     }
   }

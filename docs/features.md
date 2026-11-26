@@ -9,7 +9,7 @@ The MCP build still includes the base AT Terminal workflow:
 - SSH server management.
 - Password and private-key authentication.
 - Host key verification and changed-host-key blocking.
-- SSH terminal tabs.
+- SSH terminal tabs inside the AT Terminal main-panel workspace.
 - SFTP browse, upload, download, and drag upload.
 - SFTP create, rename, delete, copy path, and preview.
 - Local editing for remote files with upload-on-save.
@@ -21,7 +21,7 @@ The MCP build still includes the base AT Terminal workflow:
 - Use password or private-key authentication.
 - Confirm unknown host fingerprints.
 - Block changed host keys for previously trusted hosts.
-- Open each SSH connection in an independent terminal tab.
+- Open each SSH connection in an independent tab of the AT Terminal main-panel workspace.
 - Disconnect and reconnect sessions.
 - Disconnect idle sessions after `sshManager.idleDisconnectMinutes` (default 60; `0` disables). Expiry closes the terminal and releases the SFTP tree and agent SFTP session attached to it.
 - Configure terminal font, scrollback, semantic highlighting, and keep-alive behavior.
@@ -82,7 +82,7 @@ AT Terminal MCP publishes tools through the shared **AT Series** hub (`~/.at-ser
 | `sftp_create_directory` | write | Creates a new remote directory. |
 | `sftp_rename` | write | Renames or moves a remote file or directory. Both the source and destination paths require write authorization. |
 | `sftp_delete` | write | Deletes a single remote file (directories are refused — for one, use `run_remote_command` with an explicit `rm`, which goes through the command policy). Always asks the user, even at full trust, and the answer is never remembered. |
-| `open_monitor` | ui | Opens the monitor for hardware metrics or agent execution status: `mode: "hud"` (the default) floats it, `mode: "tab"` puts it in the right sidebar. Answers `opened: false, reason: "no-client"` when no browser panel is connected, because nothing would appear. `opened: false` with `mode: "tab"` also means the sidebar had no session to place the pane in. |
+| `open_monitor` | ui | Opens the monitor for hardware metrics or agent execution status: `mode: "hud"` (the default) floats it, `mode: "tab"` opens the AT Terminal main-panel monitor page. Answers `opened: false, reason: "no-client"` when no browser panel is connected, because nothing would appear. |
 | `get_hardware_metrics` | read-only | Reads CPU, memory, disk, network throughput, and top processes for an SSH server, or for the local Host machine when no server is connected. The remote probe script is built in and bypasses the command policy engine; the call is still audited. |
 | `get_agent_execution_status` | read-only | Reports the live running action, recent audit rows, and active SFTP transfers. `source: file` means the rows came from `agent-audit.jsonl` and outlived a restart; `source: memory` means they did not. |
 | `job_output` | read-only | Reads what a background `run_remote_command` printed since the previous read; `wait` blocks until the job settles or the budget expires. Each call consumes what it returns. |
@@ -159,7 +159,7 @@ terminal_close({ sessionId })
   or a label is accepted; a label shared by two servers is refused with both ids named, rather
   than resolved to one of them.
 - **An agent-opened shell is admitted like a background connection.** The server must either
-  allow background connections or already have a terminal tab open in the AT Terminal panel;
+  allow background connections or already have a terminal tab open in the AT Terminal workspace;
   SubAgents are refused (the user cannot see their terminals), and one Agent may hold at most
   four live sessions. `terminal_open({ cwd })` runs `cd -- <quoted path>` as the first command,
   so the shell starts where the caller asked instead of in the login home.
@@ -171,7 +171,7 @@ terminal_close({ sessionId })
   names the two things that work: send `Ctrl+C` (`\u0003`) through `terminal_send`, or close the
   session. Reporting `delivered: true` with a made-up process group would be fabricated evidence.
 - The session opens with the same server record, credentials and host-key store the panel uses,
-  so a server edited in the AT Terminal tab is the server the agent connects to.
+  so a server edited in the AT Terminal workspace is the server the agent connects to.
 - **It borrows this bundle's platform and never builds one.** The two bundles are loaded into one
   Node process but built separately, so each carries its own copy of the platform registry; a
   second assembly cannot work because `storageDomain.open()` is exclusive and answers
