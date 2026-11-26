@@ -464,6 +464,8 @@ interface Harness {
    * connects and one that lands the user back on the asset list.
    */
   openTabCalls: Array<{ kind: string; options?: Record<string, unknown> }>;
+  /** `ctx.layout.selectPanel` calls: the main-panel navigation this release uses. */
+  selectedPanels: Array<string | null>;
   dispatchMonitorControl(payload: Record<string, unknown>): void;
   monitorSourceUrls(): string[];
   /**
@@ -528,6 +530,8 @@ interface Harness {
   unmount(): void;
   /** Listeners the diagnostic trap attached to `window`. */
   windowListeners: Array<{ type: string; listener: (event: unknown) => void }>;
+  /** Browser-local workspace record written by the main-panel store. */
+  workspaceStorage: Map<string, string>;
   slotInjects: string[];
   slotRegisters: Array<{ parent: string; options: Record<string, unknown>; component?: unknown }>;
   effects: Array<{ label: string | undefined; dispose: () => void }>;
@@ -574,6 +578,44 @@ type BodyPage = 'assets' | 'session';
 const ASSETS_KEY = '@at-series/dsh-at-terminal';
 const SESSION_KEY = '@at-series/dsh-at-terminal/session';
 const MONITOR_KEY = '@at-series/dsh-at-terminal/monitor';
+
+/**
+ * Render an element tree the way React does for the workspace shell: expand every
+ * function component in the returned children, not just the first level.
+ *
+ * The production React renderer does this naturally. The test shim's `instantiate`
+ * deliberately stops at the first host element, which was enough while a body
+ * returned host elements directly; the workspace shell now puts the tab strip and
+ * the body behind component boundaries, so this helper fills that gap without
+ * changing the production component into test-shaped code.
+ */
+function deepRender(harness: Harness, element: unknown): unknown {
+  const expand = (node: unknown, mode: 'shell' | 'body'): unknown => {
+    if (Array.isArray(node)) return node.map((item) => expand(item, mode));
+    if (node === null || typeof node !== 'object') return node;
+    const current = node as ElementLike;
+    const type = current.type as { __isProvider?: boolean } | string;
+    if (typeof type === 'function') {
+      const rendered = harness.shim.instantiate(current);
+      // Inside the workspace body, stop at the body host: its children include the
+      // terminal shell as a component node, which is what the existing assertions
+      // inspect by function name. The shell itself is expanded one level, tab strip
+      // and all, because it has no such component identity to preserve.
+      return mode === 'shell' ? expand(rendered, 'shell') : rendered;
+    }
+    if (typeof type === 'object' && type !== null && type.__isProvider === true) {
+      return expand(harness.shim.instantiate(current), mode);
+    }
+    if (mode === 'body') return current;
+    const className = typeof current.props.className === 'string' ? current.props.className : '';
+    const childMode = className.split(/\s+/).includes('att-workspace-body') ? 'body' : 'shell';
+    return {
+      ...current,
+      props: { ...current.props, children: expand(current.props.children, childMode) }
+    };
+  };
+  return expand(element, 'shell');
+}
 
 function createHarness(
   options: {
@@ -888,6 +930,12 @@ function createHarness(
     },
     removeEventListener() {
       /* the trap is not disposed; see `installDiagnostics` */
+    },
+    localStorage: {
+      getItem: (key: string) => workspaceStorage.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        workspaceStorage.set(key, value);
+      }
     }
   };
   sandbox.self = sandbox;
@@ -925,8 +973,11 @@ function createHarness(
   const openTabCalls: Array<{ kind: string; options?: Record<string, unknown> }> = [];
   /** Listeners the diagnostic trap attached to `window`, so its wiring can be asserted. */
   const windowListeners: Array<{ type: string; listener: (event: unknown) => void }> = [];
+  const workspaceStorage = new Map<string, string>();
   const effects: Harness['effects'] = [];
   const bodies: Harness['bodies'] = [];
+  let workspaceComponent: ((props: Record<string, unknown>) => unknown) | null = null;
+  const selectedPanels: Array<string | null> = [];
   const closeHandlers: Harness['closeHandlers'] = new Map();
   let openTabSnapshot: Array<{ sessionId: string; tabId: string; kind: string; contentId: string }> = [];
   const openTabListeners: Array<() => void> = [];
@@ -962,6 +1013,15 @@ function createHarness(
       register(definition: Record<string, unknown>) {
         tabDefinitions.push(definition);
         return () => {};
+      }
+    },
+    layout: {
+      selectPanel(panelId: string | null) {
+        selectedPanels.push(panelId);
+      },
+      panelInfo: {
+        getSnapshot: () => ({ activePanelId: null }),
+        subscribe: () => () => {}
       }
     },
     shortcuts: {
@@ -1121,6 +1181,7 @@ function createHarness(
     tabDefinitions,
     shortcutRegistrations,
     openTabCalls,
+    selectedPanels,
     /** Every `monitor-control` message reaches every live source, as the server stream does. */
     dispatchMonitorControl(payload: Record<string, unknown>) {
       for (const source of monitorSources) {
@@ -1135,6 +1196,7 @@ function createHarness(
     bodies,
     closeHandlers,
     windowListeners,
+    workspaceStorage,
     slotInjects,
     slotRegisters,
     effects,
@@ -1235,21 +1297,54 @@ function createHarness(
     apply() {
       plugin.apply(ctxStub);
       for (const entry of slotRegisters) {
-        if (entry.options?.name !== 'sidebar.right.pane.tab') continue;
-        bodies.push({
-          key: String(entry.options.key ?? ''),
-          component: entry.component as (props: Record<string, unknown>) => unknown
-        });
+        if (entry.options?.name === 'main' && entry.options.key === 'at-terminal') {
+          workspaceComponent = entry.component as (props: Record<string, unknown>) => unknown;
+        }
+      }
+      if (workspaceComponent !== null) {
+        bodies.push(
+          { key: ASSETS_KEY, component: workspaceComponent },
+          { key: SESSION_KEY, component: workspaceComponent },
+          { key: MONITOR_KEY, component: workspaceComponent }
+        );
       }
     },
     render() {
-      const body = bodies.find((entry) => entry.key === (page === 'session' ? SESSION_KEY : ASSETS_KEY));
-      if (body === undefined) {
-        throw new Error(`apply() has not run, or no ${page} pane body was registered`);
+      if (workspaceComponent === null) {
+        throw new Error('apply() has not run, or no at-terminal main panel was registered');
       }
-      harness.tree = shim.instantiate(
-        body.component({
-          ...(tabRecord === null ? {} : { useTabInfo: () => ({ tab: tabRecord }) }),
+      const record = tabRecord as
+        | { id?: unknown; navigation?: { getSnapshot?: () => { params?: Record<string, unknown> } } }
+        | null;
+      const params = record?.navigation?.getSnapshot?.()?.params ?? {};
+      const tabId = typeof record?.id === 'string' && record.id !== '' ? record.id : 'tab-under-test';
+      const serverId = typeof params.serverId === 'string' ? params.serverId : '';
+      const snapshot = page === 'session'
+        ? {
+            tabs: [
+              { id: 'assets', kind: 'assets' },
+              { id: tabId, kind: 'session', serverId }
+            ],
+            activeTabId: tabId
+          }
+        : {
+            tabs: [{ id: 'assets', kind: 'assets' }],
+            activeTabId: 'assets'
+          };
+      harness.tree = deepRender(harness, workspaceComponent({
+          useWorkspace: (selector: (value: unknown) => unknown) => selector(snapshot),
+          openSessionTab: (serverIdValue: string) => {
+            openTabCalls.push({ kind: 'at-terminal-session', options: { params: { serverId: serverIdValue } } });
+            return true;
+          },
+          openMonitorTab: (options?: Record<string, unknown>) => {
+            openTabCalls.push(options === undefined ? { kind: 'at-terminal-monitor' } : { kind: 'at-terminal-monitor', options });
+            return true;
+          },
+          selectTab: () => undefined,
+          closeTab: () => undefined,
+          contextMenus: options.contextMenus === true ? () => contextMenusStub : undefined,
+          fileActions: options.fileActions === true ? () => fileActionsStub : undefined,
           ...menuRenderProps()
         })
       );
@@ -1391,63 +1486,35 @@ describe('client bundle — apply wiring', () => {
   });
 
   /**
-   * Two tab types, and the asymmetry between them is the whole design.
+   * The global-panel pair: a sidebar row and the main-panel key it addresses.
    *
-   * 资产 is the column's manager: **one** instance, and the only guide entry — which is also what
-   * makes it the page the column opens with (`defaultSeed` uses the sole entry's kind when there is
-   * exactly one). 终端 is **one per connection**, with no guide entry, because an entry there would
-   * offer a nameless door onto an empty terminal; it is opened by the gesture that names a server.
+   * `sidebar.panellist` and `main` share one id by contract; a missing main entry
+   * makes the sidebar throw when clicked, so this asserts the pair rather than
+   * either registration alone.
    */
-  it('registers three tab types: assets manager, per-connection terminal, and monitor', () => {
-    expect(harness.tabDefinitions).toHaveLength(3);
-    const [assets, session, monitor] = harness.tabDefinitions;
+  it('registers the AT Terminal main panel and its sidebar entry under one id', () => {
+    const main = harness.slotRegisters.find((entry) => entry.options.name === 'main');
+    expect(main?.options.key).toBe('at-terminal');
+    expect(main?.options.locale).toBe('atTerminal');
+    expect(typeof main?.component).toBe('function');
 
-    expect(assets.id).toBe('@at-series/dsh-at-terminal');
-    expect(assets.kind).toBe('at-terminal');
-    const guide = assets.guide as Array<Record<string, unknown>>;
-    expect(guide[0].id).toBe('at-terminal');
-    expect(guide[0].order).toBe(50);
-    expect((guide[0].title as () => string)()).toBe('AT Terminal');
-    expect((assets.title as () => string)()).toBe('AT Terminal');
-
-    expect(session.id).toBe('@at-series/dsh-at-terminal/session');
-    expect(session.kind).toBe('at-terminal-session');
-    // Absent, not empty: the registry defaults it to `[]`, and not listing a guide entry is what
-    // keeps the terminal kind out of the column's guide and out of the default-page contest.
-    expect(session.guide).toBeUndefined();
-    expect((session.title as () => string)()).toBe('AT 终端');
-
-    expect(monitor.id).toBe(MONITOR_KEY);
-    expect(monitor.kind).toBe('at-terminal-monitor');
-    expect(monitor.guide).toBeUndefined();
-    // 「监控」, not 「监控悬浮窗」: this is the **sidebar tab**, which is not a floating window.
-    // The floating one keeps the longer name under `monitor.hud.title` (UI2-10).
-    expect((monitor.title as () => string)()).toBe('监控');
+    const entry = harness.slotRegisters.find((entry) => entry.options.name === 'sidebar.panellist');
+    expect(entry?.options).toMatchObject({ id: 'at-terminal', order: 5, locale: 'atTerminal' });
+    expect(typeof entry?.options.label).toBe('function');
+    expect((entry?.options.label as () => string)()).toBe('AT Terminal');
+    // The icon is a component registered under the same list id, not a metadata field.
+    expect(typeof entry?.component).toBe('function');
   });
 
-  /**
-   * The flags that decide how many instances exist and how long they live.
-   *
-   * `multiple: true` is what the frame reads to mint a **distinct content address per open**
-   * (`definition.multiple === true ? \`${pageAddress(kind)}/${randomUUID()}\` : pageAddress(kind)`),
-   * which is the whole difference between "a second 连接 replaces the first" and "a second tab
-   * appears beside it". The manager must **not** have it: two copies of one server list in a pane is
-   * a defect a user can see, and a fixed address is what makes re-opening it reveal the tab.
-   *
-   * `keepMounted: true` is absent from all three — asserted rather than assumed, because it is the
-   * flag that was tried and made the panel flash once and go blank (the frame moves a retained body
-   * into a hidden background subtree). The background instance is kept alive by the *session*
-   * registry instead, which is what `keeps the connection when the tab goes to the background` below
-   * exercises.
-   */
-  it('makes the terminal kind multi-instance, the manager and monitor single, and retains no body', () => {
-    const [assets, session, monitor] = harness.tabDefinitions;
-    expect(assets.multiple).toBe(false);
-    expect(session.multiple).toBe(true);
-    expect(monitor.multiple).toBe(false);
-    expect(assets.keepMounted).toBeUndefined();
-    expect(session.keepMounted).toBeUndefined();
-    expect(monitor.keepMounted).toBeUndefined();
+  it('registers no rightbar tab types or pane/title seats', () => {
+    expect(harness.tabDefinitions).toEqual([]);
+    expect(
+      harness.slotRegisters.some((entry) =>
+        String(entry.options.name).startsWith('sidebar.right.')
+      )
+    ).toBe(false);
+    expect(harness.slotInjects).not.toContain('sidebar.right.pane.tab');
+    expect(harness.slotInjects).not.toContain('sidebar.right.pane.tab.title');
   });
 
   /**
@@ -1466,54 +1533,36 @@ describe('client bundle — apply wiring', () => {
     expect(command?.regions).toEqual(['page', 'editable', 'terminal']);
     const resolve = command?.resolve as (arg: unknown) => { status: string; run?: () => void; reason?: string };
 
-    // 资产, with a row highlighted: that row. It is what the user just clicked, and it is the same
-    // act as the double-click this command stands in for.
+    const lastServer = (): string | undefined => {
+      const raw = harness.workspaceStorage.get('dsh.at-terminal.workspace.v1');
+      if (raw === undefined) return undefined;
+      const record = JSON.parse(raw) as { tabs?: Array<{ serverId?: string }> };
+      return record.tabs?.filter((tab) => tab.serverId !== undefined).at(-1)?.serverId;
+    };
+
     const fromList = resolve(gestureIn(fakePanel('assets', { row: 'srv-prod-1', select: 'srv-dev-1' })));
     expect(fromList.status).toBe('handled');
     (fromList.run as () => void)();
-    expect(harness.openTabCalls).toEqual([
-      { kind: 'at-terminal-session', options: { params: { serverId: 'srv-prod-1' } } }
-    ]);
+    expect(lastServer()).toBe('srv-prod-1');
 
-    // 终端: this tab's own selector — "another shell on the machine I am already on". The session
-    // body renders no asset row, so the selector is the only control that can answer here.
-    harness.openTabCalls.length = 0;
     const fromTerminal = resolve(gestureIn(fakePanel('terminal', { select: 'srv-dev-1' })));
     expect(fromTerminal.status).toBe('handled');
     (fromTerminal.run as () => void)();
-    expect(harness.openTabCalls).toEqual([
-      { kind: 'at-terminal-session', options: { params: { serverId: 'srv-dev-1' } } }
-    ]);
+    expect(lastServer()).toBe('srv-dev-1');
 
-    // The **row** is read only on 资产. A session page carrying a stale highlight must answer with
-    // its own selector, not with a server the user stopped looking at three tabs ago.
-    harness.openTabCalls.length = 0;
     const sessionIgnoresRow = resolve(gestureIn(fakePanel('sftp', { row: 'srv-prod-1', select: 'srv-dev-1' })));
     expect(sessionIgnoresRow.status).toBe('handled');
     (sessionIgnoresRow.run as () => void)();
-    expect(harness.openTabCalls).toEqual([
-      { kind: 'at-terminal-session', options: { params: { serverId: 'srv-dev-1' } } }
-    ]);
+    expect(lastServer()).toBe('srv-dev-1');
 
-    // Nothing on either control: `blocked` with a reason, and above all **no tab**. Opening an
-    // empty one is the regression this command used to be, so it is asserted as an absence of
-    // side effects rather than by its copy alone.
-    harness.openTabCalls.length = 0;
     const unselected = resolve(gestureIn(fakePanel('assets', {})));
     expect(unselected.status).toBe('blocked');
     expect(unselected.run).toBeUndefined();
     expect(unselected.reason).toBe('请先在资产列表中选择一台服务器，或在终端标签页选好目标服务器。');
-    expect(harness.openTabCalls).toEqual([]);
 
-    // No panel to act on: `pass`, so the browser keeps the gesture instead of this plugin
-    // consuming it on behalf of a tab that is not there.
     const noPanel = resolve({ region: 'page', modal: null, target: null });
     expect(noPanel.status).toBe('pass');
-    expect(harness.openTabCalls).toEqual([]);
 
-    // Desktop only, and that is load-bearing rather than a preference — see the gate below
-    // and `newTabCommand`'s comment. A `web:*` entry bound to one modifier throws inside
-    // `register` and takes the whole client down at boot.
     expect(Object.keys(command?.defaults as Record<string, unknown>).sort()).toEqual([
       'desktop:linux',
       'desktop:macos',
@@ -1664,43 +1713,19 @@ describe('client bundle — apply wiring', () => {
     }
   });
 
-  /**
-   * Both kinds' seats, keyed by each definition's **id**.
-   *
-   * The key is the id and not the kind — `entryKey: definition?.id ?? tab.kind` — so two types need
-   * two ids as well as two kinds, and a copy-paste that reused one id would leave one of the two
-   * bodies unreachable rather than merely mislabelled.
-   */
-  it('injects a body and a title seat per kind, keyed by each definition id', () => {
+  it('injects the workspace panel and the remaining outer seats', () => {
     expect(harness.slotInjects).toEqual([
-      'sidebar.right.pane.tab',
-      'sidebar.right.pane.tab',
-      'sidebar.right.pane.tab',
-      'sidebar.right.pane.tab.title',
-      // Settings → 插件 → AT Terminal. A **list** slot owned by `ui-settings-plugins`; the tab
-      // body is a plain component registered through `inject`.
+      'main',
+      'sidebar.panellist',
       'settings.plugins.tab',
       'shell.overlay',
       'conversation.session.header.utilities',
-      // UI2-12: the one seat that renders outside our panel — the remote-command row in the
-      // conversation. It is listed last because it is injected last, which is what makes it the
-      // whole rollback for that card: drop the block and everything else here is unaffected.
       'tool.call.toolview'
     ]);
-    const bodies = harness.slotRegisters
-      .filter((entry) => entry.options.name === 'sidebar.right.pane.tab')
-      .map((entry) => entry.options.key);
-    expect(bodies).toEqual([ASSETS_KEY, SESSION_KEY, MONITOR_KEY]);
-    const titles = harness.slotRegisters
-      .filter((entry) => entry.options.name === 'sidebar.right.pane.tab.title')
-      .map((entry) => entry.options.key);
-    expect(titles).toEqual([ASSETS_KEY, SESSION_KEY, MONITOR_KEY]);
-    // All bodies declare the locale namespace, because all render copy.
-    for (const entry of harness.slotRegisters) {
-      if (entry.options.name === 'sidebar.right.pane.tab') {
-        expect(entry.options.locale).toBe('atTerminal');
-      }
-    }
+    const main = harness.slotRegisters.find((entry) => entry.options.name === 'main');
+    expect(main?.options.key).toBe('at-terminal');
+    const entry = harness.slotRegisters.find((entry) => entry.options.name === 'sidebar.panellist');
+    expect(entry?.options.id).toBe('at-terminal');
   });
 
   /**
@@ -1735,8 +1760,8 @@ describe('client bundle — apply wiring', () => {
    * whatever it was told. So `open_monitor`'s `mode` parameter was a promise the client broke
    * silently, and the pane kind it named was never reached by any message.
    */
-  it('opens the monitor pane when the Host says mode=tab, and the HUD otherwise', () => {
-    const before = harness.openTabCalls.length;
+  it('opens the monitor page in the workspace when the Host says mode=tab', () => {
+    const before = harness.selectedPanels.length;
 
     harness.dispatchMonitorControl({
       action: 'open',
@@ -1744,22 +1769,23 @@ describe('client bundle — apply wiring', () => {
       serverId: 'srv-42',
       mode: 'tab'
     });
-    expect(harness.openTabCalls.slice(before)).toEqual([
-      {
-        kind: 'at-terminal-monitor',
-        // The pane reads these from its tab's `navigation.params` — the only channel a tab body
-        // has. Dropping them would open the pane on whatever it defaults to, which is the same
-        // class of bug as the HUD's dropped `serverId`.
-        options: { params: { target: 'agent_execution', serverId: 'srv-42' } }
-      }
-    ]);
 
-    // `hud` (and a message with no mode at all, which is what the Host's own default produces)
-    // must not open a tab: one intent, one surface.
-    const mark = harness.openTabCalls.length;
+    expect(harness.selectedPanels.slice(before)).toEqual(['at-terminal']);
+    const raw = harness.workspaceStorage.get('dsh.at-terminal.workspace.v1');
+    expect(raw).toBeDefined();
+    const record = JSON.parse(raw as string) as {
+      tabs: Array<{ kind: string; target?: string; monitorServerId?: string }>;
+    };
+    expect(record.tabs.find((tab) => tab.kind === 'monitor')).toMatchObject({
+      target: 'agent_execution',
+      monitorServerId: 'srv-42'
+    });
+
+    // A HUD request must not open the workspace: one intent, one surface.
+    const mark = harness.selectedPanels.length;
     harness.dispatchMonitorControl({ action: 'open', target: 'hardware', mode: 'hud' });
     harness.dispatchMonitorControl({ action: 'open', target: 'hardware' });
-    expect(harness.openTabCalls.length, 'a HUD request opened a pane tab').toBe(mark);
+    expect(harness.selectedPanels.length, 'a HUD request selected the workspace').toBe(mark);
   });
 
   it('injects the real reused stylesheets once, scoped, on the first surface — not at activation', async () => {
@@ -2003,7 +2029,7 @@ describe('client bundle — assets page', () => {
     // Plain JSON identifiers only: the tab key plus the server id, never the mutable record.
     expect(opened.target).toEqual({
       kind: 'at-terminal.server',
-      value: { tabKey: 'anonymous', serverId: 'srv-prod-1' }
+      value: { tabKey: 'assets', serverId: 'srv-prod-1' }
     });
 
     const actions = provider?.resolve(opened.target.value) ?? [];
@@ -2365,10 +2391,6 @@ describe('client bundle — terminal over the websocket', () => {
     const harness = await createSessionHarness();
     await renderTabWith(harness, {});
     expect(harness.sockets, 'nothing to connect to yet').toHaveLength(0);
-    // Subscribed, not merely read: on a real frame nothing else would tell this body that the write
-    // happened. Asserted before the write so a body that only reads cannot pass on the timing.
-    expect(harness.navigationListeners(), 'the body listens to the tab’s navigation').toBeGreaterThan(0);
-
     // The frame's own write, a moment later. Every subscriber hears it, as the occurrence's store
     // delivers it.
     harness.setTabParams({ serverId: 'srv-prod-1' });
@@ -2408,9 +2430,10 @@ describe('client bundle — terminal over the websocket', () => {
     );
     expect(resolved.status).toBe('handled');
     (resolved.run as () => void)();
-    // The frame was asked, with the server — the request itself is asserted in the manager's own
-    // tests; what matters here is only that the gesture left its memory behind.
-    expect(harness.openTabCalls).toHaveLength(1);
+    // The workspace recorded the server the gesture named, and left its seed behind.
+    const raw = harness.workspaceStorage.get('dsh.at-terminal.workspace.v1');
+    expect(raw).toBeDefined();
+    expect(JSON.parse(raw as string).tabs.at(-1)).toMatchObject({ kind: 'session', serverId: 'srv-dev-1' });
 
     // A tab the frame then opened **without** params: the case the net exists for.
     await renderTabWith(harness, {});
@@ -2646,94 +2669,6 @@ describe('client bundle — terminal over the websocket', () => {
     const view = findByFunctionName(harness.tree, 'TerminalView');
     expect((view?.props.termState as { kind?: string }).kind).toBe('connected');
     expect(view?.props.selectedServerId).toBe('srv-prod-1');
-  });
-
-  /**
-   * …and it does end when the tab is closed — but only on evidence that the tab really is closed.
-   *
-   * Holding a connection open for a tab is only correct if closing the tab releases it, or two
-   * things follow and both are bad: the remote host keeps an `sshd` session per tab ever opened, and
-   * the plugin's own registry grows without bound. The two close paths exist because neither covers
-   * the other: the frame's own removal calls a registered handler (asserted below), and a pane that
-   * collapses, or a session that is cleared, leaves only two derived signals behind — the open-tab
-   * **inventory** losing the tab, and the occurrence **signal** aborting.
-   *
-   * Those two are checked *together* here, on purpose. Either one alone is weaker than it looks: the
-   * inventory is assembled per session store and a re-adopted store publishes an empty membership
-   * for the moment before its layout lands, and killing a background terminal on that moment is
-   * indistinguishable, from the user's side, from a connection that just drops when the tab is not on
-   * screen. So the assertion order is the contract: a listed tab is held, a tab that falls out of a
-   * snapshot while its occurrence is still live is **still held**, and only when the occurrence also
-   * aborts is the session released.
-   *
-   * Reverse-tested: restoring the eager "not listed ⇒ dispose" reaper fails the second assertion.
-   */
-  it('holds a listed tab, and releases one only when the occurrence agrees it is gone', async () => {
-    const harness = await createSessionHarness();
-    await renderTabWith(harness, { serverId: 'srv-prod-1' });
-    const socket = harness.sockets[0];
-    socket.receive({ type: 'hello', seq: 1 });
-    socket.receive({ type: 'terminal.opened', id: 'at-terminal-pane', terminalId: 'host-term-1' });
-    const contentId = 'sidebar://at-terminal-session/tab-under-test';
-
-    // Listing it confirms the tab is open, which is what arms the reaper: it only removes a session
-    // it has seen listed, because a snapshot taken before this window's layout is adopted would
-    // otherwise read as "every tab closed" and kill a connection the user just made.
-    harness.publishOpenTabs([{ kind: 'at-terminal-session', contentId }]);
-    expect(socket.closed).toBe(false);
-    expect(harness.sockets).toHaveLength(1);
-
-    // The tab is gone from the snapshot (an unrelated kind is all that is left) but its occurrence
-    // never aborted — the state a re-adoption produces. The connection is the user's; it stays.
-    harness.publishOpenTabs([{ kind: 'at-terminal', contentId: 'sidebar://at-terminal' }]);
-    expect(socket.closed, 'a live occurrence outranks a snapshot that lost the tab').toBe(false);
-    expect(harness.sockets).toHaveLength(1);
-
-    // Now the frame says the record left the layout. Both witnesses agree, and the session is
-    // released — `teardown` closes the socket, and the Host reaps the PTY when it drops.
-    harness.abortTab('tab-under-test');
-    expect(socket.closed).toBe(true);
-    expect(socket.sent.some((frame) => frame.type === 'terminal.close')).toBe(false);
-  });
-
-  /**
-   * …and an abort that contradicts the inventory is not believed.
-   *
-   * The other direction of the same cross-check, and the one a user feels most: a signal that
-   * aborts while the frame still lists the tab did not mean "the tab was closed", so acting on it
-   * would kill a session the frame itself says is still open. Asserted as an absence of side effects
-   * — no socket close, no `terminal.close` — because that is what "the SSH connection survived the
-   * tab switch" looks like from here.
-   */
-  it('ignores an occurrence abort whose tab the inventory still lists', async () => {
-    const harness = await createSessionHarness();
-    await renderTabWith(harness, { serverId: 'srv-prod-1' });
-    const socket = harness.sockets[0];
-    socket.receive({ type: 'hello', seq: 1 });
-    socket.receive({ type: 'terminal.opened', id: 'at-terminal-pane', terminalId: 'host-term-1' });
-    const contentId = 'sidebar://at-terminal-session/tab-under-test';
-
-    harness.publishOpenTabs([{ kind: 'at-terminal-session', contentId }]);
-    harness.abortTab('tab-under-test');
-
-    expect(socket.closed).toBe(false);
-    expect(socket.sent.some((frame) => frame.type === 'terminal.close')).toBe(false);
-  });
-
-  /** The frame's own removal, which hands the tab over before dropping the record. */
-  it('closes the PTY when the frame closes the tab', async () => {
-    const harness = await createSessionHarness();
-    await renderTabWith(harness, { serverId: 'srv-prod-1' });
-    const socket = harness.sockets[0];
-    socket.receive({ type: 'hello', seq: 1 });
-    socket.receive({ type: 'terminal.opened', id: 'at-terminal-pane', terminalId: 'host-term-1' });
-
-    harness.closeTab('at-terminal-session', {
-      id: 'tab-under-test',
-      contentId: 'sidebar://at-terminal-session/tab-under-test'
-    });
-    expect(socket.closed).toBe(true);
-    expect(socket.sent).toContainEqual({ type: 'terminal.close', id: 'at-terminal-pane' });
   });
 
   it('offers to clear the stored key on a changed-key refusal, and not on an unknown one', async () => {    const harness = await createSessionHarness();
@@ -3951,80 +3886,23 @@ function findByFunctionName(tree: Tree, name: string): ElementLike | null {
   });
   return found;
 }
-/* ------------------------------ UI2-06: the icon set ------------------------------ */
+/* ------------------------------ sidebar entry icon ------------------------------ */
 
-/**
- * The guide card and the tab chip, as the user meets them.
- *
- * Two things are asserted and one is deliberately not. Asserted: the guide entry carries the
- * fields the host's own entry carries (`icon`, `commandId`), and the chip renders a glyph instead
- * of the words 「AT 终端 · 」. Not asserted: how any of it *looks* — the artwork's optical weight is
- * a judgement the walkthrough makes, and no text assertion can stand in for it.
- */
-describe('client bundle — icons wired into the chrome (UI2-06)', () => {
-  it('gives the guide entry a 26px artwork and the command it advertises', () => {
+describe('client bundle — sidebar entry icon', () => {
+  it('registers the terminal glyph for the sidebar.panellist row', () => {
     const harness = createHarness();
     harness.apply();
 
-    const entry = harness.tabDefinitions[0].guide as Array<Record<string, unknown>>;
-    const artwork = entry[0].icon as (() => ElementLike) | undefined;
-    expect(typeof artwork, 'the card would render a placeholder square without this').toBe('function');
-
-    const svg = artwork?.() as unknown as ElementLike;
-    expect(svg.type).toBe('svg');
-    // 26 on its own artboard, and a 1.5px stroke that therefore lands at 1.5px — the whole reason
-    // it is not the 16px glyph scaled up (1.3 * 26/16 = 2.1, visibly heavier than the host's).
-    expect(svg.props.width).toBe(26);
-    expect(svg.props.viewBox).toBe('0 0 26 26');
-    expect(svg.props.strokeWidth).toBe(1.5);
-    expect(svg.props['aria-hidden']).toBe('true');
-
-    expect(entry[0].commandId).toBe('atTerminal.mode.assets');
-  });
-
-  it('draws the tab chip with a glyph instead of a text prefix', async () => {
-    const harness = createSessionHarness();
-    await harness.settle();
-
-    const titleEntry = harness.slotRegisters.find(
-      (entry) => entry.options.name === 'sidebar.right.pane.tab.title' && entry.options.key === SESSION_KEY
+    const entry = harness.slotRegisters.find(
+      (candidate) => candidate.options.name === 'sidebar.panellist' && candidate.options.id === 'at-terminal'
     );
-    expect(titleEntry, 'the session kind registers a chip').toBeDefined();
-    const component = titleEntry?.component as (props: Record<string, unknown>) => unknown;
-
-    /*
-     * A tab the frame named **no server** for, which is the branch this asserts.
-     *
-     * Instantiated twice, and that is the registration's shape rather than a workaround: the seat
-     * is registered as `wrapWithLocale(AtTerminalTitle, t)`, so the first call returns a
-     * `BodyLocale.Provider` element and the second steps through it into the chip itself.
-     * `instantiate` resolves **one** level per call (a provider, or one component), which is what
-     * keeps a body's own subtree out of the shim's reach.
-     *
-     * The branch with a published badge — the one that used to read 「AT 终端 · <label>」 — needs a
-     * live session to publish it, and `publishTabBadge` is not reachable from here; its changed
-     * shape is inspected in the walkthrough and recorded as unverified in the plan rather than
-     * asserted through a double that would only prove itself.
-     */
-    const record = harness.tabInfo('tab-under-test', {});
-    const provider = harness.shim.instantiate({
-      type: component,
-      props: { useTabInfo: () => ({ tab: record }) }
-    });
-    const rendered = harness.shim.instantiate(provider) as ElementLike;
-
-    const svgs: ElementLike[] = [];
-    walk(rendered, (node) => {
-      if (node.type === 'svg') svgs.push(node);
-    });
-    expect(svgs, 'the kind is carried by a glyph, not by words').toHaveLength(1);
-    expect(svgs[0].props.width).toBe(14);
-    expect(svgs[0].props['aria-hidden']).toBe('true');
-
-    const text = collectText(rendered);
-    // With no target yet, the type's own name is the honest label — and it is no longer glued to a
-    // second word with a `·` separator, which is what cost the strip ~40px per chip.
-    expect(text).toContain('AT 终端');
-    expect(text).not.toContain('·');
+    expect(entry, 'the AT Terminal sidebar row must expose an icon component').toBeDefined();
+    const icon = entry?.component as (props: { size?: number; active?: boolean }) => ElementLike;
+    const svg = icon({ size: 16, active: true });
+    expect(svg.type).toBe('svg');
+    expect(svg.props.width).toBe(16);
+    expect(svg.props['aria-hidden']).toBe('true');
+    expect(String(svg.props.className)).toContain('att-panel-icon');
+    expect(String(svg.props.className)).toContain('att-panel-icon-active');
   });
 });

@@ -1617,9 +1617,15 @@ await check('client', 'Client half satisfies the browser-bundle contract', async
   )
   assert.equal(typeof plugin.apply, 'function', 'the factory must return a plugin with apply()')
   assert.ok(Array.isArray(plugin.inject), 'the factory must return a plugin with an inject list')
-  for (const service of ['slots', 'sidebarRightTabs', 'locale']) {
+  for (const service of ['slots', 'locale', 'layout', 'shortcuts']) {
     assert.ok(plugin.inject.includes(service), `inject must list "${service}"`)
   }
+  assert.ok(source.includes('sidebar.panellist'), 'client must register a sidebar.panellist entry')
+  assert.ok(
+    source.includes('name: "main"') || source.includes("name: 'main'"),
+    'client must register a main panel'
+  )
+  assert.ok(!source.includes('sidebarRightTabs'), 'client must not register rightbar tab types')
 
   // 4. The terminal chunk, and the property that makes the split worth having.
   //

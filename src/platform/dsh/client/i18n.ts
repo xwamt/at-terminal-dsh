@@ -13,6 +13,13 @@ export const zh: Record<string, string> = {
   // The 资产 tab's own chip. It is the column's default page — see `definition()` in `main.ts`
   // for why exactly one guide entry has to stay on the registered list.
   'type.label': 'AT Terminal',
+  // The left-sidebar global panel row and the workspace header. The row label is
+  // read by the sidebar and, in the collapsed rail, becomes the tooltip.
+  'panel.label': 'AT Terminal',
+  'workspace.tabs.label': 'AT Terminal 标签页',
+  'workspace.assets': '资产',
+  'workspace.monitor': '监控',
+  'workspace.closeTab': '关闭 {name}',
   // The 终端 tab's chip, used until a server is known and then suffixed with its label. A separate
   // key so a strip holding both kinds is readable without reading the titles.
   'session.label': 'AT 终端',
@@ -485,6 +492,11 @@ export const zh: Record<string, string> = {
 
 export const en: Record<string, string> = {
   'type.label': 'AT Terminal',
+  'panel.label': 'AT Terminal',
+  'workspace.tabs.label': 'AT Terminal tabs',
+  'workspace.assets': 'Assets',
+  'workspace.monitor': 'Monitor',
+  'workspace.closeTab': 'Close {name}',
   'session.label': 'AT Terminal',
   'guide.title': 'AT Terminal',
   'guide.description': 'SSH server assets and terminals',

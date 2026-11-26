@@ -1283,7 +1283,7 @@ describe('dsh Host half — wiring', () => {
     const baseline = size(harness.tools);
     // Fixed baseline from the 19-tool build (A1 adds the opt-in apply_patch definition);
     // the ratio is the R4 budget, not a snapshot.
-    expect(baseline).toBe(6764);
+    expect(baseline).toBe(6842);
     expect(1 - size(visible) / baseline).toBeGreaterThanOrEqual(0.6);
   });
 

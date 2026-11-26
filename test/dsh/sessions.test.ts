@@ -31,6 +31,7 @@ import {
   disposeAllSessions,
   ensureSession,
   isSessionLive,
+  retainSessionKeys,
   setSessionTarget,
   type TerminalSession
 } from '../../src/platform/dsh/client/sessions';
@@ -285,5 +286,27 @@ describe('session target — locked while the PTY is live (UI2-01)', () => {
       session.state = { kind, text: '' };
       expect(isSessionLive(session), kind).toBe(kind === 'connected' || kind === 'connecting');
     }
+  });
+});
+
+describe('session inventory — the workspace store is authoritative', () => {
+  beforeEach(() => {
+    disposeAllSessions('test');
+  });
+
+  it('keeps listed sessions and disposes the rest', () => {
+    const kept = ensureSession('tab-kept');
+    const dropped = ensureSession('tab-dropped');
+
+    retainSessionKeys(['tab-kept']);
+
+    expect(ensureSession('tab-kept')).toBe(kept);
+    expect(ensureSession('tab-dropped')).not.toBe(dropped);
+  });
+
+  it('disposes everything for an empty inventory', () => {
+    const before = ensureSession('tab-one');
+    retainSessionKeys([]);
+    expect(ensureSession('tab-one')).not.toBe(before);
   });
 });

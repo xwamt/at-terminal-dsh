@@ -1546,7 +1546,7 @@ export function createOpenMonitorTool({ resolveAgentService, runInContext } = {}
     // TOOL_TIMEOUT. A second timer inside the tool would double-count.
     timeoutMs: 5000,
     description:
-      'Open the monitor; opened=false when no panel listens.',
+      'Open the monitor; opened=false when no panel listens. "tab" opens the AT Terminal main-panel monitor page.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -1562,7 +1562,7 @@ export function createOpenMonitorTool({ resolveAgentService, runInContext } = {}
         mode: {
           type: 'string',
           enum: ['hud', 'tab'],
-          description: '"hud" floats, "tab" is the sidebar pane.'
+          description: '"hud" floats, "tab" is the AT Terminal main-panel monitor page.'
         }
       },
       required: ['target']

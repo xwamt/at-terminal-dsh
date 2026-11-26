@@ -1,5 +1,5 @@
 /**
- * The **终端** tab's body: one live terminal and the file tree that follows it.
+ * The **终端** workspace tab's body: one live terminal and the file tree that follows it.
  *
  * Two pages, no more — 终端 and 文件. There is deliberately no 资产 page here: managing servers
  * belongs to the other tab kind, and a connection tab that could also edit the server list would
@@ -24,10 +24,7 @@ import { callRpc, postDiagnostic } from './channel';
 import {
   BodyLocale,
   fileActionsFrom,
-  readTabKey,
-  readTabSignal,
   useHostRead,
-  useTabParams,
   useUiSettings,
   type FileActionsService
 } from './body';
@@ -63,7 +60,6 @@ import {
   maybeAutoConnect,
   publishTabBadge,
   refusedHostKey,
-  retainSessionSignal,
   sendSessionInput,
   sendSessionResize,
   setSessionFailure,
@@ -102,15 +98,8 @@ interface ServerListResult {
   servers?: unknown;
 }
 
-/** The server a session tab was opened for, or `''` when the frame named none. */
-function requestedServerId(params: Record<string, unknown>): string {
-  const value = params.serverId;
-  return typeof value === 'string' ? value : '';
-}
-
 /**
- * The fallback key for a body the frame gave no identity — a harness render, or a frame old enough
- * not to carry `contentId`.
+ * The fallback key for a body whose owner did not supply a tab id.
  *
  * A constant rather than a random value, because two renders that cannot name their tab are the
  * *same* tab as far as anything here can tell, and minting a key per render would leak a session
@@ -155,7 +144,8 @@ interface PendingConfirm {
 
 export function AtTerminalSessionBody(props: Record<string, unknown> = {}): ReactElement {
   const t = React.useContext(BodyLocale);
-  const key = readTabKey(props) || ANONYMOUS_KEY;
+  const key = typeof props.tabKey === 'string' && props.tabKey !== '' ? props.tabKey : ANONYMOUS_KEY;
+  const requested = typeof props.serverId === 'string' ? props.serverId : '';
   const openMonitorTab =
     typeof props.openMonitorTab === 'function'
       ? (props.openMonitorTab as (options?: { serverId?: string; target?: 'hardware' | 'agent_execution' }) => boolean)
@@ -183,22 +173,14 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
       : undefined;
   const hostMenu = contextMenus !== undefined && typeof getTriggerProps === 'function';
 
-  // Live, not a one-shot read. The frame records the opener's `params` in its own `onCommitted`
-  // callback, so a body whose first render beats that write would otherwise never see what it was
-  // opened for — and a terminal tab with no target is the "double-click did not connect" report.
-  const params = useTabParams(props);
-  const signal = readTabSignal(props);
-
   const session = useSession(key);
 
   /* --------------------------------- lifetime -------------------------------- */
 
-  // Tie the session's end to the tab occurrence, and **not** to this component. The component
-  // unmounts on every tab switch, which is precisely when a close is most likely to arrive
-  // unnoticed; the listener therefore lives on the session, not on the body's cleanup.
-  React.useEffect(() => {
-    retainSessionSignal(session, signal);
-  }, [session, signal]);
+  // The workspace store owns the tab's lifetime now: it calls `disposeSession` when the
+  // tab closes, and plugin unload disposes the rest. This body must NOT end the session
+  // on unmount — switching the main panel to the Conversation unmounts it while the
+  // connection is still wanted.
 
   // Mark this session as active foreground tab while this body is mounted
   React.useEffect(() => {
@@ -211,13 +193,12 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
   /**
    * Adopt what this tab was opened for.
    *
-   * Two sources, in order, and both are needed. `params` is the frame's own channel and the only one
-   * that survives docking and a reload; the **seed** is the opener's memory of the gesture, used
-   * when the params have not landed yet (or at all) — `readTabParams` documents why they can be
-   * missing on the first render. `adoptSessionTarget` ignores both once the tab is in use, so a
-   * write that arrives after the user has already picked something cannot retarget it.
+   * `serverId` is the workspace tab's own identity, written when the tab was opened (or
+   * restored). The **seed** remains as a fallback for a body rendered outside the
+   * workspace store (harness/tests, a future embedder), where the id can be absent on the
+   * first render. `adoptSessionTarget` ignores both once the tab is in use, so a late
+   * value cannot retarget a live connection.
    */
-  const requested = requestedServerId(params);
   React.useEffect(() => {
     if (requested !== '') {
       adoptSessionTarget(session, requested);
@@ -246,7 +227,7 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
   React.useEffect(() => {
     postDiagnostic(
       'info',
-      `at-terminal session body mount key=${key} params=${JSON.stringify(params)} target=${session.serverId} buffered=${session.retainedBytes}/${session.retained.length}`,
+      `at-terminal session body mount key=${key} server=${requested || '(none)'} target=${session.serverId} buffered=${session.retainedBytes}/${session.retained.length}`,
       'session',
       null,
       null
@@ -1701,7 +1682,7 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
 
   return h(
     'div',
-    { className: 'att-root', 'data-at-terminal-body': session.page, ref: sftpRootRef },
+    { className: 'att-root att-workspace-surface', 'data-at-terminal-body': session.page, ref: sftpRootRef },
     children
   );
 }

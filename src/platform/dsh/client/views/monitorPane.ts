@@ -6,8 +6,19 @@ import { HardwareMonitorView } from './monitorHardware';
 import { AgentMonitorView } from './monitorAgent';
 import { h, type El } from './shared';
 
+/** The floating window's switch: the minimal face the monitor page needs from the HUD. */
+export interface MonitorHudFace {
+  isVisible(): boolean;
+  subscribe(listener: (visible: boolean) => void): () => void;
+  toggle(): void;
+}
+
 export interface AtTerminalMonitorBodyProps {
   t: Translate;
+  /** Selected monitor page; the workspace tab supplies it. */
+  initialTarget?: 'hardware' | 'agent_execution';
+  /** Explicit server target; absent/empty means follow the active connection. */
+  initialServerId?: string;
   /**
    * The floating window's switch, so the pane can turn it back on.
    *
@@ -16,27 +27,13 @@ export interface AtTerminalMonitorBodyProps {
    * were a restart or asking the agent. The pane is where a user looking for the monitor already
    * is, so the switch lives in its header next to refresh.
    */
-  hud?: {
-    isVisible(): boolean;
-    subscribe(listener: (visible: boolean) => void): () => void;
-    toggle(): void;
-  };
-  useTabInfo?: () => {
-    sidebar?: { expanded: boolean; fullscreen: boolean };
-    panel?: { id: string };
-    tab?: {
-      id: string;
-      kind: string;
-      navigation?: { params?: { target?: 'hardware' | 'agent_execution'; serverId?: string } };
-    };
-  };
+  hud?: MonitorHudFace;
 }
 
 export function AtTerminalMonitorBody(props: AtTerminalMonitorBodyProps): El {
-  const { t, useTabInfo } = props;
-  const tabInfo = useTabInfo ? useTabInfo() : undefined;
-  const initialTarget = tabInfo?.tab?.navigation?.params?.target ?? 'hardware';
-  const initialServerId = tabInfo?.tab?.navigation?.params?.serverId ?? '';
+  const { t } = props;
+  const initialTarget = props.initialTarget ?? 'hardware';
+  const initialServerId = props.initialServerId ?? '';
 
   const [activeTab, setActiveTab] = useState<'hardware' | 'agent_execution'>(initialTarget);
   const [servers, setServers] = useState<ServerView[]>([]);
@@ -80,17 +77,19 @@ export function AtTerminalMonitorBody(props: AtTerminalMonitorBodyProps): El {
     };
   }, []);
 
-  // Sync navigation params when changed from outside (e.g. Agent openMonitor)
+  // Sync a retargeted monitor tab: the workspace store reuses one tab when the Agent opens
+  // `mode:'tab'` again, so the props can change without the component remounting.
   useEffect(() => {
-    const navTarget = tabInfo?.tab?.navigation?.params?.target;
-    if (navTarget === 'hardware' || navTarget === 'agent_execution') {
-      setActiveTab(navTarget);
+    if (props.initialTarget === 'hardware' || props.initialTarget === 'agent_execution') {
+      setActiveTab(props.initialTarget);
     }
-    const navServerId = tabInfo?.tab?.navigation?.params?.serverId;
-    if (navServerId) {
-      setSelectedServerId(navServerId);
+  }, [props.initialTarget]);
+
+  useEffect(() => {
+    if (props.initialServerId !== undefined) {
+      setSelectedServerId(props.initialServerId);
     }
-  }, [tabInfo?.tab?.navigation?.params?.target, tabInfo?.tab?.navigation?.params?.serverId]);
+  }, [props.initialServerId]);
 
   // Fetch metrics and snapshot
   const refresh = async () => {

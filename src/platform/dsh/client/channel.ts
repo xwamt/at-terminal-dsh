@@ -16,35 +16,10 @@ import {
   type MonitorControlMessage,
   rpcError
 } from './models';
+import { PANEL_ID } from './panel';
 
 /** The channel's route prefix, mirroring `dsh/channel.js`'s `PREFIX`. */
 export const CHANNEL_PREFIX = '/dsh-at-terminal';
-
-/** The tab kind this package owns. A new kind, so the official `terminal` is untouched. */
-export const KIND = 'at-terminal';
-
-/**
- * The second tab kind: **one live terminal**, its file tree, and nothing else.
- */
-export const KIND_SESSION = 'at-terminal-session';
-
-/**
- * The third tab kind: **monitor floating pane** for hardware metrics & agent status.
- */
-export const KIND_MONITOR = 'at-terminal-monitor';
-
-/** This implementation's identity, and the key the tab-type registry holds it under. */
-export const ID = '@at-series/dsh-at-terminal';
-
-/**
- * The session kind's registry id, and therefore the slot key its body and chip register under.
- */
-export const ID_SESSION = '@at-series/dsh-at-terminal/session';
-
-/**
- * The monitor kind's registry id, and slot key for monitor body and chip.
- */
-export const ID_MONITOR = '@at-series/dsh-at-terminal/monitor';
 
 let requestSeq = 0;
 
@@ -371,7 +346,7 @@ export function installDiagnostics(): void {
 export function announceToHost(): void {
   try {
     const params = {
-      kind: KIND,
+      kind: PANEL_ID,
       origin: typeof location === 'undefined' ? null : location.origin,
       href: typeof location === 'undefined' ? null : location.href,
       userAgent: typeof navigator === 'undefined' ? null : navigator.userAgent

@@ -169,16 +169,6 @@ export interface TerminalSession {
    * what stops a late `params` write from retargeting a tab whose connect is already in flight.
    */
   autoConnected: boolean;
-  /**
-   * Whether the frame's open-tab inventory has ever listed this session's tab.
-   *
-   * The reaper only removes a session it has seen listed and now does not find, because the
-   * inventory starts from saved layouts and a momentarily empty snapshot must not be read as
-   * "every tab closed".
-   */
-  confirmedOpen: boolean;
-  /** The tab occurrence's abort signal, kept so a close is noticed even while unmounted. */
-  signal?: AbortSignal;
 }
 
 const sessions = new Map<string, TerminalSession>();
@@ -375,7 +365,6 @@ function createSession(key: string): TerminalSession {
     replayBacklog: [],
     listeners: new Set(),
     autoConnected: false,
-    confirmedOpen: false,
     frames: createTerminalFrameHandler({
       requestOpen: () => {
         const size = engineSize(session);
@@ -629,114 +618,19 @@ export function disposeAllSessions(why = 'unload'): void {
 }
 
 /**
- * The content ids the frame's open-tab inventory last listed.
+ * Keep only the sessions whose keys are in `keys`.
  *
- * Kept because one of the two things that can end a session is the occurrence signal, and that
- * signal on its own is not proof: it is read here purely as a **cross-check** (see
- * `retainSessionSignal`). Written by `retainSessions`, which `main.ts` subscribes to the inventory.
+ * The workspace store is the sole tab inventory for the main panel. It calls this after
+ * every mutation as a backstop: a session with no tab (a failed restore, a body that
+ * mounted before its store commit, a future embedder) must not keep an SSH connection
+ * alive with no UI to reach it. Explicit closes call `disposeSession` directly, so this
+ * normally finds nothing to reap.
  */
-const openKeys = new Set<string>();
-
-/**
- * Reconcile with the frame's open-tab inventory: mark what is open, reap what is gone.
- *
- * This is the official `webTerminals.retainTabs` shape, and holding is the half that matters — a
- * listed tab keeps its connection whether or not its body is mounted, which is what makes switching
- * tabs free. Reaping is deliberately narrow, because the two ways to get it wrong cost very
- * different things: a false positive kills an SSH session the user is using, a false negative leaves
- * one until `disposeAllSessions` sweeps it on unload.
- *
- * So a session is reaped only when the inventory has dropped its key **and** one of these holds:
- *
- * - its occurrence signal has already aborted — the tab's record left the layout, which is the
- *   frame's own account of the same event; or
- * - no signal was ever registered, so nothing else will ever speak for the session.
- *
- * The inventory alone is not enough. It is a **derived** view — assembled per session store, and a
- * store that is re-adopted publishes an empty membership for the moment before its layout lands —
- * and reading that moment as "every tab closed" is a plausible way for a background terminal to be
- * killed by the very subscription that is supposed to be holding it open. Requiring the signal to
- * agree makes the reaper act only on two witnesses.
- */
-export function retainSessions(tabs: ReadonlyArray<{ contentId?: unknown }>): void {
-  const open = new Set<string>();
-  for (const tab of tabs) {
-    const contentId = tab.contentId;
-    if (typeof contentId === 'string' && contentId !== '') open.add(contentId);
+export function retainSessionKeys(keys: Iterable<string>): void {
+  const keep = new Set(keys);
+  for (const key of [...sessions.keys()]) {
+    if (!keep.has(key)) disposeSession(key, true, 'workspace-reap');
   }
-  recordInventory(open);
-  for (const [key, session] of [...sessions]) {
-    if (open.has(key)) {
-      session.confirmedOpen = true;
-      continue;
-    }
-    if (!session.confirmedOpen) continue;
-    if (session.signal !== undefined && !session.signal.aborted) {
-      // Contradiction: the frame still holds this tab's occurrence, so it has not been closed —
-      // whatever emptied this snapshot was something else.
-      postDiagnostic(
-        'info',
-        `at-terminal inventory-drop-ignored key=${key} (occurrence not aborted)`,
-        'session',
-        null,
-        null
-      );
-      continue;
-    }
-    disposeSession(key, true, 'inventory-reap');
-  }
-}
-
-/** Replace the cached inventory and log the change — the one line that shows a held session losing its tab. */
-function recordInventory(open: ReadonlySet<string>): void {
-  const next = [...open].sort().join(' ');
-  const previous = [...openKeys].sort().join(' ');
-  openKeys.clear();
-  for (const key of open) openKeys.add(key);
-  if (next !== previous) {
-    postDiagnostic('info', `at-terminal inventory [${next}]`, 'session', null, null);
-  }
-}
-
-/**
- * Tie a session's life to its tab occurrence.
- *
- * `tab.signal` aborts when the tab's record leaves the layout — a real close, a docking away, an
- * unload — and **not** when the body merely stops being the visible one. Registering the
- * listener here rather than in the body's cleanup is the point: the body is unmounted exactly
- * when a close is most likely to arrive, so a listener that lives with the body would miss it.
- *
- * The abort is **cross-checked against the inventory** before it is believed, because a session that
- * dies while its tab is still open is the worse of the two failures and the harder one to notice.
- * A real removal is visible to both witnesses — `TabDomain.sync` aborts the signal from the same
- * layout commit that empties the inventory entry, and the inventory is published first — so an abort
- * that arrives while the frame still lists the tab did not mean "the tab is gone", and acting on it
- * would be acting on evidence the frame itself contradicts.
- */
-export function retainSessionSignal(session: TerminalSession, signal: AbortSignal | undefined): void {
-  if (signal === undefined) return;
-  if (session.signal === signal) {
-    if (signal.aborted) closeOnSignalAbort(session);
-    return;
-  }
-  session.signal = signal;
-  signal.addEventListener('abort', () => closeOnSignalAbort(session));
-  if (signal.aborted) closeOnSignalAbort(session);
-}
-
-/** The occurrence's abort arrived. Believe it only if the inventory agrees the tab is gone. */
-function closeOnSignalAbort(session: TerminalSession): void {
-  if (openKeys.has(session.key)) {
-    postDiagnostic(
-      'info',
-      `at-terminal occurrence-abort-ignored key=${session.key} (tab still listed)`,
-      'session',
-      null,
-      null
-    );
-    return;
-  }
-  disposeSession(session.key, false, 'occurrence-abort');
 }
 
 /**

@@ -39,10 +39,7 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 var main_exports = {};
 __export(main_exports, {
   apply: () => apply,
-  definition: () => definition,
-  inject: () => inject,
-  monitorDefinition: () => monitorDefinition,
-  sessionDefinition: () => sessionDefinition
+  inject: () => inject
 });
 module.exports = __toCommonJS(main_exports);
 var import_react14 = require("react");
@@ -408,8 +405,11 @@ function formatThroughput(bytesPerSec) {
   return !Number.isFinite(bytesPerSec) || bytesPerSec <= 0 ? "0 B/s" : bytesPerSec < 1024 ? `${Math.round(bytesPerSec)} B/s` : bytesPerSec < 1024 * 1024 ? `${(bytesPerSec / 1024).toFixed(1)} KB/s` : `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
 }
 
+// src/platform/dsh/client/panel.ts
+var PANEL_ID = "at-terminal", LEGACY_KINDS = ["at-terminal", "at-terminal-session", "at-terminal-monitor"];
+
 // src/platform/dsh/client/channel.ts
-var CHANNEL_PREFIX = "/dsh-at-terminal", KIND = "at-terminal", KIND_SESSION = "at-terminal-session", KIND_MONITOR = "at-terminal-monitor", ID = "@at-series/dsh-at-terminal", ID_SESSION = "@at-series/dsh-at-terminal/session", ID_MONITOR = "@at-series/dsh-at-terminal/monitor", requestSeq = 0;
+var CHANNEL_PREFIX = "/dsh-at-terminal", requestSeq = 0;
 async function callRpc(method, params, options) {
   requestSeq += 1;
   let payload = JSON.stringify({ id: requestSeq, method, params });
@@ -586,7 +586,7 @@ function installDiagnostics() {
 function announceToHost() {
   try {
     let params = {
-      kind: KIND,
+      kind: PANEL_ID,
       origin: typeof location > "u" ? null : location.origin,
       href: typeof location > "u" ? null : location.href,
       userAgent: typeof navigator > "u" ? null : navigator.userAgent
@@ -607,6 +607,13 @@ var NS = "atTerminal", zh = {
   // The 资产 tab's own chip. It is the column's default page — see `definition()` in `main.ts`
   // for why exactly one guide entry has to stay on the registered list.
   "type.label": "AT Terminal",
+  // The left-sidebar global panel row and the workspace header. The row label is
+  // read by the sidebar and, in the collapsed rail, becomes the tooltip.
+  "panel.label": "AT Terminal",
+  "workspace.tabs.label": "AT Terminal \u6807\u7B7E\u9875",
+  "workspace.assets": "\u8D44\u4EA7",
+  "workspace.monitor": "\u76D1\u63A7",
+  "workspace.closeTab": "\u5173\u95ED {name}",
   // The 终端 tab's chip, used until a server is known and then suffixed with its label. A separate
   // key so a strip holding both kinds is readable without reading the titles.
   "session.label": "AT \u7EC8\u7AEF",
@@ -1075,6 +1082,11 @@ var NS = "atTerminal", zh = {
   "settings.trust.failed": "\u64CD\u4F5C\u5931\u8D25\uFF1A{message}"
 }, en = {
   "type.label": "AT Terminal",
+  "panel.label": "AT Terminal",
+  "workspace.tabs.label": "AT Terminal tabs",
+  "workspace.assets": "Assets",
+  "workspace.monitor": "Monitor",
+  "workspace.closeTab": "Close {name}",
   "session.label": "AT Terminal",
   "guide.title": "AT Terminal",
   "guide.description": "SSH server assets and terminals",
@@ -1479,550 +1491,10 @@ var NS = "atTerminal", zh = {
 };
 
 // src/platform/dsh/client/body.ts
-var import_react4 = __toESM(require("react"), 1);
-
-// src/platform/dsh/client/sessions.ts
-var import_react = __toESM(require("react"), 1);
-
-// src/platform/dsh/client/flow.ts
-function createFlowController(options) {
-  let pauseAt = options.pauseBytes ?? 262144, resumeAt = options.resumeBytes ?? 65536, outstanding = 0, paused = !1;
-  return {
-    produced(bytes) {
-      bytes <= 0 || (outstanding += bytes, !paused && outstanding > pauseAt && (paused = !0, options.onPauseChange(!0)));
-    },
-    rendered(bytes) {
-      bytes <= 0 || (outstanding = Math.max(0, outstanding - bytes), paused && outstanding < resumeAt && (paused = !1, options.onPauseChange(!1)));
-    },
-    reset() {
-      outstanding = 0, paused && (paused = !1);
-    },
-    get paused() {
-      return paused;
-    },
-    get outstanding() {
-      return outstanding;
-    }
-  };
-}
-
-// src/platform/dsh/client/frames.ts
-function createTerminalFrameHandler(deps) {
-  return {
-    handle(raw) {
-      let message;
-      try {
-        message = JSON.parse(String(raw));
-      } catch {
-        return;
-      }
-      if (message === null || typeof message != "object") return;
-      let type = message.type;
-      if (type === "hello") {
-        deps.requestOpen();
-        return;
-      }
-      if (type === "terminal.opened") {
-        deps.onOpened(text(message.terminalId));
-        return;
-      }
-      if (type === "terminal.output") {
-        if (typeof message.data != "string" || message.data === "") return;
-        let bytes;
-        try {
-          bytes = decodeBase64Frame(message.data);
-        } catch (error) {
-          let failure2 = asFailure(error);
-          deps.onError({ code: failure2.code, message: failure2.message, fingerprint: "" });
-          return;
-        }
-        if (bytes.length === 0) return;
-        deps.onOutput(bytes);
-        return;
-      }
-      if (type === "terminal.status") {
-        let state = typeof message.state == "string" ? message.state : "disconnected";
-        deps.onState({
-          kind: state === "connected" || state === "connecting" || state === "disconnected" ? state : "disconnected",
-          text: text(message.text)
-        });
-        return;
-      }
-      if (type === "terminal.error") {
-        let host = typeof message.host == "string" && message.host !== "" ? message.host : void 0, port = typeof message.port == "number" ? message.port : void 0;
-        deps.onError({
-          code: text(message.code) || "terminal-error",
-          message: text(message.message),
-          fingerprint: text(message.fingerprint),
-          ...host === void 0 ? {} : { host },
-          ...port === void 0 ? {} : { port }
-        });
-        return;
-      }
-      if (type === "terminal.closed") {
-        deps.onState({ kind: "disconnected", text: "" }), deps.onClosed(text(message.reason));
-        return;
-      }
-      if (type === "error") {
-        deps.onError({ code: "frame-error", message: text(message.message), fingerprint: "" });
-        return;
-      }
-      type === "bye" && deps.onState({ kind: "disconnected", text: "" });
-    }
-  };
-}
-
-// src/platform/dsh/client/sessions.ts
-var TERMINAL_ID = "at-terminal-pane", RETAIN_LIMIT_BYTES = 4 * 1024 * 1024, RETAIN_LIMIT_CHUNKS = 2e4, RESET_BYTES = new Uint8Array(
-  [..."\x1B[0m\x1B[2J\x1B[3J\x1B[H"].map((char) => char.charCodeAt(0))
-), sessions = /* @__PURE__ */ new Map(), activeSessionKey = null, activeTerminalListeners = /* @__PURE__ */ new Set();
-function getActiveTerminalState() {
-  let connectedSessions = Array.from(sessions.values()).filter((session) => session.state.kind === "connected"), active = activeSessionKey === null ? void 0 : sessions.get(activeSessionKey), target = active !== void 0 && active.state.kind === "connected" ? active : connectedSessions[0], hasAnyConnected = connectedSessions.length > 0, activeKey = target?.key ?? null, activeServerId = target?.serverId ?? null, activeLabel = target === void 0 ? null : badges.get(target.key)?.label || target.serverId;
-  return {
-    activeKey,
-    activeServerId,
-    activeLabel,
-    isConnected: target !== void 0,
-    hasAnyConnected
-  };
-}
-function subscribeActiveTerminal(listener) {
-  return activeTerminalListeners.add(listener), () => {
-    activeTerminalListeners.delete(listener);
-  };
-}
-function notifyActiveTerminal() {
-  let state = getActiveTerminalState();
-  for (let listener of activeTerminalListeners)
-    try {
-      listener(state);
-    } catch {
-    }
-}
-function markSessionActive(key) {
-  key && activeSessionKey !== key && (activeSessionKey = key, notifyActiveTerminal());
-}
-function unmarkSessionActive(key) {
-  key && activeSessionKey === key && (activeSessionKey = null, notifyActiveTerminal());
-}
-function notify(session) {
-  for (let listener of [...session.listeners])
-    try {
-      listener();
-    } catch {
-    }
-  notifyActiveTerminal();
-}
-var badges = /* @__PURE__ */ new Map(), badgeListeners = /* @__PURE__ */ new Set();
-function publishTabBadge(key, badge) {
-  if (key === "") return;
-  let current = badges.get(key);
-  if (!(current !== void 0 && current.label === badge.label && current.kind === badge.kind)) {
-    badges.set(key, badge);
-    for (let listener of badgeListeners) listener();
-    notifyActiveTerminal();
-  }
-}
-function clearTabBadge(key) {
-  if (!(key === "" || !badges.delete(key))) {
-    for (let listener of badgeListeners) listener();
-    notifyActiveTerminal();
-  }
-}
-function useTabBadge(key) {
-  let [, bump] = import_react.default.useReducer((value) => value + 1, 0);
-  return import_react.default.useEffect(() => {
-    let listener = () => bump();
-    return badgeListeners.add(listener), () => {
-      badgeListeners.delete(listener);
-    };
-  }, []), key === "" ? void 0 : badges.get(key);
-}
-function createSession(key) {
-  let session = {
-    key,
-    createdAt: Date.now(),
-    serverId: "",
-    page: "terminal",
-    state: { kind: "idle", text: "" },
-    failure: null,
-    reason: "",
-    connectError: null,
-    trusted: null,
-    hostTerminalId: "",
-    socket: null,
-    flow: null,
-    engine: null,
-    opened: !1,
-    retained: [],
-    retainedBytes: 0,
-    truncated: !1,
-    replaying: !1,
-    replayBacklog: [],
-    listeners: /* @__PURE__ */ new Set(),
-    autoConnected: !1,
-    confirmedOpen: !1,
-    frames: createTerminalFrameHandler({
-      requestOpen: () => {
-        let size = engineSize(session);
-        sendWs(session, {
-          type: "terminal.open",
-          id: TERMINAL_ID,
-          serverId: session.serverId,
-          rows: size.rows,
-          cols: size.cols
-        });
-      },
-      onOpened: (terminalId) => {
-        session.opened = !0, session.state = { kind: "connected", text: "" }, session.failure = null, session.hostTerminalId = terminalId;
-        let size = engineSize(session);
-        sendWs(session, { type: "terminal.resize", id: TERMINAL_ID, rows: size.rows, cols: size.cols }), notify(session);
-      },
-      onState: (state) => {
-        session.state = state, notify(session);
-      },
-      onOutput: (bytes) => {
-        session.flow?.produced(bytes.length), consume(session, bytes);
-      },
-      onError: (failure2) => {
-        session.failure = failure2, session.state.kind === "connecting" && (session.state = { kind: "disconnected", text: "" }), notify(session);
-      },
-      onClosed: (reason) => {
-        session.state = { kind: "disconnected", text: "" }, session.reason = reason, notify(session);
-      }
-    })
-  };
-  return sessions.set(key, session), session;
-}
-function ensureSession(key) {
-  return sessions.get(key) ?? createSession(key);
-}
-function useSession(key) {
-  let session = ensureSession(key), [, bump] = import_react.default.useReducer((value) => value + 1, 0);
-  return import_react.default.useEffect(() => {
-    let listener = () => bump();
-    return session.listeners.add(listener), () => {
-      session.listeners.delete(listener);
-    };
-  }, [key]), session;
-}
-var SEED_TTL_MS = 3e3, seed = null;
-function stashSessionSeed(serverId) {
-  let wanted = text(serverId);
-  seed = wanted === "" ? null : { serverId: wanted, at: Date.now() };
-}
-function takeSessionSeed(createdAt) {
-  let held = seed;
-  return held === null || Date.now() - held.at > SEED_TTL_MS || held.at > createdAt ? "" : (seed = null, held.serverId);
-}
-function adoptSessionTarget(session, serverId, source = "params") {
-  let wanted = text(serverId);
-  return wanted === "" || session.serverId === wanted ? !1 : session.serverId !== "" || session.autoConnected ? (postDiagnostic(
-    "info",
-    `at-terminal target-ignored key=${session.key} serverId=${wanted} source=${source} keeping=${session.serverId}`,
-    "session",
-    null,
-    null
-  ), !1) : (session.serverId = wanted, postDiagnostic(
-    "info",
-    `at-terminal target-adopted key=${session.key} serverId=${wanted} source=${source}`,
-    "session",
-    null,
-    null
-  ), notify(session), !0);
-}
-function maybeAutoConnect(session, serverId) {
-  let wanted = text(serverId);
-  wanted === "" || session.autoConnected || (session.autoConnected = !0, !(session.socket !== null || session.state.kind !== "idle") && (postDiagnostic(
-    "info",
-    `at-terminal auto-connect key=${session.key} serverId=${wanted}`,
-    "session",
-    null,
-    null
-  ), connectSession(session)));
-}
-function disposeSession(key, notifyHost = !0, why = "unspecified") {
-  let session = sessions.get(key);
-  if (session === void 0) return;
-  postDiagnostic(
-    "info",
-    `at-terminal dispose key=${key} why=${why} socket=${session.socket === null ? "none" : "open"} state=${session.state.kind} target=${session.serverId}`,
-    "session",
-    null,
-    null
-  ), sessions.delete(key), activeSessionKey === key && (activeSessionKey = null), teardown(session, notifyHost), clearTabBadge(key);
-  let listeners = [...session.listeners];
-  session.listeners.clear();
-  for (let listener of listeners)
-    try {
-      listener();
-    } catch {
-    }
-  notifyActiveTerminal();
-}
-function disposeAllSessions(why = "unload") {
-  for (let key of [...sessions.keys()]) disposeSession(key, !0, why);
-}
-var openKeys = /* @__PURE__ */ new Set();
-function retainSessions(tabs) {
-  let open = /* @__PURE__ */ new Set();
-  for (let tab of tabs) {
-    let contentId = tab.contentId;
-    typeof contentId == "string" && contentId !== "" && open.add(contentId);
-  }
-  recordInventory(open);
-  for (let [key, session] of [...sessions]) {
-    if (open.has(key)) {
-      session.confirmedOpen = !0;
-      continue;
-    }
-    if (session.confirmedOpen) {
-      if (session.signal !== void 0 && !session.signal.aborted) {
-        postDiagnostic(
-          "info",
-          `at-terminal inventory-drop-ignored key=${key} (occurrence not aborted)`,
-          "session",
-          null,
-          null
-        );
-        continue;
-      }
-      disposeSession(key, !0, "inventory-reap");
-    }
-  }
-}
-function recordInventory(open) {
-  let next = [...open].sort().join(" "), previous = [...openKeys].sort().join(" ");
-  openKeys.clear();
-  for (let key of open) openKeys.add(key);
-  next !== previous && postDiagnostic("info", `at-terminal inventory [${next}]`, "session", null, null);
-}
-function retainSessionSignal(session, signal) {
-  if (signal !== void 0) {
-    if (session.signal === signal) {
-      signal.aborted && closeOnSignalAbort(session);
-      return;
-    }
-    session.signal = signal, signal.addEventListener("abort", () => closeOnSignalAbort(session)), signal.aborted && closeOnSignalAbort(session);
-  }
-}
-function closeOnSignalAbort(session) {
-  if (openKeys.has(session.key)) {
-    postDiagnostic(
-      "info",
-      `at-terminal occurrence-abort-ignored key=${session.key} (tab still listed)`,
-      "session",
-      null,
-      null
-    );
-    return;
-  }
-  disposeSession(session.key, !1, "occurrence-abort");
-}
-function isSessionLive(session) {
-  return session.state.kind === "connected" || session.state.kind === "connecting";
-}
-function setSessionTarget(session, serverId) {
-  if (session.serverId !== serverId) {
-    if (isSessionLive(session)) {
-      postDiagnostic(
-        "info",
-        `at-terminal target-locked key=${session.key} wanted=${serverId} keeping=${session.serverId} state=${session.state.kind}`,
-        "session",
-        null,
-        null
-      );
-      return;
-    }
-    session.serverId = serverId, notify(session);
-  }
-}
-function setSessionFailure(session, failure2) {
-  session.failure = failure2, notify(session);
-}
-function setSessionPage(session, page) {
-  session.page !== page && (session.page = page, notify(session));
-}
-function sendWs(session, message) {
-  let socket = session.socket;
-  if (!(socket === null || socket.readyState !== 1))
-    try {
-      socket.send(JSON.stringify(message));
-    } catch {
-    }
-}
-function sendSessionInput(session, data) {
-  data === "" || !session.opened || sendWs(session, { type: "terminal.input", id: TERMINAL_ID, data });
-}
-function sendSessionResize(session, rows, cols) {
-  session.opened && sendWs(session, { type: "terminal.resize", id: TERMINAL_ID, rows, cols });
-}
-function engineSize(session) {
-  let engine = session.engine;
-  return engine !== null && engine.rows > 0 && engine.cols > 0 ? { rows: engine.rows, cols: engine.cols } : { rows: 24, cols: 80 };
-}
-function dropRetainedHead(session, count2) {
-  if (!(count2 <= 0)) {
-    if (count2 >= session.retained.length) {
-      session.retained = [], session.retainedBytes = 0;
-      return;
-    }
-    session.retained.splice(0, count2);
-  }
-}
-function consume(session, bytes) {
-  if (session.retained.push(bytes), session.retainedBytes += bytes.length, session.retained.length > RETAIN_LIMIT_CHUNKS || session.retainedBytes > RETAIN_LIMIT_BYTES) {
-    session.truncated = !0;
-    let dropCount = 0, droppedBytes = 0;
-    for (; (session.retained.length - dropCount > RETAIN_LIMIT_CHUNKS || session.retainedBytes - droppedBytes > RETAIN_LIMIT_BYTES) && dropCount < session.retained.length; )
-      droppedBytes += session.retained[dropCount].length, dropCount += 1;
-    session.retainedBytes -= droppedBytes, dropRetainedHead(session, dropCount);
-  }
-  let engine = session.engine;
-  if (engine !== null) {
-    if (session.replaying) {
-      session.replayBacklog.push(bytes);
-      return;
-    }
-    engine.writeOutput(bytes, (byteLength) => session.flow?.rendered(byteLength));
-  }
-}
-function teardown(session, notifyHost) {
-  session.opened = !1, session.hostTerminalId = "", session.flow?.reset(), session.flow = null;
-  let socket = session.socket;
-  if (session.socket = null, socket !== null) {
-    if (notifyHost)
-      try {
-        socket.readyState === 1 && socket.send(JSON.stringify({ type: "terminal.close", id: TERMINAL_ID }));
-      } catch {
-      }
-    socket.onopen = null, socket.onmessage = null, socket.onerror = null, socket.onclose = null;
-    try {
-      socket.close();
-    } catch {
-    }
-  }
-}
-async function connectSession(session) {
-  let wanted = text(session.serverId);
-  if (wanted === "") {
-    session.connectError = "terminal.pick", session.page = "terminal", notify(session);
-    return;
-  }
-  session.serverId = wanted, session.connectError = null, session.failure = null, session.reason = "", session.trusted = null, session.page = "terminal", teardown(session, !1), session.retained = [], session.retainedBytes = 0, session.truncated = !1, notify(session);
-  let pageLocation = typeof window > "u" ? void 0 : window.location, pageHasWebOrigin = pageLocation !== void 0 && (pageLocation.protocol === "http:" || pageLocation.protocol === "https:"), url;
-  try {
-    if (pageHasWebOrigin)
-      url = resolveSocketUrl(pageLocation, null);
-    else {
-      let endpoints = await callRpc("channel.info", {}).catch(() => null);
-      url = resolveSocketUrl(pageLocation, endpoints);
-    }
-  } catch (error) {
-    session.state = { kind: "idle", text: "" }, session.connectError = asFailure(error).code === "no-origin" ? "terminal.noOrigin" : "terminal.noWsEndpoint", notify(session);
-    return;
-  }
-  if (sessions.get(session.key) !== session) return;
-  let WebSocketImpl = typeof window < "u" && typeof window.WebSocket == "function" ? window.WebSocket : void 0;
-  if (WebSocketImpl === void 0) {
-    session.state = { kind: "idle", text: "" }, session.connectError = "terminal.noWebSocket", notify(session);
-    return;
-  }
-  if (sessions.get(session.key) !== session) return;
-  if (session.flow = createFlowController({
-    onPauseChange: (paused) => sendWs(session, { type: "terminal.pause", id: TERMINAL_ID, paused })
-  }), session.state = { kind: "connecting", text: "" }, notify(session), sessions.get(session.key) !== session) {
-    session.flow?.reset(), session.flow = null;
-    return;
-  }
-  let socket = new WebSocketImpl(url);
-  session.socket = socket, socket.onopen = () => postDiagnostic("info", `at-terminal ws-open key=${session.key} url=${url}`, "session", null, null), socket.onmessage = (event) => session.frames.handle(event?.data), socket.onerror = () => {
-    postDiagnostic("error", `at-terminal ws-error key=${session.key} url=${url}`, "session", null, null), session.opened = !1, session.failure = { code: "websocket-error", message: url, fingerprint: "" }, session.state = { kind: "disconnected", text: "" }, notify(session);
-  }, socket.onclose = (event) => {
-    session.socket === socket && (postDiagnostic(
-      "info",
-      `at-terminal ws-close key=${session.key} code=${String(event?.code ?? "?")} clean=${String(event?.wasClean ?? "?")} reason=${String(event?.reason ?? "")}`,
-      "session",
-      null,
-      null
-    ), session.socket = null, session.opened = !1, session.state.kind !== "disconnected" && (session.state = { kind: "disconnected", text: "" }), notify(session));
-  };
-}
-function disconnectSession(session) {
-  teardown(session, !0), session.state = { kind: "disconnected", text: "" }, session.reason = "", notify(session);
-}
-function attachEngine(session, engine) {
-  session.engine = engine;
-  let { retained, truncated } = session;
-  session.replayBacklog = [], session.replaying = !0;
-  let drainBacklog = () => {
-    session.replaying = !1;
-    let held = session.replayBacklog;
-    session.replayBacklog = [];
-    for (let bytes of held)
-      engine.writeOutput(bytes, (byteLength) => session.flow?.rendered(byteLength));
-  };
-  truncated && engine.writeOutput(RESET_BYTES, () => {
-  });
-  let BATCH_LIMIT = 64 * 1024, batchBuffer = [], batchBytes = 0, flushBatch = () => {
-    if (batchBuffer.length !== 0) {
-      if (batchBuffer.length === 1) {
-        let b = batchBuffer[0];
-        engine.writeOutput(b, (byteLength) => session.flow?.rendered(byteLength));
-      } else {
-        let merged = new Uint8Array(batchBytes), offset = 0;
-        for (let piece of batchBuffer)
-          merged.set(piece, offset), offset += piece.length;
-        engine.writeOutput(merged, (byteLength) => session.flow?.rendered(byteLength));
-      }
-      batchBuffer = [], batchBytes = 0;
-    }
-  };
-  for (let bytes of retained)
-    batchBuffer.push(bytes), batchBytes += bytes.length, batchBytes >= BATCH_LIMIT && flushBatch();
-  flushBatch(), drainBacklog(), postDiagnostic(
-    "info",
-    `at-terminal replay key=${session.key} chunks=${retained.length} bytes=${session.retainedBytes} truncated=${String(truncated)}`,
-    "session",
-    null,
-    null
-  ), engine.fit();
-}
-function detachEngine(session, engine) {
-  session.engine === engine && (session.engine = null);
-}
-async function trustSessionHost(session) {
-  let refused = session.failure;
-  if (refused === null) return;
-  let payload = await callRpc("terminal.trustHost", {
-    serverId: text(session.serverId),
-    fingerprint: text(refused.fingerprint),
-    // The refused host, not the selected one: with a jump host these differ, and sending only
-    // the serverId records the accepted key under the wrong address — which is what left the
-    // bastion permanently untrusted while the store looked updated.
-    ...refused.host === void 0 ? {} : { host: refused.host, ...refused.port === void 0 ? {} : { port: refused.port } }
-  }) ?? {};
-  session.failure = null;
-  let retry = connectSession(session);
-  session.trusted = { host: text(payload.host), port: Number(payload.port) || 0 }, notify(session), await retry;
-}
-async function forgetSessionHost(session) {
-  let refused = session.failure;
-  if (refused === null) return;
-  let payload = await callRpc("terminal.forgetHost", {
-    serverId: text(session.serverId),
-    ...refused.host === void 0 ? {} : { host: refused.host, ...refused.port === void 0 ? {} : { port: refused.port } }
-  }) ?? {};
-  session.failure = null;
-  let retry = connectSession(session);
-  session.trusted = { host: text(payload.host), port: Number(payload.port) || 0 }, notify(session), await retry;
-}
-function refusedHostKey(session) {
-  return session.failure !== null && session.failure.fingerprint !== "" ? session.failure : null;
-}
+var import_react3 = __toESM(require("react"), 1);
 
 // src/platform/dsh/client/menuFocus.ts
-var import_react2 = __toESM(require("react"), 1);
+var import_react = __toESM(require("react"), 1);
 
 // src/platform/dsh/client/listNav.ts
 function nextIndex(current, total, key) {
@@ -2080,10 +1552,10 @@ function resolveSftpMenuActions(value) {
   return resolveMenuActions(sftpMenuBuilders, value);
 }
 function useMenuFocus(open, onClose) {
-  let ref = import_react2.default.useRef(null), closeRef = import_react2.default.useRef(onClose);
-  return import_react2.default.useEffect(() => {
+  let ref = import_react.default.useRef(null), closeRef = import_react.default.useRef(onClose);
+  return import_react.default.useEffect(() => {
     closeRef.current = onClose;
-  }, [onClose]), import_react2.default.useEffect(() => {
+  }, [onClose]), import_react.default.useEffect(() => {
     if (!open) return;
     let doc = typeof document > "u" ? void 0 : document;
     if (doc === void 0) return;
@@ -2158,8 +1630,8 @@ function clearAllTabState() {
 }
 
 // src/platform/dsh/client/views/shared.ts
-var import_react3 = __toESM(require("react"), 1);
-var h = import_react3.default.createElement, pendingState = { kind: "pending" };
+var import_react2 = __toESM(require("react"), 1);
+var h = import_react2.default.createElement, pendingState = { kind: "pending" };
 function needsTextDisclosure(text2, limit = 24) {
   return text2.length > limit || text2.includes(`
 `);
@@ -2522,25 +1994,6 @@ function boltRegular(options = {}) {
 }
 function symlinkRegular(options = {}) {
   return draw("symlink", [LINK_A, LINK_B], REGULAR_STROKE, options);
-}
-
-// src/platform/dsh/client/icons/artwork.ts
-var GUIDE_VIEW_BOX = "0 0 26 26", GUIDE_STROKE = 1.5, FRAME = { x: "2.4", y: "4.9", width: "21.2", height: "16.2", rx: "3.2" }, PROMPT2 = "M7.7 11L11.4 13.8L7.7 16.7M13.4 17.5H18.3";
-function guideTerminalArtwork(options = {}) {
-  let children = [
-    ["rect", FRAME],
-    ["path", { d: PROMPT2 }]
-  ];
-  return lineIcon({
-    name: "guide-terminal",
-    viewBox: GUIDE_VIEW_BOX,
-    strokeWidth: GUIDE_STROKE,
-    size: 26,
-    className: options.className,
-    strokeLinecap: "round",
-    strokeLinejoin: "round",
-    children
-  });
 }
 
 // src/platform/dsh/client/icons/transfer.ts
@@ -3734,7 +3187,7 @@ var DEFAULT_UI_SETTINGS = {
   scrollback: 1e4,
   semanticHighlight: !0,
   zebraStripes: !1
-}, BodyLocale = import_react4.default.createContext((key) => key);
+}, BodyLocale = import_react3.default.createContext((key) => key);
 function fileActionsFrom(props) {
   let value = props?.fileActions, candidate = typeof value == "function" ? value() : value;
   if (!(candidate === null || typeof candidate != "object"))
@@ -3744,94 +3197,6 @@ function wrapWithLocale(Component, t, extras = { openSessionTab: () => !1 }) {
   return function(props) {
     return h(BodyLocale.Provider, { value: t }, h(Component, { t, ...extras, ...props }));
   };
-}
-function tabRecord(props) {
-  let hook = props?.useTabInfo;
-  if (typeof hook == "function")
-    try {
-      let tab = hook()?.tab;
-      return tab !== null && typeof tab == "object" ? tab : void 0;
-    } catch {
-      return;
-    }
-}
-function readTabId(props) {
-  let id = tabRecord(props)?.id;
-  return typeof id == "string" ? id : "";
-}
-function readTabKey(props) {
-  let tab = tabRecord(props), contentId = tab?.contentId;
-  if (typeof contentId == "string" && contentId !== "") return contentId;
-  let id = tab?.id;
-  return typeof id == "string" ? id : "";
-}
-function readTabKind(props) {
-  let kind = tabRecord(props)?.kind;
-  return typeof kind == "string" ? kind : "";
-}
-function readTabParams(props) {
-  let params = readTabNavigation(props)?.getSnapshot?.()?.params;
-  return params !== null && typeof params == "object" ? params : {};
-}
-function readTabNavigation(props) {
-  let navigation = tabRecord(props)?.navigation;
-  return navigation !== null && typeof navigation == "object" ? navigation : null;
-}
-function useTabParams(props) {
-  let navigation = readTabNavigation(props), propsRef = import_react4.default.useRef(props);
-  propsRef.current = props;
-  let [, bump] = import_react4.default.useReducer((value) => value + 1, 0), seenRef = import_react4.default.useRef(JSON.stringify(readTabParams(props)));
-  return import_react4.default.useEffect(() => {
-    if (navigation === null || typeof navigation.subscribe != "function") return;
-    let unsubscribe;
-    try {
-      unsubscribe = navigation.subscribe(() => {
-        let next = JSON.stringify(readTabParams(propsRef.current));
-        next !== seenRef.current && (seenRef.current = next, bump());
-      });
-    } catch {
-    }
-    return typeof unsubscribe == "function" ? unsubscribe : void 0;
-  }, [navigation]), readTabParams(props);
-}
-function readTabSignal(props) {
-  let signal = tabRecord(props)?.signal;
-  return signal !== null && typeof signal == "object" && "aborted" in signal ? signal : void 0;
-}
-function AtTerminalTitle(props) {
-  let t = import_react4.default.useContext(BodyLocale), key = readTabKey(props), kind = readTabKind(props), badge = useTabBadge(key);
-  import_react4.default.useEffect(() => {
-    postDiagnostic(
-      "info",
-      `at-terminal title rendered tab=${key || "(none)"} badge=${badge === void 0 ? "none" : badge.kind}`,
-      "title",
-      null,
-      null
-    );
-  }, [key, badge?.kind]);
-  let icon = kind === KIND_SESSION ? terminalRegular({ size: 14 }) : serverRegular({ size: 14 });
-  return badge === void 0 || badge.label === "" ? h(
-    "span",
-    { className: "att-tab-title", title: t(kind === KIND_SESSION ? "session.label" : "type.label") },
-    icon,
-    h("span", { className: "att-tab-title-text" }, t(kind === KIND_SESSION ? "session.label" : "type.label"))
-  ) : h(
-    "span",
-    {
-      className: "att-tab-badge",
-      "data-at-terminal-tab-state": badge.kind,
-      title: `${badge.label} \xB7 ${t(`terminal.state.${badge.kind === "problem" ? "disconnected" : badge.kind}`)}`
-    },
-    h("span", { className: "att-tab-badge-dot" }),
-    icon,
-    h("span", { className: "att-tab-title-text" }, badge.label),
-    // The dot is decorative; this is what a screen reader actually hears.
-    h(
-      "span",
-      { className: "att-sr-only" },
-      t(`terminal.state.${badge.kind === "problem" ? "disconnected" : badge.kind}`)
-    )
-  );
 }
 function clampMenu(position, size, limit) {
   return Math.max(8, Math.min(position, Math.max(8, limit - size)));
@@ -3847,8 +3212,8 @@ function normalizeSettings(result) {
   };
 }
 function useUiSettings() {
-  let [settings, setSettings] = import_react4.default.useState(DEFAULT_UI_SETTINGS), [version, setVersion] = import_react4.default.useState(0);
-  return import_react4.default.useEffect(() => {
+  let [settings, setSettings] = import_react3.default.useState(DEFAULT_UI_SETTINGS), [version, setVersion] = import_react3.default.useState(0);
+  return import_react3.default.useEffect(() => {
     let cancelled = !1;
     return callRpc("settings.get", {}).then(
       (result) => {
@@ -3862,8 +3227,8 @@ function useUiSettings() {
   }, []), { settings, version };
 }
 function useHostRead(method, revision, enabled = !0, params = {}) {
-  let [state, setState] = import_react4.default.useState(pendingState), paramKey = JSON.stringify(params);
-  return import_react4.default.useEffect(() => {
+  let [state, setState] = import_react3.default.useState(pendingState), paramKey = JSON.stringify(params);
+  return import_react3.default.useEffect(() => {
     if (!enabled) return;
     let cancelled = !1;
     return setState(pendingState), callRpc(method, JSON.parse(paramKey)).then(
@@ -3883,7 +3248,7 @@ function formsDiffer(left, right) {
   return Object.keys(left).some((field) => left[field] !== right[field]);
 }
 function AtTerminalBody(props = {}) {
-  let t = import_react4.default.useContext(BodyLocale), tabId = readTabId(props), tabKey = readTabKey(props) || ANONYMOUS_TAB_KEY, restored = readAssetsState(tabKey), openSessionTab = typeof props.openSessionTab == "function" ? props.openSessionTab : () => !1, openMonitorTab = typeof props.openMonitorTab == "function" ? props.openMonitorTab : void 0, contextMenuValue = props.contextMenus, contextMenus = typeof contextMenuValue == "function" ? contextMenuValue() : contextMenuValue !== null && typeof contextMenuValue == "object" ? contextMenuValue : void 0, useContextMenu = props.useContextMenu, getTriggerProps = contextMenus !== void 0 && typeof useContextMenu == "function" ? useContextMenu().getTriggerProps : void 0, hostMenu = contextMenus !== void 0 && typeof getTriggerProps == "function", [formOpen, setFormOpen] = import_react4.default.useState(restored?.formOpen ?? !1), [dialog, setDialog] = import_react4.default.useState("none"), [menu, setMenu] = import_react4.default.useState(null), [copied, setCopied] = import_react4.default.useState(null), [listSelectedId, setListSelectedId] = import_react4.default.useState(restored?.listSelectedId ?? ""), scrollRef = import_react4.default.useRef(null), scrollTopRef = import_react4.default.useRef(restored?.scrollTop ?? 0), [notice, setNotice] = import_react4.default.useState(null), [summaryRevision, setSummaryRevision] = import_react4.default.useState(0), [serversRevision, setServersRevision] = import_react4.default.useState(0), summaryState = useHostRead("assets.summary", summaryRevision), serversState = useHostRead("servers.list", serversRevision), servers = serversState.kind === "ok" ? serverViews(serversState.result) : [], groups = serversState.kind === "ok" && Array.isArray(serversState.result.groups) ? serversState.result.groups : [], [form, setForm] = import_react4.default.useState(restored?.form ?? emptyForm), [formError, setFormError] = import_react4.default.useState(null), [saveState, setSaveState] = import_react4.default.useState({ kind: "idle" }), [removal, setRemoval] = import_react4.default.useState({ kind: "idle" }), [showPassword, setShowPassword] = import_react4.default.useState(!1), [groupMenuOpen, setGroupMenuOpen] = import_react4.default.useState(!1), formBaselineRef = import_react4.default.useRef(form), [confirm, setConfirm] = import_react4.default.useState(null);
+  let t = import_react3.default.useContext(BodyLocale), tabId = typeof props.tabKey == "string" ? props.tabKey : "", tabKey = typeof props.tabKey == "string" && props.tabKey !== "" ? props.tabKey : ANONYMOUS_TAB_KEY, restored = readAssetsState(tabKey), openSessionTab = typeof props.openSessionTab == "function" ? props.openSessionTab : () => !1, openMonitorTab = typeof props.openMonitorTab == "function" ? props.openMonitorTab : void 0, contextMenuValue = props.contextMenus, contextMenus = typeof contextMenuValue == "function" ? contextMenuValue() : contextMenuValue !== null && typeof contextMenuValue == "object" ? contextMenuValue : void 0, useContextMenu = props.useContextMenu, getTriggerProps = contextMenus !== void 0 && typeof useContextMenu == "function" ? useContextMenu().getTriggerProps : void 0, hostMenu = contextMenus !== void 0 && typeof getTriggerProps == "function", [formOpen, setFormOpen] = import_react3.default.useState(restored?.formOpen ?? !1), [dialog, setDialog] = import_react3.default.useState("none"), [menu, setMenu] = import_react3.default.useState(null), [copied, setCopied] = import_react3.default.useState(null), [listSelectedId, setListSelectedId] = import_react3.default.useState(restored?.listSelectedId ?? ""), scrollRef = import_react3.default.useRef(null), scrollTopRef = import_react3.default.useRef(restored?.scrollTop ?? 0), [notice, setNotice] = import_react3.default.useState(null), [summaryRevision, setSummaryRevision] = import_react3.default.useState(0), [serversRevision, setServersRevision] = import_react3.default.useState(0), summaryState = useHostRead("assets.summary", summaryRevision), serversState = useHostRead("servers.list", serversRevision), servers = serversState.kind === "ok" ? serverViews(serversState.result) : [], groups = serversState.kind === "ok" && Array.isArray(serversState.result.groups) ? serversState.result.groups : [], [form, setForm] = import_react3.default.useState(restored?.form ?? emptyForm), [formError, setFormError] = import_react3.default.useState(null), [saveState, setSaveState] = import_react3.default.useState({ kind: "idle" }), [removal, setRemoval] = import_react3.default.useState({ kind: "idle" }), [showPassword, setShowPassword] = import_react3.default.useState(!1), [groupMenuOpen, setGroupMenuOpen] = import_react3.default.useState(!1), formBaselineRef = import_react3.default.useRef(form), [confirm, setConfirm] = import_react3.default.useState(null);
   function requestConfirm(request) {
     return new Promise((resolve) => setConfirm({ request, resolve }));
   }
@@ -3899,10 +3264,10 @@ function AtTerminalBody(props = {}) {
       danger: !0
     }) : !0;
   }
-  let [includePasswords, setIncludePasswords] = import_react4.default.useState(!1), [includePrivateKeys, setIncludePrivateKeys] = import_react4.default.useState(!1), [exportPassword, setExportPassword] = import_react4.default.useState(""), [exportState, setExportState] = import_react4.default.useState({ kind: "idle" }), [importFileName, setImportFileName] = import_react4.default.useState(null), [importPassword, setImportPassword] = import_react4.default.useState(""), [importStrategy, setImportStrategy] = import_react4.default.useState("skip"), [importState, setImportState] = import_react4.default.useState({ kind: "idle" }), importReadRef = import_react4.default.useRef(null), [collapsedGroups, setCollapsedGroups] = import_react4.default.useState([
+  let [includePasswords, setIncludePasswords] = import_react3.default.useState(!1), [includePrivateKeys, setIncludePrivateKeys] = import_react3.default.useState(!1), [exportPassword, setExportPassword] = import_react3.default.useState(""), [exportState, setExportState] = import_react3.default.useState({ kind: "idle" }), [importFileName, setImportFileName] = import_react3.default.useState(null), [importPassword, setImportPassword] = import_react3.default.useState(""), [importStrategy, setImportStrategy] = import_react3.default.useState("skip"), [importState, setImportState] = import_react3.default.useState({ kind: "idle" }), importReadRef = import_react3.default.useRef(null), [collapsedGroups, setCollapsedGroups] = import_react3.default.useState([
     ...restored?.collapsedGroups ?? []
-  ]), [query, setQuery] = import_react4.default.useState("");
-  import_react4.default.useEffect(() => {
+  ]), [query, setQuery] = import_react3.default.useState("");
+  import_react3.default.useEffect(() => {
     saveAssetsState(tabKey, {
       formOpen,
       form,
@@ -3910,7 +3275,7 @@ function AtTerminalBody(props = {}) {
       collapsedGroups,
       scrollTop: scrollTopRef.current
     });
-  }, [tabKey, formOpen, form, listSelectedId, collapsedGroups]), import_react4.default.useEffect(() => {
+  }, [tabKey, formOpen, form, listSelectedId, collapsedGroups]), import_react3.default.useEffect(() => {
     if (serversState.kind !== "ok") return;
     let node = scrollRef.current;
     node !== null && (node.scrollTop = scrollTopRef.current);
@@ -4057,7 +3422,7 @@ function AtTerminalBody(props = {}) {
       { id: "remove", label: t("menu.remove"), run: () => runRemove(server), danger: !0 }
     ), actions;
   }
-  import_react4.default.useEffect(() => {
+  import_react3.default.useEffect(() => {
     if (hostMenu)
       return setServerMenuBuilder(tabKey, serverMenuActions);
   });
@@ -4240,7 +3605,7 @@ function AtTerminalBody(props = {}) {
       )
     );
   }
-  return import_react4.default.useEffect(() => {
+  return import_react3.default.useEffect(() => {
     postDiagnostic(
       "info",
       `at-terminal body rendered tab=${tabId || "(none)"} page=${formOpen ? "form" : "assets"}`,
@@ -4250,13 +3615,501 @@ function AtTerminalBody(props = {}) {
     );
   }, [tabId, formOpen]), h(
     "div",
-    { className: "att-root", "data-at-terminal-body": formOpen ? "form" : "assets" },
+    { className: "att-root att-workspace-surface", "data-at-terminal-body": formOpen ? "form" : "assets" },
     children
   );
 }
 
 // src/platform/dsh/client/body-session.ts
 var import_react6 = __toESM(require("react"), 1);
+
+// src/platform/dsh/client/sessions.ts
+var import_react4 = __toESM(require("react"), 1);
+
+// src/platform/dsh/client/flow.ts
+function createFlowController(options) {
+  let pauseAt = options.pauseBytes ?? 262144, resumeAt = options.resumeBytes ?? 65536, outstanding = 0, paused = !1;
+  return {
+    produced(bytes) {
+      bytes <= 0 || (outstanding += bytes, !paused && outstanding > pauseAt && (paused = !0, options.onPauseChange(!0)));
+    },
+    rendered(bytes) {
+      bytes <= 0 || (outstanding = Math.max(0, outstanding - bytes), paused && outstanding < resumeAt && (paused = !1, options.onPauseChange(!1)));
+    },
+    reset() {
+      outstanding = 0, paused && (paused = !1);
+    },
+    get paused() {
+      return paused;
+    },
+    get outstanding() {
+      return outstanding;
+    }
+  };
+}
+
+// src/platform/dsh/client/frames.ts
+function createTerminalFrameHandler(deps) {
+  return {
+    handle(raw) {
+      let message;
+      try {
+        message = JSON.parse(String(raw));
+      } catch {
+        return;
+      }
+      if (message === null || typeof message != "object") return;
+      let type = message.type;
+      if (type === "hello") {
+        deps.requestOpen();
+        return;
+      }
+      if (type === "terminal.opened") {
+        deps.onOpened(text(message.terminalId));
+        return;
+      }
+      if (type === "terminal.output") {
+        if (typeof message.data != "string" || message.data === "") return;
+        let bytes;
+        try {
+          bytes = decodeBase64Frame(message.data);
+        } catch (error) {
+          let failure2 = asFailure(error);
+          deps.onError({ code: failure2.code, message: failure2.message, fingerprint: "" });
+          return;
+        }
+        if (bytes.length === 0) return;
+        deps.onOutput(bytes);
+        return;
+      }
+      if (type === "terminal.status") {
+        let state = typeof message.state == "string" ? message.state : "disconnected";
+        deps.onState({
+          kind: state === "connected" || state === "connecting" || state === "disconnected" ? state : "disconnected",
+          text: text(message.text)
+        });
+        return;
+      }
+      if (type === "terminal.error") {
+        let host = typeof message.host == "string" && message.host !== "" ? message.host : void 0, port = typeof message.port == "number" ? message.port : void 0;
+        deps.onError({
+          code: text(message.code) || "terminal-error",
+          message: text(message.message),
+          fingerprint: text(message.fingerprint),
+          ...host === void 0 ? {} : { host },
+          ...port === void 0 ? {} : { port }
+        });
+        return;
+      }
+      if (type === "terminal.closed") {
+        deps.onState({ kind: "disconnected", text: "" }), deps.onClosed(text(message.reason));
+        return;
+      }
+      if (type === "error") {
+        deps.onError({ code: "frame-error", message: text(message.message), fingerprint: "" });
+        return;
+      }
+      type === "bye" && deps.onState({ kind: "disconnected", text: "" });
+    }
+  };
+}
+
+// src/platform/dsh/client/sessions.ts
+var TERMINAL_ID = "at-terminal-pane", RETAIN_LIMIT_BYTES = 4 * 1024 * 1024, RETAIN_LIMIT_CHUNKS = 2e4, RESET_BYTES = new Uint8Array(
+  [..."\x1B[0m\x1B[2J\x1B[3J\x1B[H"].map((char) => char.charCodeAt(0))
+), sessions = /* @__PURE__ */ new Map(), activeSessionKey = null, activeTerminalListeners = /* @__PURE__ */ new Set();
+function getActiveTerminalState() {
+  let connectedSessions = Array.from(sessions.values()).filter((session) => session.state.kind === "connected"), active = activeSessionKey === null ? void 0 : sessions.get(activeSessionKey), target = active !== void 0 && active.state.kind === "connected" ? active : connectedSessions[0], hasAnyConnected = connectedSessions.length > 0, activeKey = target?.key ?? null, activeServerId = target?.serverId ?? null, activeLabel = target === void 0 ? null : badges.get(target.key)?.label || target.serverId;
+  return {
+    activeKey,
+    activeServerId,
+    activeLabel,
+    isConnected: target !== void 0,
+    hasAnyConnected
+  };
+}
+function subscribeActiveTerminal(listener) {
+  return activeTerminalListeners.add(listener), () => {
+    activeTerminalListeners.delete(listener);
+  };
+}
+function notifyActiveTerminal() {
+  let state = getActiveTerminalState();
+  for (let listener of activeTerminalListeners)
+    try {
+      listener(state);
+    } catch {
+    }
+}
+function markSessionActive(key) {
+  key && activeSessionKey !== key && (activeSessionKey = key, notifyActiveTerminal());
+}
+function unmarkSessionActive(key) {
+  key && activeSessionKey === key && (activeSessionKey = null, notifyActiveTerminal());
+}
+function notify(session) {
+  for (let listener of [...session.listeners])
+    try {
+      listener();
+    } catch {
+    }
+  notifyActiveTerminal();
+}
+var badges = /* @__PURE__ */ new Map(), badgeListeners = /* @__PURE__ */ new Set();
+function publishTabBadge(key, badge) {
+  if (key === "") return;
+  let current = badges.get(key);
+  if (!(current !== void 0 && current.label === badge.label && current.kind === badge.kind)) {
+    badges.set(key, badge);
+    for (let listener of badgeListeners) listener();
+    notifyActiveTerminal();
+  }
+}
+function clearTabBadge(key) {
+  if (!(key === "" || !badges.delete(key))) {
+    for (let listener of badgeListeners) listener();
+    notifyActiveTerminal();
+  }
+}
+function useTabBadge(key) {
+  let [, bump] = import_react4.default.useReducer((value) => value + 1, 0);
+  return import_react4.default.useEffect(() => {
+    let listener = () => bump();
+    return badgeListeners.add(listener), () => {
+      badgeListeners.delete(listener);
+    };
+  }, []), key === "" ? void 0 : badges.get(key);
+}
+function createSession(key) {
+  let session = {
+    key,
+    createdAt: Date.now(),
+    serverId: "",
+    page: "terminal",
+    state: { kind: "idle", text: "" },
+    failure: null,
+    reason: "",
+    connectError: null,
+    trusted: null,
+    hostTerminalId: "",
+    socket: null,
+    flow: null,
+    engine: null,
+    opened: !1,
+    retained: [],
+    retainedBytes: 0,
+    truncated: !1,
+    replaying: !1,
+    replayBacklog: [],
+    listeners: /* @__PURE__ */ new Set(),
+    autoConnected: !1,
+    frames: createTerminalFrameHandler({
+      requestOpen: () => {
+        let size = engineSize(session);
+        sendWs(session, {
+          type: "terminal.open",
+          id: TERMINAL_ID,
+          serverId: session.serverId,
+          rows: size.rows,
+          cols: size.cols
+        });
+      },
+      onOpened: (terminalId) => {
+        session.opened = !0, session.state = { kind: "connected", text: "" }, session.failure = null, session.hostTerminalId = terminalId;
+        let size = engineSize(session);
+        sendWs(session, { type: "terminal.resize", id: TERMINAL_ID, rows: size.rows, cols: size.cols }), notify(session);
+      },
+      onState: (state) => {
+        session.state = state, notify(session);
+      },
+      onOutput: (bytes) => {
+        session.flow?.produced(bytes.length), consume(session, bytes);
+      },
+      onError: (failure2) => {
+        session.failure = failure2, session.state.kind === "connecting" && (session.state = { kind: "disconnected", text: "" }), notify(session);
+      },
+      onClosed: (reason) => {
+        session.state = { kind: "disconnected", text: "" }, session.reason = reason, notify(session);
+      }
+    })
+  };
+  return sessions.set(key, session), session;
+}
+function ensureSession(key) {
+  return sessions.get(key) ?? createSession(key);
+}
+function useSession(key) {
+  let session = ensureSession(key), [, bump] = import_react4.default.useReducer((value) => value + 1, 0);
+  return import_react4.default.useEffect(() => {
+    let listener = () => bump();
+    return session.listeners.add(listener), () => {
+      session.listeners.delete(listener);
+    };
+  }, [key]), session;
+}
+var SEED_TTL_MS = 3e3, seed = null;
+function stashSessionSeed(serverId) {
+  let wanted = text(serverId);
+  seed = wanted === "" ? null : { serverId: wanted, at: Date.now() };
+}
+function takeSessionSeed(createdAt) {
+  let held = seed;
+  return held === null || Date.now() - held.at > SEED_TTL_MS || held.at > createdAt ? "" : (seed = null, held.serverId);
+}
+function adoptSessionTarget(session, serverId, source = "params") {
+  let wanted = text(serverId);
+  return wanted === "" || session.serverId === wanted ? !1 : session.serverId !== "" || session.autoConnected ? (postDiagnostic(
+    "info",
+    `at-terminal target-ignored key=${session.key} serverId=${wanted} source=${source} keeping=${session.serverId}`,
+    "session",
+    null,
+    null
+  ), !1) : (session.serverId = wanted, postDiagnostic(
+    "info",
+    `at-terminal target-adopted key=${session.key} serverId=${wanted} source=${source}`,
+    "session",
+    null,
+    null
+  ), notify(session), !0);
+}
+function maybeAutoConnect(session, serverId) {
+  let wanted = text(serverId);
+  wanted === "" || session.autoConnected || (session.autoConnected = !0, !(session.socket !== null || session.state.kind !== "idle") && (postDiagnostic(
+    "info",
+    `at-terminal auto-connect key=${session.key} serverId=${wanted}`,
+    "session",
+    null,
+    null
+  ), connectSession(session)));
+}
+function disposeSession(key, notifyHost = !0, why = "unspecified") {
+  let session = sessions.get(key);
+  if (session === void 0) return;
+  postDiagnostic(
+    "info",
+    `at-terminal dispose key=${key} why=${why} socket=${session.socket === null ? "none" : "open"} state=${session.state.kind} target=${session.serverId}`,
+    "session",
+    null,
+    null
+  ), sessions.delete(key), activeSessionKey === key && (activeSessionKey = null), teardown(session, notifyHost), clearTabBadge(key);
+  let listeners = [...session.listeners];
+  session.listeners.clear();
+  for (let listener of listeners)
+    try {
+      listener();
+    } catch {
+    }
+  notifyActiveTerminal();
+}
+function disposeAllSessions(why = "unload") {
+  for (let key of [...sessions.keys()]) disposeSession(key, !0, why);
+}
+function retainSessionKeys(keys) {
+  let keep = new Set(keys);
+  for (let key of [...sessions.keys()])
+    keep.has(key) || disposeSession(key, !0, "workspace-reap");
+}
+function isSessionLive(session) {
+  return session.state.kind === "connected" || session.state.kind === "connecting";
+}
+function setSessionTarget(session, serverId) {
+  if (session.serverId !== serverId) {
+    if (isSessionLive(session)) {
+      postDiagnostic(
+        "info",
+        `at-terminal target-locked key=${session.key} wanted=${serverId} keeping=${session.serverId} state=${session.state.kind}`,
+        "session",
+        null,
+        null
+      );
+      return;
+    }
+    session.serverId = serverId, notify(session);
+  }
+}
+function setSessionFailure(session, failure2) {
+  session.failure = failure2, notify(session);
+}
+function setSessionPage(session, page) {
+  session.page !== page && (session.page = page, notify(session));
+}
+function sendWs(session, message) {
+  let socket = session.socket;
+  if (!(socket === null || socket.readyState !== 1))
+    try {
+      socket.send(JSON.stringify(message));
+    } catch {
+    }
+}
+function sendSessionInput(session, data) {
+  data === "" || !session.opened || sendWs(session, { type: "terminal.input", id: TERMINAL_ID, data });
+}
+function sendSessionResize(session, rows, cols) {
+  session.opened && sendWs(session, { type: "terminal.resize", id: TERMINAL_ID, rows, cols });
+}
+function engineSize(session) {
+  let engine = session.engine;
+  return engine !== null && engine.rows > 0 && engine.cols > 0 ? { rows: engine.rows, cols: engine.cols } : { rows: 24, cols: 80 };
+}
+function dropRetainedHead(session, count2) {
+  if (!(count2 <= 0)) {
+    if (count2 >= session.retained.length) {
+      session.retained = [], session.retainedBytes = 0;
+      return;
+    }
+    session.retained.splice(0, count2);
+  }
+}
+function consume(session, bytes) {
+  if (session.retained.push(bytes), session.retainedBytes += bytes.length, session.retained.length > RETAIN_LIMIT_CHUNKS || session.retainedBytes > RETAIN_LIMIT_BYTES) {
+    session.truncated = !0;
+    let dropCount = 0, droppedBytes = 0;
+    for (; (session.retained.length - dropCount > RETAIN_LIMIT_CHUNKS || session.retainedBytes - droppedBytes > RETAIN_LIMIT_BYTES) && dropCount < session.retained.length; )
+      droppedBytes += session.retained[dropCount].length, dropCount += 1;
+    session.retainedBytes -= droppedBytes, dropRetainedHead(session, dropCount);
+  }
+  let engine = session.engine;
+  if (engine !== null) {
+    if (session.replaying) {
+      session.replayBacklog.push(bytes);
+      return;
+    }
+    engine.writeOutput(bytes, (byteLength) => session.flow?.rendered(byteLength));
+  }
+}
+function teardown(session, notifyHost) {
+  session.opened = !1, session.hostTerminalId = "", session.flow?.reset(), session.flow = null;
+  let socket = session.socket;
+  if (session.socket = null, socket !== null) {
+    if (notifyHost)
+      try {
+        socket.readyState === 1 && socket.send(JSON.stringify({ type: "terminal.close", id: TERMINAL_ID }));
+      } catch {
+      }
+    socket.onopen = null, socket.onmessage = null, socket.onerror = null, socket.onclose = null;
+    try {
+      socket.close();
+    } catch {
+    }
+  }
+}
+async function connectSession(session) {
+  let wanted = text(session.serverId);
+  if (wanted === "") {
+    session.connectError = "terminal.pick", session.page = "terminal", notify(session);
+    return;
+  }
+  session.serverId = wanted, session.connectError = null, session.failure = null, session.reason = "", session.trusted = null, session.page = "terminal", teardown(session, !1), session.retained = [], session.retainedBytes = 0, session.truncated = !1, notify(session);
+  let pageLocation = typeof window > "u" ? void 0 : window.location, pageHasWebOrigin = pageLocation !== void 0 && (pageLocation.protocol === "http:" || pageLocation.protocol === "https:"), url;
+  try {
+    if (pageHasWebOrigin)
+      url = resolveSocketUrl(pageLocation, null);
+    else {
+      let endpoints = await callRpc("channel.info", {}).catch(() => null);
+      url = resolveSocketUrl(pageLocation, endpoints);
+    }
+  } catch (error) {
+    session.state = { kind: "idle", text: "" }, session.connectError = asFailure(error).code === "no-origin" ? "terminal.noOrigin" : "terminal.noWsEndpoint", notify(session);
+    return;
+  }
+  if (sessions.get(session.key) !== session) return;
+  let WebSocketImpl = typeof window < "u" && typeof window.WebSocket == "function" ? window.WebSocket : void 0;
+  if (WebSocketImpl === void 0) {
+    session.state = { kind: "idle", text: "" }, session.connectError = "terminal.noWebSocket", notify(session);
+    return;
+  }
+  if (sessions.get(session.key) !== session) return;
+  if (session.flow = createFlowController({
+    onPauseChange: (paused) => sendWs(session, { type: "terminal.pause", id: TERMINAL_ID, paused })
+  }), session.state = { kind: "connecting", text: "" }, notify(session), sessions.get(session.key) !== session) {
+    session.flow?.reset(), session.flow = null;
+    return;
+  }
+  let socket = new WebSocketImpl(url);
+  session.socket = socket, socket.onopen = () => postDiagnostic("info", `at-terminal ws-open key=${session.key} url=${url}`, "session", null, null), socket.onmessage = (event) => session.frames.handle(event?.data), socket.onerror = () => {
+    postDiagnostic("error", `at-terminal ws-error key=${session.key} url=${url}`, "session", null, null), session.opened = !1, session.failure = { code: "websocket-error", message: url, fingerprint: "" }, session.state = { kind: "disconnected", text: "" }, notify(session);
+  }, socket.onclose = (event) => {
+    session.socket === socket && (postDiagnostic(
+      "info",
+      `at-terminal ws-close key=${session.key} code=${String(event?.code ?? "?")} clean=${String(event?.wasClean ?? "?")} reason=${String(event?.reason ?? "")}`,
+      "session",
+      null,
+      null
+    ), session.socket = null, session.opened = !1, session.state.kind !== "disconnected" && (session.state = { kind: "disconnected", text: "" }), notify(session));
+  };
+}
+function disconnectSession(session) {
+  teardown(session, !0), session.state = { kind: "disconnected", text: "" }, session.reason = "", notify(session);
+}
+function attachEngine(session, engine) {
+  session.engine = engine;
+  let { retained, truncated } = session;
+  session.replayBacklog = [], session.replaying = !0;
+  let drainBacklog = () => {
+    session.replaying = !1;
+    let held = session.replayBacklog;
+    session.replayBacklog = [];
+    for (let bytes of held)
+      engine.writeOutput(bytes, (byteLength) => session.flow?.rendered(byteLength));
+  };
+  truncated && engine.writeOutput(RESET_BYTES, () => {
+  });
+  let BATCH_LIMIT = 64 * 1024, batchBuffer = [], batchBytes = 0, flushBatch = () => {
+    if (batchBuffer.length !== 0) {
+      if (batchBuffer.length === 1) {
+        let b = batchBuffer[0];
+        engine.writeOutput(b, (byteLength) => session.flow?.rendered(byteLength));
+      } else {
+        let merged = new Uint8Array(batchBytes), offset = 0;
+        for (let piece of batchBuffer)
+          merged.set(piece, offset), offset += piece.length;
+        engine.writeOutput(merged, (byteLength) => session.flow?.rendered(byteLength));
+      }
+      batchBuffer = [], batchBytes = 0;
+    }
+  };
+  for (let bytes of retained)
+    batchBuffer.push(bytes), batchBytes += bytes.length, batchBytes >= BATCH_LIMIT && flushBatch();
+  flushBatch(), drainBacklog(), postDiagnostic(
+    "info",
+    `at-terminal replay key=${session.key} chunks=${retained.length} bytes=${session.retainedBytes} truncated=${String(truncated)}`,
+    "session",
+    null,
+    null
+  ), engine.fit();
+}
+function detachEngine(session, engine) {
+  session.engine === engine && (session.engine = null);
+}
+async function trustSessionHost(session) {
+  let refused = session.failure;
+  if (refused === null) return;
+  let payload = await callRpc("terminal.trustHost", {
+    serverId: text(session.serverId),
+    fingerprint: text(refused.fingerprint),
+    // The refused host, not the selected one: with a jump host these differ, and sending only
+    // the serverId records the accepted key under the wrong address — which is what left the
+    // bastion permanently untrusted while the store looked updated.
+    ...refused.host === void 0 ? {} : { host: refused.host, ...refused.port === void 0 ? {} : { port: refused.port } }
+  }) ?? {};
+  session.failure = null;
+  let retry = connectSession(session);
+  session.trusted = { host: text(payload.host), port: Number(payload.port) || 0 }, notify(session), await retry;
+}
+async function forgetSessionHost(session) {
+  let refused = session.failure;
+  if (refused === null) return;
+  let payload = await callRpc("terminal.forgetHost", {
+    serverId: text(session.serverId),
+    ...refused.host === void 0 ? {} : { host: refused.host, ...refused.port === void 0 ? {} : { port: refused.port } }
+  }) ?? {};
+  session.failure = null;
+  let retry = connectSession(session);
+  session.trusted = { host: text(payload.host), port: Number(payload.port) || 0 }, notify(session), await retry;
+}
+function refusedHostKey(session) {
+  return session.failure !== null && session.failure.fingerprint !== "" ? session.failure : null;
+}
 
 // src/platform/dsh/client/views/sftp.ts
 var focusedRowKey = null;
@@ -5186,23 +5039,15 @@ function TerminalView(props) {
 }
 
 // src/platform/dsh/client/body-session.ts
-function requestedServerId(params) {
-  let value = params.serverId;
-  return typeof value == "string" ? value : "";
-}
 var ANONYMOUS_KEY = "anonymous", rememberedSftpFiles = /* @__PURE__ */ new Map();
 function forgetRememberedSftpFile(tabKey) {
   rememberedSftpFiles.delete(tabKey);
 }
 function AtTerminalSessionBody(props = {}) {
-  let t = import_react6.default.useContext(BodyLocale), key = readTabKey(props) || ANONYMOUS_KEY, openMonitorTab = typeof props.openMonitorTab == "function" ? props.openMonitorTab : void 0, contextMenuValue = props.contextMenus, contextMenus = typeof contextMenuValue == "function" ? contextMenuValue() : contextMenuValue !== null && typeof contextMenuValue == "object" ? contextMenuValue : void 0, useContextMenu = props.useContextMenu, getTriggerProps = contextMenus !== void 0 && typeof useContextMenu == "function" ? useContextMenu().getTriggerProps : void 0, hostMenu = contextMenus !== void 0 && typeof getTriggerProps == "function", params = useTabParams(props), signal = readTabSignal(props), session = useSession(key);
-  import_react6.default.useEffect(() => {
-    retainSessionSignal(session, signal);
-  }, [session, signal]), import_react6.default.useEffect(() => (markSessionActive(key), () => {
+  let t = import_react6.default.useContext(BodyLocale), key = typeof props.tabKey == "string" && props.tabKey !== "" ? props.tabKey : ANONYMOUS_KEY, requested = typeof props.serverId == "string" ? props.serverId : "", openMonitorTab = typeof props.openMonitorTab == "function" ? props.openMonitorTab : void 0, contextMenuValue = props.contextMenus, contextMenus = typeof contextMenuValue == "function" ? contextMenuValue() : contextMenuValue !== null && typeof contextMenuValue == "object" ? contextMenuValue : void 0, useContextMenu = props.useContextMenu, getTriggerProps = contextMenus !== void 0 && typeof useContextMenu == "function" ? useContextMenu().getTriggerProps : void 0, hostMenu = contextMenus !== void 0 && typeof getTriggerProps == "function", session = useSession(key);
+  import_react6.default.useEffect(() => (markSessionActive(key), () => {
     unmarkSessionActive(key);
-  }), [key]);
-  let requested = requestedServerId(params);
-  import_react6.default.useEffect(() => {
+  }), [key]), import_react6.default.useEffect(() => {
     if (requested !== "") {
       adoptSessionTarget(session, requested);
       return;
@@ -5213,7 +5058,7 @@ function AtTerminalSessionBody(props = {}) {
   }, [session, session.serverId]), import_react6.default.useEffect(() => {
     postDiagnostic(
       "info",
-      `at-terminal session body mount key=${key} params=${JSON.stringify(params)} target=${session.serverId} buffered=${session.retainedBytes}/${session.retained.length}`,
+      `at-terminal session body mount key=${key} server=${requested || "(none)"} target=${session.serverId} buffered=${session.retainedBytes}/${session.retained.length}`,
       "session",
       null,
       null
@@ -6071,7 +5916,7 @@ function AtTerminalSessionBody(props = {}) {
     postBodyRendered(key, session.page);
   }, [key, session.page]), h(
     "div",
-    { className: "att-root", "data-at-terminal-body": session.page, ref: sftpRootRef },
+    { className: "att-root att-workspace-surface", "data-at-terminal-body": session.page, ref: sftpRootRef },
     children
   );
 }
@@ -6079,13 +5924,204 @@ function postBodyRendered(key, page) {
   postDiagnostic("info", `at-terminal body rendered tab=${key} page=${page}`, "body", null, null);
 }
 
-// src/platform/dsh/client/views/monitorPane.ts
-var import_react9 = require("react");
+// src/platform/dsh/client/views/toolCall.ts
+var import_react7 = require("react");
+var TOOL_RUN_REMOTE_COMMAND = "at_terminal_run_remote_command";
+function asLoose(value) {
+  return typeof value == "object" && value !== null ? value : null;
+}
+function readString(source, key) {
+  let value = source?.[key];
+  return typeof value == "string" ? value : "";
+}
+function resultText(block) {
+  let content = asLoose(block)?.content;
+  if (!Array.isArray(content)) return "";
+  let parts = [];
+  for (let entry of content) {
+    let item = asLoose(entry);
+    item?.type === "text" && typeof item.text == "string" && parts.push(item.text);
+  }
+  return parts.join(`
+`);
+}
+function parseStructuredResult(text2) {
+  let trimmed = text2.trim();
+  if (!trimmed.startsWith("{")) return null;
+  let value;
+  try {
+    value = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  let source = asLoose(value);
+  return source === null || !(typeof source.command == "string" || typeof source.stdout == "string" || typeof source.exitCode == "number" || typeof source.durationMs == "number") ? null : {
+    serverId: readString(source, "serverId") || readString(source, "serverLabel"),
+    command: readString(source, "command"),
+    exitCode: typeof source.exitCode == "number" ? source.exitCode : null,
+    signal: typeof source.signal == "string" ? source.signal : null,
+    durationMs: typeof source.durationMs == "number" ? source.durationMs : null,
+    timedOut: source.timedOut === !0,
+    truncated: source.truncated === !0,
+    stdout: readString(source, "stdout"),
+    stderr: readString(source, "stderr")
+  };
+}
+var HEADER = /^\[([^\]]*)\]\s+(?:exit\s+(-?\d+)|signal\s+(\S+))\s+\((\d+)ms\)([^:]*)/, FENCE_LINE = /^\s*```[^\n]*$/;
+function splitOutput(body) {
+  let lines = body.split(`
+`);
+  lines.length > 0 && FENCE_LINE.test(lines[0]) && lines.shift(), lines.length > 0 && FENCE_LINE.test(lines[lines.length - 1]) && lines.pop();
+  let at = lines.indexOf("[stderr]");
+  return at === -1 ? { stdout: lines.join(`
+`), stderr: "" } : { stdout: lines.slice(0, at).join(`
+`), stderr: lines.slice(at + 1).join(`
+`) };
+}
+function parseRemoteCommandOutput(text2) {
+  if (typeof text2 != "string" || text2 === "") return null;
+  let structured = parseStructuredResult(text2);
+  if (structured !== null) return structured;
+  let nl = text2.indexOf(`
+`), head = (nl === -1 ? text2 : text2.slice(0, nl)).trim(), body = nl === -1 ? "" : text2.slice(nl + 1), matched = HEADER.exec(head);
+  if (matched === null) return null;
+  let flags = matched[5] ?? "";
+  return {
+    serverId: matched[1] ?? "",
+    command: "",
+    exitCode: matched[2] === void 0 ? null : Number(matched[2]),
+    signal: matched[3] === void 0 ? null : matched[3],
+    durationMs: matched[4] === void 0 ? null : Number(matched[4]),
+    timedOut: /\btimed_out\b/.test(flags),
+    truncated: /\btruncated\b/.test(flags),
+    ...splitOutput(body)
+  };
+}
+function rawArgs(block) {
+  let source = asLoose(block);
+  if (source === null) return null;
+  let raw = "kind" in source ? source.call?.argsRaw : source.argsRaw;
+  return typeof raw == "string" ? raw : null;
+}
+function argsOf(block) {
+  let raw = rawArgs(block);
+  if (raw === null) return null;
+  let value;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  let source = asLoose(value);
+  return source === null || Array.isArray(value) ? null : source;
+}
+function commandOf(args, output) {
+  let fromArgs = args === null ? "" : readString(args, "command");
+  return fromArgs !== "" ? fromArgs : output === null ? "" : output.command;
+}
+function serverOf(args, output) {
+  return output !== null && output.serverId !== "" ? output.serverId : args === null ? "" : readString(args, "serverId");
+}
+var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function displayServer(id) {
+  return id === "" ? "" : UUID.test(id) ? `${id.slice(0, 8)}\u2026` : id;
+}
+function stateOf(block) {
+  let source = asLoose(block);
+  return source === null ? "preparing" : "kind" in source ? source.error?.code === "interrupted" ? "stopped" : source.isError === !0 ? "error" : "ok" : source.phase === "preparing" ? "preparing" : "running";
+}
+function formatDuration(ms) {
+  if (ms === null || !Number.isFinite(ms)) return "";
+  if (ms < 1e3) return `${Math.round(ms)}ms`;
+  let seconds = ms / 1e3;
+  return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)}s`;
+}
+function statusText(t, state) {
+  return t(state === "preparing" ? "tool.command.statusPreparing" : state === "running" ? "tool.command.statusRunning" : state === "error" ? "tool.command.statusError" : state === "stopped" ? "tool.command.statusStopped" : "tool.command.statusOk");
+}
+function exitLabel(t, output) {
+  return output === null ? "" : output.exitCode !== null ? t("tool.command.exit", { code: String(output.exitCode) }) : output.signal !== null ? t("tool.command.signal", { signal: output.signal }) : "";
+}
+function AtTerminalCommandRow(props) {
+  let { t } = props, block = props.block ?? null, state = stateOf(block), text2 = resultText(block), output = parseRemoteCommandOutput(text2), args = argsOf(block), command = commandOf(args, output), server = displayServer(serverOf(args, output)) || t("tool.command.noServer"), live = state === "preparing" || state === "running", expandable = !live && (output !== null || text2 !== "" || command !== ""), useDisclosure = props.useDisclosure ?? (() => ({ expanded: !1, toggle: () => {
+  } })), { expanded, toggle } = useDisclosure(), [copied, setCopied] = (0, import_react7.useState)(!1), open = expandable && expanded, onKeyDown = (event) => {
+    event.key !== "Enter" && event.key !== " " && event.key !== "Spacebar" || (event.preventDefault?.(), toggle());
+  }, leading = open ? chevronUpRegular({ className: "att-tool-chevron", size: 14 }) : expandable ? chevronDownRegular({ className: "att-tool-chevron", size: 14 }) : terminalRegular({ className: "att-tool-icon", size: 14 }), summary = live ? t(state === "preparing" ? "tool.command.preparing" : "tool.command.running") : command === "" ? t("tool.command.noCommand") : `$ ${command}`, label = exitLabel(t, output), duration = formatDuration(output === null ? null : output.durationMs), stdout = output === null ? "" : output.stdout, stderr = output === null ? "" : output.stderr, onCopy = () => {
+    let payload = [stdout, stderr].filter((part) => part !== "").join(`
+`), clipboard = globalThis.navigator?.clipboard;
+    typeof clipboard?.writeText == "function" && (clipboard.writeText(payload), setCopied(!0), typeof window < "u" && window.setTimeout(() => setCopied(!1), 1200));
+  }, flags = [];
+  output !== null && output.timedOut && flags.push(h("div", { key: "timedOut", className: "att-tool-flag" }, t("tool.command.timedOut"))), output !== null && output.truncated && flags.push(h("div", { key: "truncated", className: "att-tool-flag" }, t("tool.command.truncated")));
+  let stream = (key, name, body, isError) => h(
+    "div",
+    { key, className: "att-tool-section" },
+    h("span", { className: "att-tool-label" }, t(name)),
+    h(
+      "pre",
+      { className: "att-tool-out", "data-error": isError ? "true" : "false" },
+      body === "" ? t("tool.command.noOutput") : body
+    )
+  );
+  return h(
+    "div",
+    { className: "att-tool-card", "data-at-terminal-tool": TOOL_RUN_REMOTE_COMMAND, "data-state": state },
+    h(
+      "div",
+      {
+        className: "att-tool-row",
+        "data-expandable": expandable ? "true" : "false",
+        role: expandable ? "button" : void 0,
+        tabIndex: expandable ? 0 : void 0,
+        "aria-expanded": expandable ? open : void 0,
+        onClick: expandable ? toggle : void 0,
+        onKeyDown: expandable ? onKeyDown : void 0
+      },
+      h("span", { className: "att-tool-leading" }, leading),
+      // The colour and the chevron are the only other carriers of this, and both are decorative
+      // to a screen reader — so the state is a real, hidden word rather than a title attribute.
+      h("span", { className: "att-tool-sr" }, statusText(t, state)),
+      h("span", { className: "att-tool-server" }, server),
+      h("span", { className: "att-tool-sep", "aria-hidden": "true" }),
+      h("span", { className: "att-tool-summary" }, summary),
+      label === "" ? null : h("span", { className: "att-tool-badge", "data-error": state === "error" || state === "stopped" ? "true" : "false" }, label),
+      duration === "" ? null : h("span", { className: "att-tool-duration" }, duration)
+    ),
+    open ? h(
+      "div",
+      { className: "att-tool-body" },
+      flags.length === 0 ? null : h("div", { className: "att-tool-flags" }, ...flags),
+      // A result that parsed is shown as its two streams. One that did not is shown as the
+      // text the Host holds — the fallback is never a blank body, because a card that opens
+      // onto nothing is more alarming than the flattened JSON it replaced.
+      output === null ? stream("raw", "tool.command.raw", text2, state === "error") : [
+        stream("stdout", "tool.command.stdout", stdout, !1),
+        ...stderr === "" ? [] : [stream("stderr", "tool.command.stderr", stderr, !0)]
+      ],
+      h(
+        "div",
+        { className: "att-tool-actions" },
+        h(
+          "button",
+          {
+            type: "button",
+            className: "att-btn att-tool-copy",
+            onClick: onCopy,
+            "data-at-terminal-action": "tool-copy"
+          },
+          t(copied ? "tool.command.copied" : "tool.command.copy")
+        )
+      )
+    ) : null
+  );
+}
+
+// src/platform/dsh/client/views/monitorHud.ts
+var import_react10 = require("react");
 
 // src/platform/dsh/client/views/monitorHardware.ts
-var import_react7 = require("react");
+var import_react8 = require("react");
 function HardwareMonitorView(props) {
-  let { t, metrics, loading, onRefresh } = props, [expandedMount, setExpandedMount] = (0, import_react7.useState)(null);
+  let { t, metrics, loading, onRefresh } = props, [expandedMount, setExpandedMount] = (0, import_react8.useState)(null);
   if (!metrics && loading)
     return h(
       "div",
@@ -6289,7 +6325,7 @@ function HardwareMonitorView(props) {
 }
 
 // src/platform/dsh/client/views/monitorAgent.ts
-var import_react8 = require("react");
+var import_react9 = require("react");
 
 // src/platform/dsh/client/localeFormat.ts
 var hostLocale;
@@ -6361,7 +6397,7 @@ function needsCommandDisclosure(command) {
   return needsTextDisclosure(command, 24);
 }
 function AgentMonitorView(props) {
-  let { t, snapshot, loading, onRefresh, history } = props, [showHistory, setShowHistory] = (0, import_react8.useState)(!1), [expandedAuditId, setExpandedAuditId] = (0, import_react8.useState)(null);
+  let { t, snapshot, loading, onRefresh, history } = props, [showHistory, setShowHistory] = (0, import_react9.useState)(!1), [expandedAuditId, setExpandedAuditId] = (0, import_react9.useState)(null);
   if (!snapshot && loading)
     return h(
       "div",
@@ -6570,376 +6606,7 @@ function AgentMonitorView(props) {
   );
 }
 
-// src/platform/dsh/client/views/monitorPane.ts
-function AtTerminalMonitorBody(props) {
-  let { t, useTabInfo } = props, tabInfo = useTabInfo ? useTabInfo() : void 0, initialTarget = tabInfo?.tab?.navigation?.params?.target ?? "hardware", initialServerId = tabInfo?.tab?.navigation?.params?.serverId ?? "", [activeTab, setActiveTab] = (0, import_react9.useState)(initialTarget), [servers, setServers] = (0, import_react9.useState)([]), [selectedServerId, setSelectedServerId] = (0, import_react9.useState)(initialServerId), [metrics, setMetrics] = (0, import_react9.useState)(null), [snapshot, setSnapshot] = (0, import_react9.useState)(null), [loading, setLoading] = (0, import_react9.useState)(!0), hud = props.hud, [hudVisible, setHudVisible] = (0, import_react9.useState)(() => hud?.isVisible() ?? !1);
-  (0, import_react9.useEffect)(() => {
-    if (hud)
-      return setHudVisible(hud.isVisible()), hud.subscribe(setHudVisible);
-  }, [hud]), (0, import_react9.useEffect)(() => {
-    let unmounted = !1;
-    return callRpc("servers.list", {}).then((res) => {
-      if (!unmounted && res?.servers) {
-        let list = res.servers;
-        if (setServers(list), !selectedServerId) {
-          let connected = list.find((entry) => entry.connected === !0);
-          setSelectedServerId(connected?.id ?? "");
-        }
-      }
-    }).catch(() => {
-    }), () => {
-      unmounted = !0;
-    };
-  }, []), (0, import_react9.useEffect)(() => {
-    let navTarget = tabInfo?.tab?.navigation?.params?.target;
-    (navTarget === "hardware" || navTarget === "agent_execution") && setActiveTab(navTarget);
-    let navServerId = tabInfo?.tab?.navigation?.params?.serverId;
-    navServerId && setSelectedServerId(navServerId);
-  }, [tabInfo?.tab?.navigation?.params?.target, tabInfo?.tab?.navigation?.params?.serverId]);
-  let refresh = async () => {
-    !metrics && !snapshot && setLoading(!0);
-    try {
-      let [m, s] = await Promise.all([
-        getHardwareMetricsRpc(selectedServerId || void 0).catch(() => null),
-        getAgentExecutionStatusRpc(10).catch(() => null)
-      ]);
-      setMetrics(m), setSnapshot(s);
-    } finally {
-      setLoading(!1);
-    }
-  };
-  (0, import_react9.useEffect)(() => {
-    refresh();
-    let timer = setInterval(() => {
-      refresh();
-    }, 3e3);
-    return () => {
-      clearInterval(timer);
-    };
-  }, [selectedServerId]);
-  let onTabKeyDown = (e) => {
-    let at = activeTab === "hardware" ? 0 : 1, next = e.key === "ArrowRight" ? (at + 1) % 2 : e.key === "ArrowLeft" ? (at + 2 - 1) % 2 : e.key === "Home" ? 0 : e.key === "End" ? 1 : null;
-    if (next === null) return;
-    e.preventDefault(), setActiveTab(next === 0 ? "hardware" : "agent_execution");
-    let el = document.getElementById(next === 0 ? "att-monitor-tab-hardware" : "att-monitor-tab-agent");
-    el !== null && el.focus();
-  };
-  return h(
-    "div",
-    {
-      className: "att-monitor-container",
-      role: "region",
-      "aria-label": t("monitor.title")
-    },
-    // Toolbar Header
-    h(
-      "div",
-      { className: "att-monitor-header" },
-      h(
-        "div",
-        { className: "att-monitor-nav", role: "tablist", "aria-label": t("monitor.title") },
-        h(
-          "button",
-          {
-            id: "att-monitor-tab-hardware",
-            type: "button",
-            className: "att-monitor-tab-btn",
-            role: "tab",
-            "aria-selected": activeTab === "hardware",
-            "aria-controls": "att-monitor-tabpanel",
-            tabIndex: activeTab === "hardware" ? 0 : -1,
-            "data-active": activeTab === "hardware" ? "true" : "false",
-            onClick: () => setActiveTab("hardware"),
-            onKeyDown: onTabKeyDown
-          },
-          gaugeRegular({ size: 14 }),
-          t("monitor.tab.hardware")
-        ),
-        h(
-          "button",
-          {
-            id: "att-monitor-tab-agent",
-            type: "button",
-            className: "att-monitor-tab-btn",
-            role: "tab",
-            "aria-selected": activeTab === "agent_execution",
-            "aria-controls": "att-monitor-tabpanel",
-            tabIndex: activeTab === "agent_execution" ? 0 : -1,
-            "data-active": activeTab === "agent_execution" ? "true" : "false",
-            onClick: () => setActiveTab("agent_execution"),
-            onKeyDown: onTabKeyDown
-          },
-          boltRegular({ size: 14 }),
-          t("monitor.tab.agent")
-        )
-      ),
-      h(
-        "div",
-        { style: { display: "flex", alignItems: "center", gap: "8px" } },
-        activeTab === "hardware" && h(
-          "label",
-          { style: { fontSize: "12px", display: "flex", alignItems: "center", gap: "4px" } },
-          t("monitor.server"),
-          h(
-            "select",
-            {
-              className: "att-select",
-              style: { padding: "2px 6px", fontSize: "12px" },
-              value: selectedServerId,
-              onChange: (e) => setSelectedServerId(e.target.value)
-            },
-            // `''` is the local machine. It is first and always present so a user with no live
-            // terminal has somewhere to land, and so the local view is reachable deliberately
-            // even while remote servers exist.
-            h("option", { value: "" }, t("monitor.hud.local")),
-            ...servers.map((s) => h("option", { key: s.id, value: s.id }, s.label || s.host))
-          )
-        ),
-        h(
-          "button",
-          {
-            className: "att-nav-btn att-icon-btn",
-            title: t("monitor.refresh"),
-            "aria-label": t("monitor.refresh"),
-            onClick: () => void refresh()
-          },
-          refreshRegular({ size: 16 })
-        ),
-        /**
-         * The floating window, on or off.
-         *
-         * `aria-pressed` rather than a changing label alone: screen readers announce the state, and
-         * the title says what the click will do — both, because a tooltip that only appears on
-         * hover is not a state.
-         */
-        hud && h(
-          "button",
-          {
-            className: `att-nav-btn att-icon-btn${hudVisible ? " is-active" : ""}`,
-            title: t(hudVisible ? "monitor.hud.paneHide" : "monitor.hud.paneShow"),
-            "aria-label": t(hudVisible ? "monitor.hud.paneHide" : "monitor.hud.paneShow"),
-            "aria-pressed": hudVisible ? "true" : "false",
-            onClick: () => hud.toggle()
-          },
-          gaugeRegular({ size: 16 })
-        )
-      )
-    ),
-    // Tab Body Content
-    h(
-      "div",
-      {
-        id: "att-monitor-tabpanel",
-        role: "tabpanel",
-        "aria-labelledby": activeTab === "hardware" ? "att-monitor-tab-hardware" : "att-monitor-tab-agent"
-      },
-      activeTab === "hardware" ? h(HardwareMonitorView, { t, metrics, loading, onRefresh: refresh }) : h(AgentMonitorView, { t, snapshot, loading, onRefresh: refresh })
-    )
-  );
-}
-function AtTerminalMonitorTitle(props) {
-  let { t } = props;
-  return h(
-    "span",
-    { className: "att-tab-title" },
-    gaugeRegular({ size: 14 }),
-    h("span", { className: "att-tab-title-text" }, t("monitor.title"))
-  );
-}
-
-// src/platform/dsh/client/views/toolCall.ts
-var import_react10 = require("react");
-var TOOL_RUN_REMOTE_COMMAND = "at_terminal_run_remote_command";
-function asLoose(value) {
-  return typeof value == "object" && value !== null ? value : null;
-}
-function readString(source, key) {
-  let value = source?.[key];
-  return typeof value == "string" ? value : "";
-}
-function resultText(block) {
-  let content = asLoose(block)?.content;
-  if (!Array.isArray(content)) return "";
-  let parts = [];
-  for (let entry of content) {
-    let item = asLoose(entry);
-    item?.type === "text" && typeof item.text == "string" && parts.push(item.text);
-  }
-  return parts.join(`
-`);
-}
-function parseStructuredResult(text2) {
-  let trimmed = text2.trim();
-  if (!trimmed.startsWith("{")) return null;
-  let value;
-  try {
-    value = JSON.parse(trimmed);
-  } catch {
-    return null;
-  }
-  let source = asLoose(value);
-  return source === null || !(typeof source.command == "string" || typeof source.stdout == "string" || typeof source.exitCode == "number" || typeof source.durationMs == "number") ? null : {
-    serverId: readString(source, "serverId") || readString(source, "serverLabel"),
-    command: readString(source, "command"),
-    exitCode: typeof source.exitCode == "number" ? source.exitCode : null,
-    signal: typeof source.signal == "string" ? source.signal : null,
-    durationMs: typeof source.durationMs == "number" ? source.durationMs : null,
-    timedOut: source.timedOut === !0,
-    truncated: source.truncated === !0,
-    stdout: readString(source, "stdout"),
-    stderr: readString(source, "stderr")
-  };
-}
-var HEADER = /^\[([^\]]*)\]\s+(?:exit\s+(-?\d+)|signal\s+(\S+))\s+\((\d+)ms\)([^:]*)/, FENCE_LINE = /^\s*```[^\n]*$/;
-function splitOutput(body) {
-  let lines = body.split(`
-`);
-  lines.length > 0 && FENCE_LINE.test(lines[0]) && lines.shift(), lines.length > 0 && FENCE_LINE.test(lines[lines.length - 1]) && lines.pop();
-  let at = lines.indexOf("[stderr]");
-  return at === -1 ? { stdout: lines.join(`
-`), stderr: "" } : { stdout: lines.slice(0, at).join(`
-`), stderr: lines.slice(at + 1).join(`
-`) };
-}
-function parseRemoteCommandOutput(text2) {
-  if (typeof text2 != "string" || text2 === "") return null;
-  let structured = parseStructuredResult(text2);
-  if (structured !== null) return structured;
-  let nl = text2.indexOf(`
-`), head = (nl === -1 ? text2 : text2.slice(0, nl)).trim(), body = nl === -1 ? "" : text2.slice(nl + 1), matched = HEADER.exec(head);
-  if (matched === null) return null;
-  let flags = matched[5] ?? "";
-  return {
-    serverId: matched[1] ?? "",
-    command: "",
-    exitCode: matched[2] === void 0 ? null : Number(matched[2]),
-    signal: matched[3] === void 0 ? null : matched[3],
-    durationMs: matched[4] === void 0 ? null : Number(matched[4]),
-    timedOut: /\btimed_out\b/.test(flags),
-    truncated: /\btruncated\b/.test(flags),
-    ...splitOutput(body)
-  };
-}
-function rawArgs(block) {
-  let source = asLoose(block);
-  if (source === null) return null;
-  let raw = "kind" in source ? source.call?.argsRaw : source.argsRaw;
-  return typeof raw == "string" ? raw : null;
-}
-function argsOf(block) {
-  let raw = rawArgs(block);
-  if (raw === null) return null;
-  let value;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  let source = asLoose(value);
-  return source === null || Array.isArray(value) ? null : source;
-}
-function commandOf(args, output) {
-  let fromArgs = args === null ? "" : readString(args, "command");
-  return fromArgs !== "" ? fromArgs : output === null ? "" : output.command;
-}
-function serverOf(args, output) {
-  return output !== null && output.serverId !== "" ? output.serverId : args === null ? "" : readString(args, "serverId");
-}
-var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-function displayServer(id) {
-  return id === "" ? "" : UUID.test(id) ? `${id.slice(0, 8)}\u2026` : id;
-}
-function stateOf(block) {
-  let source = asLoose(block);
-  return source === null ? "preparing" : "kind" in source ? source.error?.code === "interrupted" ? "stopped" : source.isError === !0 ? "error" : "ok" : source.phase === "preparing" ? "preparing" : "running";
-}
-function formatDuration(ms) {
-  if (ms === null || !Number.isFinite(ms)) return "";
-  if (ms < 1e3) return `${Math.round(ms)}ms`;
-  let seconds = ms / 1e3;
-  return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)}s`;
-}
-function statusText(t, state) {
-  return t(state === "preparing" ? "tool.command.statusPreparing" : state === "running" ? "tool.command.statusRunning" : state === "error" ? "tool.command.statusError" : state === "stopped" ? "tool.command.statusStopped" : "tool.command.statusOk");
-}
-function exitLabel(t, output) {
-  return output === null ? "" : output.exitCode !== null ? t("tool.command.exit", { code: String(output.exitCode) }) : output.signal !== null ? t("tool.command.signal", { signal: output.signal }) : "";
-}
-function AtTerminalCommandRow(props) {
-  let { t } = props, block = props.block ?? null, state = stateOf(block), text2 = resultText(block), output = parseRemoteCommandOutput(text2), args = argsOf(block), command = commandOf(args, output), server = displayServer(serverOf(args, output)) || t("tool.command.noServer"), live = state === "preparing" || state === "running", expandable = !live && (output !== null || text2 !== "" || command !== ""), useDisclosure = props.useDisclosure ?? (() => ({ expanded: !1, toggle: () => {
-  } })), { expanded, toggle } = useDisclosure(), [copied, setCopied] = (0, import_react10.useState)(!1), open = expandable && expanded, onKeyDown = (event) => {
-    event.key !== "Enter" && event.key !== " " && event.key !== "Spacebar" || (event.preventDefault?.(), toggle());
-  }, leading = open ? chevronUpRegular({ className: "att-tool-chevron", size: 14 }) : expandable ? chevronDownRegular({ className: "att-tool-chevron", size: 14 }) : terminalRegular({ className: "att-tool-icon", size: 14 }), summary = live ? t(state === "preparing" ? "tool.command.preparing" : "tool.command.running") : command === "" ? t("tool.command.noCommand") : `$ ${command}`, label = exitLabel(t, output), duration = formatDuration(output === null ? null : output.durationMs), stdout = output === null ? "" : output.stdout, stderr = output === null ? "" : output.stderr, onCopy = () => {
-    let payload = [stdout, stderr].filter((part) => part !== "").join(`
-`), clipboard = globalThis.navigator?.clipboard;
-    typeof clipboard?.writeText == "function" && (clipboard.writeText(payload), setCopied(!0), typeof window < "u" && window.setTimeout(() => setCopied(!1), 1200));
-  }, flags = [];
-  output !== null && output.timedOut && flags.push(h("div", { key: "timedOut", className: "att-tool-flag" }, t("tool.command.timedOut"))), output !== null && output.truncated && flags.push(h("div", { key: "truncated", className: "att-tool-flag" }, t("tool.command.truncated")));
-  let stream = (key, name, body, isError) => h(
-    "div",
-    { key, className: "att-tool-section" },
-    h("span", { className: "att-tool-label" }, t(name)),
-    h(
-      "pre",
-      { className: "att-tool-out", "data-error": isError ? "true" : "false" },
-      body === "" ? t("tool.command.noOutput") : body
-    )
-  );
-  return h(
-    "div",
-    { className: "att-tool-card", "data-at-terminal-tool": TOOL_RUN_REMOTE_COMMAND, "data-state": state },
-    h(
-      "div",
-      {
-        className: "att-tool-row",
-        "data-expandable": expandable ? "true" : "false",
-        role: expandable ? "button" : void 0,
-        tabIndex: expandable ? 0 : void 0,
-        "aria-expanded": expandable ? open : void 0,
-        onClick: expandable ? toggle : void 0,
-        onKeyDown: expandable ? onKeyDown : void 0
-      },
-      h("span", { className: "att-tool-leading" }, leading),
-      // The colour and the chevron are the only other carriers of this, and both are decorative
-      // to a screen reader — so the state is a real, hidden word rather than a title attribute.
-      h("span", { className: "att-tool-sr" }, statusText(t, state)),
-      h("span", { className: "att-tool-server" }, server),
-      h("span", { className: "att-tool-sep", "aria-hidden": "true" }),
-      h("span", { className: "att-tool-summary" }, summary),
-      label === "" ? null : h("span", { className: "att-tool-badge", "data-error": state === "error" || state === "stopped" ? "true" : "false" }, label),
-      duration === "" ? null : h("span", { className: "att-tool-duration" }, duration)
-    ),
-    open ? h(
-      "div",
-      { className: "att-tool-body" },
-      flags.length === 0 ? null : h("div", { className: "att-tool-flags" }, ...flags),
-      // A result that parsed is shown as its two streams. One that did not is shown as the
-      // text the Host holds — the fallback is never a blank body, because a card that opens
-      // onto nothing is more alarming than the flattened JSON it replaced.
-      output === null ? stream("raw", "tool.command.raw", text2, state === "error") : [
-        stream("stdout", "tool.command.stdout", stdout, !1),
-        ...stderr === "" ? [] : [stream("stderr", "tool.command.stderr", stderr, !0)]
-      ],
-      h(
-        "div",
-        { className: "att-tool-actions" },
-        h(
-          "button",
-          {
-            type: "button",
-            className: "att-btn att-tool-copy",
-            onClick: onCopy,
-            "data-at-terminal-action": "tool-copy"
-          },
-          t(copied ? "tool.command.copied" : "tool.command.copy")
-        )
-      )
-    ) : null
-  );
-}
-
 // src/platform/dsh/client/views/monitorHud.ts
-var import_react11 = require("react");
 var STORAGE_KEY = "dsh.at-terminal.monitor.hud.pos";
 function clampPosition(x, y, width, height) {
   let winW = typeof window < "u" && window.innerWidth > 0 ? window.innerWidth : 1200, winH = typeof window < "u" && window.innerHeight > 0 ? window.innerHeight : 800, boxW = Math.min(width, Math.max(0, winW - 16)), boxH = Math.min(height, Math.max(0, winH - 16)), maxX = Math.max(8, winW - boxW - 8), maxY = Math.max(8, winH - boxH - 8), minY = Math.min(56, maxY);
@@ -6972,10 +6639,10 @@ function savePosition(pos) {
     }
 }
 function MonitorHudWidget(props) {
-  let { t, metrics, snapshot, onCloseHud, forceExpanded, capsuleRequest, initialSubtab, activeServerId, activeLabel, auditHistory } = props, [expanded, setExpanded] = (0, import_react11.useState)(!!forceExpanded), [activeTab, setActiveTab] = (0, import_react11.useState)(initialSubtab ?? "overview"), [pos, setPos] = (0, import_react11.useState)(() => loadSavedPosition()), [isDragging, setIsDragging] = (0, import_react11.useState)(!1), [armed, setArmed] = (0, import_react11.useState)(!1), suppressClickRef = (0, import_react11.useRef)(!1), posRef = (0, import_react11.useRef)(pos);
+  let { t, metrics, snapshot, onCloseHud, forceExpanded, capsuleRequest, initialSubtab, activeServerId, activeLabel, auditHistory } = props, [expanded, setExpanded] = (0, import_react10.useState)(!!forceExpanded), [activeTab, setActiveTab] = (0, import_react10.useState)(initialSubtab ?? "overview"), [pos, setPos] = (0, import_react10.useState)(() => loadSavedPosition()), [isDragging, setIsDragging] = (0, import_react10.useState)(!1), [armed, setArmed] = (0, import_react10.useState)(!1), suppressClickRef = (0, import_react10.useRef)(!1), posRef = (0, import_react10.useRef)(pos);
   posRef.current = pos;
-  let overlayRef = (0, import_react11.useRef)(null), dragStateRef = (0, import_react11.useRef)(null);
-  (0, import_react11.useEffect)(() => {
+  let overlayRef = (0, import_react10.useRef)(null), dragStateRef = (0, import_react10.useRef)(null);
+  (0, import_react10.useEffect)(() => {
     if (!armed) return;
     let gesturePointerId = dragStateRef.current?.pointerId ?? -1, finish = (moved) => {
       setIsDragging(!1), releasePointerCapture(gesturePointerId), moved && (savePosition(posRef.current), suppressClickRef.current = !0), dragStateRef.current = null, setArmed(!1);
@@ -6995,21 +6662,21 @@ function MonitorHudWidget(props) {
     return window.addEventListener("pointermove", onMove, !0), document.addEventListener("pointerup", onUp, !0), document.addEventListener("pointercancel", onUp, !0), () => {
       window.removeEventListener("pointermove", onMove, !0), document.removeEventListener("pointerup", onUp, !0), document.removeEventListener("pointercancel", onUp, !0);
     };
-  }, [armed]), (0, import_react11.useEffect)(() => {
+  }, [armed]), (0, import_react10.useEffect)(() => {
     requestAnimationFrame(() => {
       let element = typeof document < "u" ? document.querySelector(".att-hud-overlay") : null, box = element ? element.getBoundingClientRect() : null, rect = box ? `${Math.round(box.left)},${Math.round(box.top)},${Math.round(box.width)},${Math.round(box.height)}` : "none";
       postDiagnostic("info", `hud shown pos=${JSON.stringify(pos)} vw=${window.innerWidth} rect=${rect}`, "hud", null, null);
     });
   }, []);
-  let appliedFormRef = (0, import_react11.useRef)(null);
-  (0, import_react11.useEffect)(() => {
+  let appliedFormRef = (0, import_react10.useRef)(null);
+  (0, import_react10.useEffect)(() => {
     let instruction = forceExpanded === !0 ? "expanded" : forceExpanded === !1 || capsuleRequest !== void 0 ? "capsule" : "initial", stamp = `${instruction}:${capsuleRequest ?? 0}`;
     if (appliedFormRef.current === stamp) return;
     let firstRun = appliedFormRef.current === null;
     appliedFormRef.current = stamp, instruction === "expanded" ? (setExpanded(!0), setPos((prev) => clampPosition(prev.x, prev.y, 400, 520))) : instruction === "capsule" && !(firstRun && forceExpanded === void 0) && (setExpanded(!1), setPos((prev) => clampPosition(prev.x, prev.y, 420, 40)));
-  }, [forceExpanded, capsuleRequest]), (0, import_react11.useEffect)(() => {
+  }, [forceExpanded, capsuleRequest]), (0, import_react10.useEffect)(() => {
     initialSubtab && setActiveTab(initialSubtab);
-  }, [initialSubtab]), (0, import_react11.useEffect)(() => {
+  }, [initialSubtab]), (0, import_react10.useEffect)(() => {
     let clampToBox = () => {
       let box = overlayRef.current?.getBoundingClientRect();
       box === void 0 || box.width <= 0 || box.height <= 0 || setPos((prev) => {
@@ -7052,8 +6719,8 @@ function MonitorHudWidget(props) {
   }, gripPointerDown = (event) => {
     let target = event.target;
     return !(target instanceof Element) || target.closest("[data-hud-drag]") === null ? !1 : (event.button !== 0 || (event.preventDefault(), event.stopPropagation(), handlePointerDown(event, !0)), !0);
-  }, expandedRef = (0, import_react11.useRef)(expanded);
-  expandedRef.current = expanded, (0, import_react11.useEffect)(() => {
+  }, expandedRef = (0, import_react10.useRef)(expanded);
+  expandedRef.current = expanded, (0, import_react10.useEffect)(() => {
     let onDown = (event) => {
       let overlay2 = overlayRef.current;
       if (overlay2 === null || !(event.target instanceof Node) || !overlay2.contains(event.target) || (dragStateRef.current === null && (suppressClickRef.current = !1), gripPointerDown(event))) return;
@@ -7544,7 +7211,7 @@ function MonitorHudWidget(props) {
 }
 
 // src/platform/dsh/client/stylesGate.ts
-var import_react12 = require("react");
+var import_react11 = require("react");
 var ready = !1, pending2, dispose, failure;
 function ensureStylesLoaded() {
   return ready ? Promise.resolve() : (pending2 ??= loadStylesChunk().then((module2) => {
@@ -7558,8 +7225,8 @@ function disposeStyles() {
 }
 function withStyles(Component) {
   return function(props) {
-    let [settled2, setSettled] = (0, import_react12.useState)(ready);
-    return (0, import_react12.useEffect)(() => {
+    let [settled2, setSettled] = (0, import_react11.useState)(ready);
+    return (0, import_react11.useEffect)(() => {
       if (settled2) return;
       let alive = !0;
       return ensureStylesLoaded().then(() => {
@@ -7572,7 +7239,7 @@ function withStyles(Component) {
 }
 
 // src/platform/dsh/client/views/settingsTab.ts
-var import_react13 = __toESM(require("react"), 1);
+var import_react12 = __toESM(require("react"), 1);
 var pageStyle = {
   display: "flex",
   flexDirection: "column",
@@ -7665,8 +7332,8 @@ function timeOf(timestamp) {
   return [when.getHours(), when.getMinutes(), when.getSeconds()].map((part) => String(part).padStart(2, "0")).join(":");
 }
 function AtTerminalSettingsTab() {
-  let t = import_react13.default.useContext(BodyLocale), decisionLabel = (decision) => t(decision === "allowed" ? "monitor.decision.allowed" : decision === "confirmed" ? "monitor.decision.confirmed" : "monitor.decision.denied"), optionalState = (state) => state.installed ? state.enabled ? state.activation === "failed" ? t("settings.optional.state.failed") : state.activation === "active" ? t("settings.optional.state.enabled", { count: state.rows }) : t("settings.optional.state.unknown") : t("settings.optional.state.disabled") : t("settings.optional.state.missing"), [audits, setAudits] = (0, import_react13.useState)(null), [hostKeys, setHostKeys] = (0, import_react13.useState)(null), [servers, setServers] = (0, import_react13.useState)([]), [optional, setOptional] = (0, import_react13.useState)(null), [optionalBusy, setOptionalBusy] = (0, import_react13.useState)(!1), [optionalError, setOptionalError] = (0, import_react13.useState)(null), [error, setError] = (0, import_react13.useState)(null), [busy, setBusy] = (0, import_react13.useState)(!1), [reloadCount, setReloadCount] = (0, import_react13.useState)(0);
-  (0, import_react13.useEffect)(() => {
+  let t = import_react12.default.useContext(BodyLocale), decisionLabel = (decision) => t(decision === "allowed" ? "monitor.decision.allowed" : decision === "confirmed" ? "monitor.decision.confirmed" : "monitor.decision.denied"), optionalState = (state) => state.installed ? state.enabled ? state.activation === "failed" ? t("settings.optional.state.failed") : state.activation === "active" ? t("settings.optional.state.enabled", { count: state.rows }) : t("settings.optional.state.unknown") : t("settings.optional.state.disabled") : t("settings.optional.state.missing"), [audits, setAudits] = (0, import_react12.useState)(null), [hostKeys, setHostKeys] = (0, import_react12.useState)(null), [servers, setServers] = (0, import_react12.useState)([]), [optional, setOptional] = (0, import_react12.useState)(null), [optionalBusy, setOptionalBusy] = (0, import_react12.useState)(!1), [optionalError, setOptionalError] = (0, import_react12.useState)(null), [error, setError] = (0, import_react12.useState)(null), [busy, setBusy] = (0, import_react12.useState)(!1), [reloadCount, setReloadCount] = (0, import_react12.useState)(0);
+  (0, import_react12.useEffect)(() => {
     let cancelled = !1;
     return setError(null), Promise.all([
       getAgentExecutionStatusRpc(50).catch(() => null),
@@ -7908,6 +7575,455 @@ function AtTerminalSettingsTab() {
   );
 }
 
+// src/platform/dsh/client/workspace.ts
+var ASSETS_TAB_ID = "assets", MONITOR_TAB_ID = "monitor", WORKSPACE_STORAGE_KEY = "dsh.at-terminal.workspace.v1";
+var generatedId = 0;
+function defaultNewId() {
+  let cryptoApi = typeof crypto < "u" ? crypto : void 0;
+  return cryptoApi !== void 0 && typeof cryptoApi.randomUUID == "function" ? `session-${cryptoApi.randomUUID()}` : (generatedId += 1, `session-${Date.now().toString(36)}-${generatedId.toString(36)}`);
+}
+function defaultStorage() {
+  try {
+    return typeof window < "u" ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+var ASSETS_TAB = Object.freeze({ id: ASSETS_TAB_ID, kind: "assets" });
+function isTabKind(value) {
+  return value === "assets" || value === "session" || value === "monitor";
+}
+function isTab(value) {
+  if (value === null || typeof value != "object") return !1;
+  let record = value;
+  return !(typeof record.id != "string" || record.id === "" || !isTabKind(record.kind) || record.kind === "session" && (typeof record.serverId != "string" || record.serverId === "") || record.kind === "monitor" && (record.target !== void 0 && record.target !== "hardware" && record.target !== "agent_execution" || record.monitorServerId !== void 0 && typeof record.monitorServerId != "string"));
+}
+function normalizeTabs(value) {
+  let tabs = [ASSETS_TAB];
+  if (!Array.isArray(value)) return tabs;
+  let seen = /* @__PURE__ */ new Set([ASSETS_TAB_ID]);
+  for (let candidate of value) {
+    if (!isTab(candidate)) continue;
+    let tab = candidate;
+    if (tab.kind !== "assets" && !(tab.kind === "session" && tab.serverId === void 0) && !seen.has(tab.id) && (seen.add(tab.id), tabs.push(tab), tabs.length >= 32))
+      break;
+  }
+  return tabs;
+}
+function parsePersisted(raw) {
+  if (raw === null || raw === "") return null;
+  try {
+    let parsed = JSON.parse(raw);
+    if (parsed === null || typeof parsed != "object" || parsed.version !== 1) return null;
+    let tabs = normalizeTabs(parsed.tabs), active = typeof parsed.activeTabId == "string" ? parsed.activeTabId : "", activeTabId = tabs.some((tab) => tab.id === active) ? active : ASSETS_TAB_ID;
+    return { tabs, activeTabId };
+  } catch {
+    return null;
+  }
+}
+function initialSnapshot(storage) {
+  let restored = storage === null ? null : (() => {
+    try {
+      return parsePersisted(storage.getItem(WORKSPACE_STORAGE_KEY));
+    } catch {
+      return null;
+    }
+  })();
+  return restored === null ? { tabs: [ASSETS_TAB], activeTabId: ASSETS_TAB_ID } : restored;
+}
+function createWorkspaceStore(options = {}) {
+  let storage = options.storage === void 0 ? defaultStorage() : options.storage, newId = options.newId ?? defaultNewId, disposeSessionTab = options.disposeSessionTab, snapshot = initialSnapshot(storage), warnedStorage = !1, listeners = /* @__PURE__ */ new Set(), persist = (next) => {
+    if (storage === null) return;
+    let payload = {
+      version: 1,
+      tabs: next.tabs.map((tab) => ({ ...tab })),
+      activeTabId: next.activeTabId
+    };
+    try {
+      storage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      warnedStorage || (warnedStorage = !0, console.warn("at-terminal: workspace storage is unavailable; continuing in memory"));
+    }
+  }, commit = (tabs, activeTabId) => {
+    let next = { tabs: [...tabs], activeTabId };
+    snapshot = next, persist(next);
+    for (let listener of [...listeners])
+      try {
+        listener();
+      } catch {
+      }
+  }, find = (id) => snapshot.tabs.find((tab) => tab.id === id);
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      return listeners.add(listener), () => {
+        listeners.delete(listener);
+      };
+    },
+    ensureAssets() {
+      if (snapshot.activeTabId === ASSETS_TAB_ID && snapshot.tabs[0]?.id === ASSETS_TAB_ID)
+        return ASSETS_TAB_ID;
+      let rest = snapshot.tabs.filter((tab) => tab.kind !== "assets");
+      return commit([ASSETS_TAB, ...rest], ASSETS_TAB_ID), ASSETS_TAB_ID;
+    },
+    openSession(serverId) {
+      if (serverId === "") return this.ensureAssets();
+      let tab = { id: newId(), kind: "session", serverId };
+      return commit([...snapshot.tabs, tab], tab.id), tab.id;
+    },
+    openMonitor(input) {
+      let existing = snapshot.tabs.find((tab2) => tab2.kind === "monitor"), tab = {
+        id: existing?.id ?? MONITOR_TAB_ID,
+        kind: "monitor",
+        target: input.target,
+        monitorServerId: input.serverId ?? ""
+      }, tabs = existing === void 0 ? [...snapshot.tabs, tab] : snapshot.tabs.map((candidate) => candidate.id === existing.id ? tab : candidate);
+      return commit(tabs, tab.id), tab.id;
+    },
+    selectTab(id) {
+      find(id) === void 0 || snapshot.activeTabId === id || commit(snapshot.tabs, id);
+    },
+    closeTab(id) {
+      let tab = find(id);
+      if (tab === void 0 || tab.kind === "assets") return;
+      tab.kind === "session" && disposeSessionTab?.(tab);
+      let remaining = snapshot.tabs.filter((candidate) => candidate.id !== id), active = snapshot.activeTabId;
+      if (active === id) {
+        let index = snapshot.tabs.findIndex((candidate) => candidate.id === id), fallback = snapshot.tabs[index + 1] ?? snapshot.tabs[index - 1] ?? ASSETS_TAB;
+        active = fallback.kind === "assets" ? ASSETS_TAB_ID : fallback.id;
+      }
+      if (remaining.length === 0) {
+        commit([ASSETS_TAB], ASSETS_TAB_ID);
+        return;
+      }
+      commit(remaining, active);
+    }
+  };
+}
+function activeWorkspaceTab(snapshot) {
+  return snapshot.tabs.find((tab) => tab.id === snapshot.activeTabId) ?? ASSETS_TAB;
+}
+
+// src/platform/dsh/client/views/monitorPane.ts
+var import_react13 = require("react");
+function AtTerminalMonitorBody(props) {
+  let { t } = props, initialTarget = props.initialTarget ?? "hardware", initialServerId = props.initialServerId ?? "", [activeTab, setActiveTab] = (0, import_react13.useState)(initialTarget), [servers, setServers] = (0, import_react13.useState)([]), [selectedServerId, setSelectedServerId] = (0, import_react13.useState)(initialServerId), [metrics, setMetrics] = (0, import_react13.useState)(null), [snapshot, setSnapshot] = (0, import_react13.useState)(null), [loading, setLoading] = (0, import_react13.useState)(!0), hud = props.hud, [hudVisible, setHudVisible] = (0, import_react13.useState)(() => hud?.isVisible() ?? !1);
+  (0, import_react13.useEffect)(() => {
+    if (hud)
+      return setHudVisible(hud.isVisible()), hud.subscribe(setHudVisible);
+  }, [hud]), (0, import_react13.useEffect)(() => {
+    let unmounted = !1;
+    return callRpc("servers.list", {}).then((res) => {
+      if (!unmounted && res?.servers) {
+        let list = res.servers;
+        if (setServers(list), !selectedServerId) {
+          let connected = list.find((entry) => entry.connected === !0);
+          setSelectedServerId(connected?.id ?? "");
+        }
+      }
+    }).catch(() => {
+    }), () => {
+      unmounted = !0;
+    };
+  }, []), (0, import_react13.useEffect)(() => {
+    (props.initialTarget === "hardware" || props.initialTarget === "agent_execution") && setActiveTab(props.initialTarget);
+  }, [props.initialTarget]), (0, import_react13.useEffect)(() => {
+    props.initialServerId !== void 0 && setSelectedServerId(props.initialServerId);
+  }, [props.initialServerId]);
+  let refresh = async () => {
+    !metrics && !snapshot && setLoading(!0);
+    try {
+      let [m, s] = await Promise.all([
+        getHardwareMetricsRpc(selectedServerId || void 0).catch(() => null),
+        getAgentExecutionStatusRpc(10).catch(() => null)
+      ]);
+      setMetrics(m), setSnapshot(s);
+    } finally {
+      setLoading(!1);
+    }
+  };
+  (0, import_react13.useEffect)(() => {
+    refresh();
+    let timer = setInterval(() => {
+      refresh();
+    }, 3e3);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [selectedServerId]);
+  let onTabKeyDown2 = (e) => {
+    let at = activeTab === "hardware" ? 0 : 1, next = e.key === "ArrowRight" ? (at + 1) % 2 : e.key === "ArrowLeft" ? (at + 2 - 1) % 2 : e.key === "Home" ? 0 : e.key === "End" ? 1 : null;
+    if (next === null) return;
+    e.preventDefault(), setActiveTab(next === 0 ? "hardware" : "agent_execution");
+    let el = document.getElementById(next === 0 ? "att-monitor-tab-hardware" : "att-monitor-tab-agent");
+    el !== null && el.focus();
+  };
+  return h(
+    "div",
+    {
+      className: "att-monitor-container",
+      role: "region",
+      "aria-label": t("monitor.title")
+    },
+    // Toolbar Header
+    h(
+      "div",
+      { className: "att-monitor-header" },
+      h(
+        "div",
+        { className: "att-monitor-nav", role: "tablist", "aria-label": t("monitor.title") },
+        h(
+          "button",
+          {
+            id: "att-monitor-tab-hardware",
+            type: "button",
+            className: "att-monitor-tab-btn",
+            role: "tab",
+            "aria-selected": activeTab === "hardware",
+            "aria-controls": "att-monitor-tabpanel",
+            tabIndex: activeTab === "hardware" ? 0 : -1,
+            "data-active": activeTab === "hardware" ? "true" : "false",
+            onClick: () => setActiveTab("hardware"),
+            onKeyDown: onTabKeyDown2
+          },
+          gaugeRegular({ size: 14 }),
+          t("monitor.tab.hardware")
+        ),
+        h(
+          "button",
+          {
+            id: "att-monitor-tab-agent",
+            type: "button",
+            className: "att-monitor-tab-btn",
+            role: "tab",
+            "aria-selected": activeTab === "agent_execution",
+            "aria-controls": "att-monitor-tabpanel",
+            tabIndex: activeTab === "agent_execution" ? 0 : -1,
+            "data-active": activeTab === "agent_execution" ? "true" : "false",
+            onClick: () => setActiveTab("agent_execution"),
+            onKeyDown: onTabKeyDown2
+          },
+          boltRegular({ size: 14 }),
+          t("monitor.tab.agent")
+        )
+      ),
+      h(
+        "div",
+        { style: { display: "flex", alignItems: "center", gap: "8px" } },
+        activeTab === "hardware" && h(
+          "label",
+          { style: { fontSize: "12px", display: "flex", alignItems: "center", gap: "4px" } },
+          t("monitor.server"),
+          h(
+            "select",
+            {
+              className: "att-select",
+              style: { padding: "2px 6px", fontSize: "12px" },
+              value: selectedServerId,
+              onChange: (e) => setSelectedServerId(e.target.value)
+            },
+            // `''` is the local machine. It is first and always present so a user with no live
+            // terminal has somewhere to land, and so the local view is reachable deliberately
+            // even while remote servers exist.
+            h("option", { value: "" }, t("monitor.hud.local")),
+            ...servers.map((s) => h("option", { key: s.id, value: s.id }, s.label || s.host))
+          )
+        ),
+        h(
+          "button",
+          {
+            className: "att-nav-btn att-icon-btn",
+            title: t("monitor.refresh"),
+            "aria-label": t("monitor.refresh"),
+            onClick: () => void refresh()
+          },
+          refreshRegular({ size: 16 })
+        ),
+        /**
+         * The floating window, on or off.
+         *
+         * `aria-pressed` rather than a changing label alone: screen readers announce the state, and
+         * the title says what the click will do — both, because a tooltip that only appears on
+         * hover is not a state.
+         */
+        hud && h(
+          "button",
+          {
+            className: `att-nav-btn att-icon-btn${hudVisible ? " is-active" : ""}`,
+            title: t(hudVisible ? "monitor.hud.paneHide" : "monitor.hud.paneShow"),
+            "aria-label": t(hudVisible ? "monitor.hud.paneHide" : "monitor.hud.paneShow"),
+            "aria-pressed": hudVisible ? "true" : "false",
+            onClick: () => hud.toggle()
+          },
+          gaugeRegular({ size: 16 })
+        )
+      )
+    ),
+    // Tab Body Content
+    h(
+      "div",
+      {
+        id: "att-monitor-tabpanel",
+        role: "tabpanel",
+        "aria-labelledby": activeTab === "hardware" ? "att-monitor-tab-hardware" : "att-monitor-tab-agent"
+      },
+      activeTab === "hardware" ? h(HardwareMonitorView, { t, metrics, loading, onRefresh: refresh }) : h(AgentMonitorView, { t, snapshot, loading, onRefresh: refresh })
+    )
+  );
+}
+
+// src/platform/dsh/client/views/workspace.ts
+function WorkspaceTabButton(props) {
+  let { tab, active, t } = props, badge = useTabBadge(tab.kind === "session" ? tab.id : ""), fallback = tab.kind === "session" ? t("session.label") : tab.kind === "monitor" ? t("workspace.monitor") : t("workspace.assets"), label = badge?.label !== void 0 && badge.label !== "" ? badge.label : fallback, closable = tab.kind !== "assets";
+  return h(
+    "div",
+    {
+      className: "att-workspace-tab-wrap",
+      "data-at-terminal-tab-kind": tab.kind
+    },
+    h(
+      "button",
+      {
+        type: "button",
+        role: "tab",
+        "aria-selected": active,
+        "aria-label": label,
+        title: label,
+        className: "att-workspace-tab",
+        "data-at-terminal-tab": tab.id,
+        onClick: props.onSelect
+      },
+      badge !== void 0 ? h("span", {
+        className: "att-workspace-dot",
+        "data-at-terminal-tab-state": badge.kind,
+        "aria-hidden": "true"
+      }) : null,
+      h("span", { className: "att-workspace-tab-label" }, label),
+      badge !== void 0 ? h(
+        "span",
+        { className: "att-sr-only" },
+        t(`terminal.state.${badge.kind === "problem" ? "disconnected" : badge.kind}`)
+      ) : null
+    ),
+    closable ? h(
+      "button",
+      {
+        type: "button",
+        className: "att-workspace-tab-close",
+        "aria-label": t("workspace.closeTab", { name: label }),
+        title: t("workspace.closeTab", { name: label }),
+        onClick: (event) => {
+          event.stopPropagation?.(), props.onClose();
+        }
+      },
+      closeRegular({ size: 12 })
+    ) : null
+  );
+}
+function onTabKeyDown(event, tabs, activeId, onSelect) {
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+  event.preventDefault?.();
+  let index = tabs.findIndex((tab) => tab.id === activeId);
+  if (index < 0 || tabs.length === 0) return;
+  let delta = event.key === "ArrowLeft" ? -1 : 1, next = tabs[(index + delta + tabs.length) % tabs.length];
+  next !== void 0 && onSelect(next.id);
+}
+function AtTerminalWorkspace(props) {
+  let { t } = props, snapshot = props.useWorkspace((value) => value), active = activeWorkspaceTab(snapshot);
+  return h(
+    "section",
+    {
+      className: "att-root att-workspace-root",
+      "data-at-terminal-workspace": ""
+    },
+    h(
+      "header",
+      { className: "att-workspace-bar" },
+      h(
+        "div",
+        { className: "att-workspace-brand" },
+        terminalRegular({ size: 16 }),
+        h("span", { className: "att-workspace-brand-label" }, t("type.label"))
+      ),
+      h(
+        "div",
+        {
+          className: "att-workspace-tabs",
+          role: "tablist",
+          "aria-label": t("workspace.tabs.label"),
+          onKeyDown: (event) => onTabKeyDown(event, snapshot.tabs, snapshot.activeTabId, props.selectTab)
+        },
+        ...snapshot.tabs.map(
+          (tab) => h(WorkspaceTabButton, {
+            key: tab.id,
+            tab,
+            active: tab.id === snapshot.activeTabId,
+            t,
+            onSelect: () => props.selectTab(tab.id),
+            onClose: () => props.closeTab(tab.id)
+          })
+        )
+      )
+    ),
+    h(
+      "div",
+      { className: "att-workspace-body" },
+      active.kind === "assets" ? h(AtTerminalBody, {
+        key: active.id,
+        tabKey: active.id,
+        openSessionTab: props.openSessionTab,
+        openMonitorTab: props.openMonitorTab,
+        contextMenus: props.contextMenus,
+        useContextMenu: props.useContextMenu,
+        fileActions: props.fileActions
+      }) : active.kind === "session" ? h(AtTerminalSessionBody, {
+        key: active.id,
+        tabKey: active.id,
+        serverId: active.serverId ?? "",
+        openMonitorTab: props.openMonitorTab,
+        contextMenus: props.contextMenus,
+        useContextMenu: props.useContextMenu,
+        fileActions: props.fileActions
+      }) : h(AtTerminalMonitorBody, {
+        key: active.id,
+        t,
+        initialTarget: active.target,
+        initialServerId: active.monitorServerId,
+        hud: props.hud
+      })
+    )
+  );
+}
+
+// src/platform/dsh/client/views/panelIcon.ts
+function AtTerminalPanelIcon(props) {
+  return terminalRegular({
+    size: props.size ?? 16,
+    className: props.active === !0 ? "att-panel-icon att-panel-icon-active" : "att-panel-icon"
+  });
+}
+
+// src/platform/dsh/client/legacyTabs.ts
+function closeLegacyTabs(service, log = () => {
+}) {
+  let closed = 0, tabs = [];
+  try {
+    tabs = service.openTabs.getSnapshot();
+  } catch (error) {
+    return log(`legacy tab inventory unavailable: ${String(error)}`), 0;
+  }
+  for (let tab of tabs) {
+    let kind = typeof tab.kind == "string" ? tab.kind : "", tabId = typeof tab.tabId == "string" ? tab.tabId : "";
+    if (!(tabId === "" || !LEGACY_KINDS.includes(kind)))
+      try {
+        service.close(tabId), closed += 1;
+      } catch (error) {
+        log(`legacy tab close failed ${tabId}: ${String(error)}`);
+      }
+  }
+  return closed;
+}
+
 // src/platform/dsh/client/main.ts
 function optionalService(ctx, name) {
   return typeof ctx.get == "function" ? ctx.get(name) : name === "contextMenus" ? ctx.contextMenus : ctx.fileActions;
@@ -8000,51 +8116,6 @@ function assetsCommand(t, revealAssets) {
     regions: ["page", "editable", "terminal"],
     modals: [],
     resolve: () => ({ status: "handled", run: revealAssets })
-  };
-}
-function definition(t) {
-  return {
-    id: ID,
-    kind: KIND,
-    multiple: !1,
-    title: () => t("type.label"),
-    guide: [
-      {
-        id: "at-terminal",
-        order: 50,
-        title: () => t("guide.title"),
-        description: () => t("guide.description"),
-        /*
-         * The two fields that make the standard guide card look finished (UI2-06).
-         *
-         * Without `icon` the card renders the registry's placeholder square — the one card in the
-         * column that looks unfinished. Without `commandId` it renders no shortcut, even though
-         * this panel has one. Both fields are what the host's own `sidebar-files` entry supplies,
-         * which is how the shape was confirmed rather than guessed.
-         *
-         * The artwork is 26px and drawn at 1.5px on its own artboard; see `icons/artwork.ts` for
-         * why the 16px glyph is not scaled up into this slot.
-         */
-        icon: guideTerminalArtwork,
-        commandId: "atTerminal.mode.assets"
-      }
-    ]
-  };
-}
-function sessionDefinition(t) {
-  return {
-    id: ID_SESSION,
-    kind: KIND_SESSION,
-    multiple: !0,
-    title: () => t("session.label")
-  };
-}
-function monitorDefinition(t) {
-  return {
-    id: ID_MONITOR,
-    kind: KIND_MONITOR,
-    multiple: !1,
-    title: () => t("monitor.title")
   };
 }
 function monitorDefaults(code) {
@@ -8206,7 +8277,7 @@ function MonitorHudContainer(props) {
     onCloseHud: () => hideHud()
   }) : null;
 }
-var inject = ["slots", "sidebarRightTabs", "locale", "shortcuts", "sidebarRight"];
+var inject = ["slots", "locale", "shortcuts", "layout"];
 function apply(ctx) {
   let t = ctx.locale.bind(NS);
   if (typeof ctx.locale.getLocale == "function")
@@ -8247,47 +8318,88 @@ function apply(ctx) {
     service !== void 0 && registerContextMenus(scoped, service);
   });
   let fileActions = () => optionalService(ctx, "fileActions");
-  ctx.effect(() => ctx.sidebarRightTabs.register(definition(t)), "at-terminal: assets tab type"), ctx.effect(
-    () => ctx.sidebarRightTabs.register(sessionDefinition(t)),
-    "at-terminal: session tab type"
-  ), ctx.effect(
-    () => ctx.sidebarRightTabs.register(monitorDefinition(t)),
-    "at-terminal: monitor tab type"
-  );
-  for (let { mode, digit } of MODE_COMMANDS)
-    ctx.effect(
-      () => ctx.shortcuts.register(modeCommand(t, mode, digit)),
-      `at-terminal: ${mode} shortcut`
+  typeof ctx.inject == "function" && ctx.inject(["sidebarRight"], (scoped) => {
+    let service = scoped.sidebarRight;
+    if (service === void 0) return;
+    let closed = closeLegacyTabs(
+      service,
+      (message) => postDiagnostic("warn", message, "legacy-tabs", null, null)
     );
-  let openSessionTab = (serverId) => {
-    stashSessionSeed(serverId);
-    try {
-      return ctx.sidebarRight.openTab(KIND_SESSION, { params: { serverId } }), !0;
-    } catch (error) {
-      return console.warn("at-terminal: could not open a terminal tab", error), !1;
+    postDiagnostic("info", `legacy rightbar tabs closed=${closed}`, "legacy-tabs", null, null);
+  });
+  let workspace = createWorkspaceStore({
+    disposeSessionTab: (tab) => {
+      disposeSession(tab.id, !0, "workspace-close"), clearTabState(tab.id), forgetRememberedSftpFile(tab.id);
     }
-  }, hudController = null, openMonitorTab = (options) => {
+  }), showWorkspace = () => {
+    try {
+      return ctx.layout.selectPanel(PANEL_ID), !0;
+    } catch (error) {
+      return console.warn("at-terminal: main panel is not registered", error), !1;
+    }
+  }, hudController = null, openSessionTab = (serverId) => showWorkspace() ? (stashSessionSeed(serverId), workspace.openSession(serverId), !0) : !1, openMonitorTab = (options) => {
     let target = options?.target ?? "hardware";
     if (options?.mode === "tab")
-      try {
-        return ctx.sidebarRight.openTab(KIND_MONITOR, {
-          params: { target, serverId: options.serverId }
-        }), !0;
-      } catch (error) {
-        return console.warn("at-terminal: could not open the monitor tab", error), !1;
-      }
+      return showWorkspace() ? (workspace.openMonitor({ target, serverId: options.serverId }), !0) : !1;
     try {
       return hudController ? (hudController.open(target, options?.serverId, { expanded: options?.expanded === !0 }), !0) : !1;
     } catch (error) {
       return console.warn("at-terminal: could not open monitor floating window", error), !1;
     }
   }, revealAssets = () => {
-    try {
-      ctx.sidebarRight.openTab(KIND);
-    } catch (error) {
-      console.warn("at-terminal: could not reveal the assets tab", error);
-    }
+    showWorkspace() && workspace.ensureAssets();
   };
+  ctx.effect(
+    () => ctx.slots.inject(
+      "main",
+      () => ctx.slots.register(
+        {
+          name: "main",
+          key: PANEL_ID,
+          locale: NS,
+          inject: () => ({
+            hooks: { workspace },
+            openSessionTab,
+            openMonitorTab,
+            selectTab: (id) => workspace.selectTab(id),
+            closeTab: (id) => workspace.closeTab(id),
+            contextMenus: () => optionalService(ctx, "contextMenus"),
+            fileActions,
+            // Read at render time: the HUD controller is registered by the overlay's
+            // own effect, which can run after this seat is declared.
+            hud: {
+              isVisible: () => hudController?.isVisible() ?? !1,
+              subscribe: (listener) => hudController?.subscribe(listener) ?? (() => {
+              }),
+              toggle: () => hudController?.toggle()
+            }
+          })
+        },
+        wrapWithLocale(withStyles(AtTerminalWorkspace), t)
+      )
+    ),
+    "at-terminal: main panel"
+  ), ctx.effect(
+    () => ctx.slots.inject(
+      "sidebar.panellist",
+      () => ctx.slots.register(
+        {
+          name: "sidebar.panellist",
+          id: PANEL_ID,
+          order: 5,
+          locale: NS,
+          label: () => t("panel.label")
+        },
+        AtTerminalPanelIcon
+      )
+    ),
+    "at-terminal: sidebar entry"
+  );
+  for (let { mode, digit } of MODE_COMMANDS)
+    ctx.effect(
+      () => ctx.shortcuts.register(modeCommand(t, mode, digit)),
+      `at-terminal: ${mode} shortcut`
+    );
   ctx.effect(() => ctx.shortcuts.register(newTabCommand(t, openSessionTab)), "at-terminal: new tab shortcut"), ctx.effect(() => ctx.shortcuts.register(assetsCommand(t, revealAssets)), "at-terminal: assets shortcut"), ctx.effect(
     () => ctx.shortcuts.register(toggleMonitorCommand(t, () => void openMonitorTab())),
     "at-terminal: monitor shortcut"
@@ -8296,22 +8408,13 @@ function apply(ctx) {
       msg.action === "open" ? msg.mode === "tab" ? openMonitorTab({ target: msg.target, serverId: msg.serverId, mode: "tab" }) : hudController?.open(msg.target, msg.serverId, { expanded: !0 }) : msg.action === "close" && msg.mode === "hud" && hudController?.close();
     }),
     "at-terminal: monitor sse events"
-  ), ctx.effect(
-    () => ctx.sidebarRight.registerCloseHandler(KIND_SESSION, (_sessionId, tab) => {
-      let contentId = tab?.contentId, key = typeof contentId == "string" && contentId !== "" ? contentId : String(tab?.id ?? "");
-      key !== "" && (disposeSession(key, !0, "close-handler"), clearTabState(key), forgetRememberedSftpFile(key));
-    }),
-    "at-terminal: session close"
-  ), ctx.effect(
-    () => ctx.sidebarRight.registerCloseHandler(KIND, (_sessionId, tab) => {
-      let contentId = tab?.contentId, key = typeof contentId == "string" && contentId !== "" ? contentId : String(tab?.id ?? "");
-      clearTabState(key);
-    }),
-    "at-terminal: assets tab state"
   ), ctx.effect(() => {
-    let sync = () => retainSessions(
-      ctx.sidebarRight.openTabs.getSnapshot().filter((tab) => tab.kind === KIND_SESSION)
-    ), unsubscribe = ctx.sidebarRight.openTabs.subscribe(sync);
+    let sync = () => {
+      let snapshot = workspace.getSnapshot();
+      retainSessionKeys(
+        snapshot.tabs.filter((tab) => tab.kind === "session").map((tab) => tab.id)
+      );
+    }, unsubscribe = workspace.subscribe(sync);
     return sync(), () => {
       unsubscribe();
     };
@@ -8321,73 +8424,6 @@ function apply(ctx) {
     },
     "at-terminal: session teardown"
   ), announceToHost(), installDiagnostics(), postDiagnostic("info", "at-terminal client half activating", "apply", null, null), ctx.effect(
-    () => ctx.slots.inject(
-      "sidebar.right.pane.tab",
-      () => (
-        // The key is the *definition id*, not the kind: `entryKey: definition?.id ?? tab.kind`. Two
-        // types therefore need two ids as well as two kinds, or both bodies would resolve to
-        // whichever registered last.
-        ctx.slots.register(
-          { name: "sidebar.right.pane.tab", key: ID, locale: NS },
-          wrapWithLocale(withStyles(AtTerminalBody), t, {
-            openSessionTab,
-            openMonitorTab,
-            contextMenus: () => optionalService(ctx, "contextMenus"),
-            fileActions
-          })
-        )
-      )
-    ),
-    "at-terminal: assets pane body"
-  ), ctx.effect(
-    () => ctx.slots.inject(
-      "sidebar.right.pane.tab",
-      () => ctx.slots.register(
-        { name: "sidebar.right.pane.tab", key: ID_SESSION, locale: NS },
-        wrapWithLocale(withStyles(AtTerminalSessionBody), t, {
-          openMonitorTab,
-          contextMenus: () => optionalService(ctx, "contextMenus"),
-          fileActions
-        })
-      )
-    ),
-    "at-terminal: terminal pane body"
-  ), ctx.effect(
-    () => ctx.slots.inject(
-      "sidebar.right.pane.tab",
-      () => ctx.slots.register(
-        { name: "sidebar.right.pane.tab", key: ID_MONITOR, locale: NS },
-        wrapWithLocale(withStyles(AtTerminalMonitorBody), t, {
-          /**
-           * The pane's HUD switch, resolved per call: `hudController` is assigned when the
-           * overlay mounts, which happens after this registration, so capturing its value here
-           * would hand the pane `null` forever.
-           */
-          hud: {
-            isVisible: () => hudController?.isVisible() ?? !1,
-            subscribe: (listener) => hudController?.subscribe(listener) ?? (() => {
-            }),
-            toggle: () => hudController?.toggle()
-          }
-        })
-      )
-    ),
-    "at-terminal: monitor pane body"
-  ), ctx.effect(
-    () => ctx.slots.inject("sidebar.right.pane.tab.title", () => {
-      let disposeAssets = ctx.slots.register({ name: "sidebar.right.pane.tab.title", key: ID }, wrapWithLocale(AtTerminalTitle, t)), disposeSession2 = ctx.slots.register(
-        { name: "sidebar.right.pane.tab.title", key: ID_SESSION },
-        wrapWithLocale(AtTerminalTitle, t)
-      ), disposeMonitor = ctx.slots.register(
-        { name: "sidebar.right.pane.tab.title", key: ID_MONITOR },
-        wrapWithLocale(AtTerminalMonitorTitle, t)
-      );
-      return () => {
-        disposeMonitor(), disposeSession2(), disposeAssets();
-      };
-    }),
-    "at-terminal: chip titles"
-  ), ctx.effect(
     () => ctx.slots.inject(
       "settings.plugins.tab",
       () => ctx.slots.register(

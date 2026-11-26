@@ -172,7 +172,7 @@ describe('client half — hook discipline', () => {
     // explanation of the bug necessarily contains the pattern it forbids.
     const body = stripNoise(readFileSync(join(CLIENT_ROOT, 'body.ts'), 'utf8'));
     expect(body).not.toMatch(/useState\(\(\)\s*=>\s*readTabId/);
-    expect(body).toMatch(/const tabId = readTabId\(props\);/);
+    expect(body).toMatch(/const tabId = typeof props\.tabKey/);
   });
 
   it('does not trigger diagnostic RPC when props and state have not changed', () => {
@@ -180,7 +180,6 @@ describe('client half — hook discipline', () => {
     const body = readFileSync(join(CLIENT_ROOT, 'body.ts'), 'utf8');
     const sessionBody = readFileSync(join(CLIENT_ROOT, 'body-session.ts'), 'utf8');
 
-    expect(body).toMatch(/postDiagnostic\([\s\S]*?title rendered[\s\S]*?\);\s*},\s*\[key,\s*badge\?\.kind\]\);/);
     expect(body).toMatch(/postDiagnostic\([\s\S]*?body rendered[\s\S]*?\);\s*},\s*\[tabId,\s*formOpen\]\);/);
     expect(sessionBody).toMatch(/postBodyRendered\(key,\s*session\.page\);\s*},\s*\[key,\s*session\.page\]\);/);
   });
@@ -209,7 +208,7 @@ describe('optional host UI services stay optional', () => {
     expect(main).toContain("optionalService<ContextMenuService>(ctx, 'contextMenus')");
     expect(main).toContain("optionalService(ctx, 'fileActions')");
     expect(main).toContain("typeof ctx.inject === 'function'");
-    expect(main).toMatch(/export const inject = \['slots', 'sidebarRightTabs', 'locale', 'shortcuts', 'sidebarRight'\]/);
+    expect(main).toMatch(/export const inject = \['slots', 'locale', 'shortcuts', 'layout'\]/);
     // The package manifest still asks the loader for the optional plugins, so a 0.2.2 host
     // mounts them; the service probes above decide whether this build uses them.
     const pkg = JSON.parse(readFileSync(join(CLIENT_ROOT, '..', '..', '..', '..', 'dsh', 'package.json'), 'utf8')) as {

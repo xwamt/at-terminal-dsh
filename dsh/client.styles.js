@@ -2832,6 +2832,139 @@ button.att-hud-pill-chip:hover {
 @media (prefers-reduced-motion: reduce) {
   .att-tool-row { transition: none; }
 }
+
+/* -------------------------- main-panel workspace ---------------------------- */
+/*
+ * The main panel (main[key='at-terminal']): a page shell, not a card inside the
+ * right column. It fills the centre column, keeps the host's top/leading
+ * clearance, and owns a small internal tab strip. Every colour is a theme token;
+ * the nested body roots keep their own bridge but drop the sidebar fill.
+ */
+.att-workspace-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  padding-top: var(--dsh-frame-top-clearance, 0px);
+  padding-left: var(--dsh-frame-leading-clearance, 0px);
+}
+.att-workspace-surface {
+  background: transparent;
+}
+.att-workspace-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+  min-height: 48px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-base);
+}
+.att-workspace-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+.att-workspace-brand .att-icon { color: var(--dsw-alias-label-secondary); }
+.att-workspace-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--dsw-alias-border-l2) transparent;
+}
+.att-workspace-tab-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.att-workspace-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.att-workspace-tab:hover { background: var(--dsw-alias-bg-layer-2); }
+.att-workspace-tab[aria-selected='true'] {
+  background: var(--dsw-alias-bg-layer-1);
+  border-color: var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-primary);
+}
+.att-workspace-tab:focus-visible,
+.att-workspace-tab-close:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary);
+  outline-offset: 1px;
+}
+.att-workspace-tab-label {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.att-workspace-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-idle-primary);
+}
+.att-workspace-dot[data-at-terminal-tab-state='connected'] {
+  background: var(--dsw-alias-state-success-primary);
+}
+.att-workspace-dot[data-at-terminal-tab-state='problem'] {
+  background: var(--dsw-alias-state-error-primary);
+}
+.att-workspace-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-left: -2px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+}
+.att-workspace-tab-close:hover { background: var(--dsw-alias-bg-layer-2); }
+.att-workspace-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.att-workspace-body > .att-workspace-surface {
+  flex: 1;
+  min-width: 0;
+}
+.att-panel-icon { display: block; }
+.att-panel-icon-active { color: var(--dsw-alias-brand-primary); }
+@container att-workspace (max-width: 560px) {
+  .att-workspace-brand-label { display: none; }
+  .att-workspace-tab-label { max-width: 120px; }
+}
 `, DEFAULT_SOURCES = {
   xterm: xterm_default,
   terminal: terminal_default,
