@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>AT Terminal — wide assets mockup</title>
+  <link rel="stylesheet" href="mockup.css">
+</head>
+<body class="view-wide">
+  <div class="app">
+    <aside class="global-sidebar">
+      <div class="brand"><span class="brand-mark">DS</span> deepseek <span style="font-size:10px;color:#888;border:1px solid #444;border-radius:4px;padding:1px 4px">HARNESS</span></div>
+      <div class="new-chat">＋ 新会话</div>
+      <div class="menu">
+        <div class="menu-row"><span class="glyph">✧</span> 插件</div>
+        <div class="menu-row active"><span class="glyph">▣</span> AT Terminal</div>
+        <div class="menu-row"><span class="glyph">◷</span> 自动化任务</div>
+        <div class="menu-row"><span class="glyph">⊞</span> 更多</div>
+      </div>
+      <div class="section-label">工作区</div>
+      <div class="session-list">
+        <div class="session-row">at-core</div>
+        <div class="session-row active">at-terminal-dsh</div>
+        <div class="session-row">at-pc</div>
+        <div class="session-row">at</div>
+        <div class="session-row">默认工作区</div>
+        <div class="session-row">未分组</div>
+      </div>
+      <div class="sidebar-foot">⚙ 设置</div>
+    </aside>
+
+    <section class="workspace">
+      <header class="ws-header">
+        <div class="ws-brand"><span class="glyph">▣</span> AT Terminal</div>
+        <div class="ws-tabs">
+          <div class="ws-tab active">资产</div>
+          <div class="ws-tab"><span class="dot green"></span> prod-01 <span class="tab-close">×</span></div>
+          <div class="ws-tab"><span class="dot amber"></span> db-bastion <span class="tab-close">×</span></div>
+        </div>
+        <div class="ws-actions"><button class="icon-btn raised">＋</button><button class="icon-btn">⋯</button></div>
+      </header>
+
+      <div class="ws-body">
+        <aside class="asset-rail">
+          <div class="asset-head">
+            <div class="asset-title-row"><span class="asset-title">服务器</span><span class="count">25</span><span style="margin-left:auto;color:#777">⌕</span></div>
+            <input class="asset-search" placeholder="搜索服务器">
+          </div>
+          <div class="asset-scroll">
+            <div class="group-head"><span class="chev">▾</span> 本地 <span style="margin-left:auto">5</span></div>
+            <div class="asset-row selected"><span class="status ok"></span><div class="asset-info"><div class="asset-name">99.90</div><div class="asset-addr">root@192.168.99.90:22</div></div><span class="badge">密码</span></div>
+            <div class="asset-row"><span class="status ok"></span><div class="asset-info"><div class="asset-name">99.92</div><div class="asset-addr">root@192.168.99.92:22</div></div><span class="badge">密码</span></div>
+            <div class="asset-row"><span class="status"></span><div class="asset-info"><div class="asset-name">99.94</div><div class="asset-addr">root@192.168.99.94:22</div></div><span class="badge">密码</span></div>
+            <div class="group-head"><span class="chev">▾</span> aws <span style="margin-left:auto">6</span></div>
+            <div class="asset-row"><span class="status ok"></span><div class="asset-info"><div class="asset-name">AWS-model</div><div class="asset-addr">ubuntu@3.79.255.57:22</div></div><span class="badge">私钥</span></div>
+            <div class="asset-row"><span class="status"></span><div class="asset-info"><div class="asset-name">finovapayments</div><div class="asset-addr">ubuntu@3.239.169.188:22</div></div><span class="badge">私钥</span></div>
+            <div class="asset-row"><span class="status"></span><div class="asset-info"><div class="asset-name">jumpserver</div><div class="asset-addr">ubuntu@18.159.210.172:22</div></div><span class="badge">私钥</span></div>
+          </div>
+          <div class="asset-foot"><span>＋</span><span>导入</span><span>导出</span><span class="spacer"></span><span>↻</span></div>
+        </aside>
+
+        <main class="canvas">
+          <div class="welcome">
+            <div class="welcome-card">
+              <div class="welcome-eyebrow">服务器详情</div>
+              <div class="welcome-title">99.90 <span class="badge" style="vertical-align:middle">密码</span></div>
+              <div class="inspector-addr">root@192.168.99.90:22</div>
+              <div class="welcome-copy">本地 · 已保存 18 天 · 最近连接 18 分钟前<br>选择一台服务器查看连接信息，或直接打开终端开始工作。</div>
+              <div class="welcome-actions"><button class="btn primary">连接并打开终端</button><button class="btn">编辑服务器</button><button class="btn">监控</button></div>
+              <div style="margin-top:26px;padding-top:18px;border-top:1px solid #3a3a3e">
+                <div style="color:#8f8f99;font-size:11px;margin-bottom:10px">最近会话</div>
+                <div class="asset-row" style="background:#2a2a2d"><span class="status ok"></span><div class="asset-info"><div class="asset-name">99.90 · 终端</div><div class="asset-addr">root@192.168.99.90:22 · 18 分钟前</div></div><span class="badge">已连接</span></div>
+                <div class="asset-row"><span class="status"></span><div class="asset-info"><div class="asset-name">AWS-model · 终端</div><div class="asset-addr">ubuntu@3.79.255.57:22 · 2 天前</div></div><span class="badge">已断开</span></div>
+              </div>
+            </div>
+          </div>
+        </main>
+
+        <aside class="inspector">
+          <div class="inspector-head"><span>快捷操作</span></div>
+          <div class="inspector-card">
+            <div class="inspector-name">25 台服务器</div>
+            <div class="inspector-addr">5 个分组 · 3 个已连接</div>
+            <div class="kv"><span class="k">最近使用</span><span class="v">99.90</span><span class="k">默认认证</span><span class="v">密码</span><span class="k">空闲断开</span><span class="v">60 分钟</span></div>
+            <button class="btn primary">新增服务器</button>
+            <button class="btn">导入资产</button>
+          </div>
+          <div class="inspector-head"><span>快捷键</span></div>
+          <div class="inspector-card" style="font-size:11px;line-height:1.9;color:#a0a0aa">⌘T 连接选中服务器<br>⌘⌥1 终端<br>⌘⌥2 文件<br>⌘⇧M 监控</div>
+        </aside>
+      </div>
+    </section>
+  </div>
+</body>
+</html>

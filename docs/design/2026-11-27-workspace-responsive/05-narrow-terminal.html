@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>AT Terminal — narrow terminal mockup</title>
+  <link rel="stylesheet" href="mockup.css">
+</head>
+<body class="view-narrow-term">
+  <div class="app">
+    <aside class="global-sidebar">
+      <div class="brand"><span class="brand-mark">DS</span> deepseek <span style="font-size:10px;color:#888;border:1px solid #444;border-radius:4px;padding:1px 4px">HARNESS</span></div>
+      <div class="new-chat">＋ 新会话</div>
+      <div class="menu">
+        <div class="menu-row"><span class="glyph">✧</span> 插件</div>
+        <div class="menu-row active"><span class="glyph">▣</span> AT Terminal</div>
+        <div class="menu-row"><span class="glyph">◷</span> 自动化任务</div>
+        <div class="menu-row"><span class="glyph">⊞</span> 更多</div>
+      </div>
+      <div class="section-label">工作区</div>
+      <div class="session-list">
+        <div class="session-row">at-core</div>
+        <div class="session-row active">at-terminal-dsh</div>
+        <div class="session-row">at-pc</div>
+        <div class="session-row">at</div>
+        <div class="session-row">默认工作区</div>
+        <div class="session-row">未分组</div>
+      </div>
+      <div class="sidebar-foot">⚙ 设置</div>
+    </aside>
+
+    <section class="workspace">
+      <header class="ws-header">
+        <div class="ws-brand"><span class="glyph">▣</span> AT Terminal</div>
+        <div class="ws-tabs">
+          <div class="ws-tab active"><span class="dot green"></span> prod-01 <span class="tab-close">×</span></div>
+          <div class="ws-tab"><span class="dot green"></span> staging-02 <span class="tab-close">×</span></div>
+          <div class="ws-tab extra"><span class="dot amber"></span> db-bastion <span class="tab-close">×</span></div>
+        </div>
+        <div class="ws-actions">
+          <button class="icon-btn raised">＋</button>
+          <button class="icon-btn">⋯</button>
+        </div>
+      </header>
+
+      <div class="ws-body">
+        <aside class="asset-rail">
+          <div class="asset-head">
+            <div class="asset-title-row">
+              <span class="asset-title">服务器</span>
+              <span class="count">25</span>
+              <span style="margin-left:auto;color:#777">⌕</span>
+            </div>
+            <input class="asset-search" placeholder="搜索服务器">
+          </div>
+          <div class="asset-scroll">
+            <div class="group-head"><span class="chev">▾</span> 本地 <span style="margin-left:auto">5</span></div>
+            <div class="asset-row selected"><span class="status ok"></span><div class="asset-info"><div class="asset-name">99.90</div><div class="asset-addr">root@192.168.99.90:22</div></div><span class="badge">密码</span></div>
+            <div class="asset-row"><span class="status ok"></span><div class="asset-info"><div class="asset-name">99.92</div><div class="asset-addr">root@192.168.99.92:22</div></div><span class="badge">密码</span></div>
+            <div class="asset-row"><span class="status"></span><div class="asset-info"><div class="asset-name">99.94</div><div class="asset-addr">root@192.168.99.94:22</div></div><span class="badge">密码</span></div>
+            <div class="asset-row"><span class="status"></span><div class="asset-info"><div class="asset-name">jenkins</div><div class="asset-addr">root@192.168.99.95:22</div></div><span class="badge">密码</span></div>
+            <div class="group-head"><span class="chev">▾</span> aws <span style="margin-left:auto">6</span></div>
+            <div class="asset-row"><span class="status ok"></span><div class="asset-info"><div class="asset-name">AWS-model</div><div class="asset-addr">ubuntu@3.79.255.57:22</div></div><span class="badge">私钥</span></div>
+            <div class="asset-row"><span class="status"></span><div class="asset-info"><div class="asset-name">finovapayments</div><div class="asset-addr">ubuntu@3.239.169.188:22</div></div><span class="badge">私钥</span></div>
+            <div class="asset-row"><span class="status"></span><div class="asset-info"><div class="asset-name">jumpserver</div><div class="asset-addr">ubuntu@18.159.210.172:22</div></div><span class="badge">私钥</span></div>
+          </div>
+          <div class="asset-foot"><span>＋</span><span>导入</span><span>导出</span><span class="spacer"></span><span>↻</span></div>
+        </aside>
+
+        <main class="canvas">
+          <div class="canvas-bar">
+            <button class="icon-btn mobile-menu" title="服务器">☰</button>
+            <div class="server-chip"><span class="dot green"></span> 99.90</div>
+            <span class="status-pill"><span class="dot green"></span> 已连接</span>
+            <div class="seg"><span class="on">终端</span><span>文件</span></div>
+            <div class="right"><span>⌘F</span><span>⋯</span></div>
+          </div>
+          <div class="terminal">
+            <div class="dim">Last login: Fri Nov 20 18:25:17 2026 from 192.168.66.19</div>
+            <div class="prompt">root@99.90:~$ <span style="color:#d9d9df">ls -la /var/www</span></div>
+            <div class="dim">total 24</div>
+            <div>drwxr-xr-x  4 root root 4096 Nov 20 18:20 .</div>
+            <div>drwxr-xr-x 18 root root 4096 Nov 20 18:20 ..</div>
+            <div>drwxr-xr-x  2 root root 4096 Nov 20 18:20 html</div>
+            <div class="prompt">root@99.90:~$ <span style="display:inline-block;width:7px;height:14px;background:#d9d9df;vertical-align:-2px"></span></div>
+          </div>
+        </main>
+
+        <aside class="inspector">
+          <div class="inspector-head"><span>连接详情</span><span>×</span></div>
+          <div class="inspector-card">
+            <div class="inspector-name">99.90</div>
+            <div class="inspector-addr">root@192.168.99.90:22</div>
+            <div class="kv"><span class="k">认证</span><span class="v">密码</span><span class="k">分组</span><span class="v">本地</span><span class="k">状态</span><span class="v" style="color:var(--green)">已连接 · 18m</span></div>
+            <button class="btn primary">重新连接</button>
+            <button class="btn">打开监控</button>
+          </div>
+          <div class="stat-grid">
+            <div class="stat"><div class="num">8%</div><div class="lbl">CPU</div></div>
+            <div class="stat"><div class="num">84%</div><div class="lbl">MEM</div></div>
+            <div class="stat"><div class="num">1.2 MB/s</div><div class="lbl">NET</div></div>
+            <div class="stat"><div class="num">3</div><div class="lbl">会话</div></div>
+          </div>
+          <div class="inspector-head"><span>本次连接</span></div>
+          <div class="inspector-card"><div class="kv"><span class="k">终端</span><span class="v">1 个</span><span class="k">SFTP</span><span class="v">已就绪</span><span class="k">Agent</span><span class="v">无动作</span></div></div>
+        </aside>
+      </div>
+    </section>
+  </div>
+</body>
+</html>
