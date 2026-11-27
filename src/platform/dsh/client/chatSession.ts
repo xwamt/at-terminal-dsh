@@ -22,7 +22,9 @@ export interface ChatSessionReference {
 
 /** A Workspace row as the client workspace service exposes it. */
 export interface ChatWorkspaceView {
-  readonly id: string;
+  /** Workspace Controller's real row uses `workspaceId`; `id` is a test/legacy fallback. */
+  readonly workspaceId?: string;
+  readonly id?: string;
   readonly title: string;
   readonly path?: string;
   readonly sessionIds?: readonly string[];
@@ -40,7 +42,10 @@ export interface ChatWorkspacesService {
 export interface ChatSessionsService {
   list: {
     getSnapshot(): {
-      byId: Record<string, { retainedBy?: Partial<Record<string, number>> }>;
+      byId: Record<string, {
+        retainedBy?: Partial<Record<string, number>>;
+        projectionValues?: { agentPreset?: unknown };
+      }>;
     };
     subscribe(listener: () => void): () => void;
   };
@@ -148,17 +153,28 @@ export function createChatSessionController(
       return;
     }
 
-    const existing = workspace.sessionIds?.[0] ?? ownedSessionId;
+    const workspaceId = workspace.workspaceId ?? workspace.id;
+    if (workspaceId === undefined || workspaceId === '') {
+      snapshot.reference?.release();
+      publish({ status: 'empty', sessionId: null, reference: null });
+      return;
+    }
+
+    const listed = workspace.sessionIds ?? [];
+    const existing = listed.find((id) => {
+      const row = sessions.list.getSnapshot().byId[id];
+      return row?.projectionValues?.agentPreset === OPS_AGENT_PRESET;
+    }) ?? ownedSessionId;
     if (existing !== null && existing !== undefined && existing !== '') {
       ownedSessionId = existing;
       attach(existing);
       return;
     }
 
-    if (creatingForWorkspace === workspace.id) return;
-    creatingForWorkspace = workspace.id;
+    if (creatingForWorkspace === workspaceId) return;
+    creatingForWorkspace = workspaceId;
     publish({ status: 'loading', sessionId: null, reference: null });
-    void uiWorkspace.connectWorkspace(workspace.id, { agentPreset: OPS_AGENT_PRESET }).then(
+    void uiWorkspace.connectWorkspace(workspaceId, { agentPreset: OPS_AGENT_PRESET }).then(
       (id) => {
         if (id === '') {
           publish({ status: 'empty', sessionId: null, reference: null });

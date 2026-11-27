@@ -29,7 +29,7 @@ function sessionsStub(options: { onRetain?: () => void; retainThrows?: boolean }
   };
 }
 
-function workspacesStub(items: Array<{ id: string; title: string; sessionIds?: string[] }>) {
+function workspacesStub(items: Array<{ id?: string; workspaceId?: string; title: string; sessionIds?: string[] }>) {
   const listeners = new Set<() => void>();
   return {
     list: {
@@ -48,7 +48,7 @@ function workspacesStub(items: Array<{ id: string; title: string; sessionIds?: s
 describe('AT ops chat session controller', () => {
   it('creates an at-ops session in the at运维 workspace and retains it', async () => {
     const sessions = sessionsStub();
-    const workspaces = workspacesStub([{ id: 'workspace-ops', title: OPS_WORKSPACE_TITLE, sessionIds: [] }]);
+    const workspaces = workspacesStub([{ workspaceId: 'workspace-ops', title: OPS_WORKSPACE_TITLE, sessionIds: [] }]);
     const uiWorkspace = { connectWorkspace: vi.fn(async () => 'session-ops') };
     const controller = createChatSessionController(sessions, workspaces, uiWorkspace);
 
@@ -68,7 +68,7 @@ describe('AT ops chat session controller', () => {
   it('does not recurse when retain publishes a synchronous list change', async () => {
     let sessions!: ReturnType<typeof sessionsStub>;
     sessions = sessionsStub({ onRetain: () => sessions.publish() });
-    const workspaces = workspacesStub([{ id: 'workspace-ops', title: OPS_WORKSPACE_TITLE, sessionIds: ['session-ops'] }]);
+    const workspaces = workspacesStub([{ workspaceId: 'workspace-ops', title: OPS_WORKSPACE_TITLE, sessionIds: ['session-ops'] }]);
     const uiWorkspace = { connectWorkspace: vi.fn(async () => 'session-ops') };
     const controller = createChatSessionController(sessions, workspaces, uiWorkspace);
 

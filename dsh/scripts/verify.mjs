@@ -543,6 +543,9 @@ await check('patch', 'cordis.patch.yml inserts this bundle row', async () => {
   const preset = rows.find((candidate) => candidate?.config?.id === 'at-ops')
   assert.ok(preset, 'patch must declare the at-ops agent preset')
   assert.equal(preset.name, '@deepseek-ai/dsh-agent-preset', 'at-ops preset is an agent-preset row')
+  const todo = preset.config?.plugins?.find((plugin) => plugin?.id === 'tool-todo')
+  assert.ok(todo, 'at-ops preset must mount tool-todo')
+  assert.equal(todo.config?.allowParallelInProgress, true, 'tool-todo requires allowParallelInProgress')
 
   return `row id=${row.id}; preset at-ops`
 })

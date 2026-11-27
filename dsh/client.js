@@ -7812,12 +7812,17 @@ function createChatSessionController(sessions2, workspaces, uiWorkspace) {
       ownedSessionId = null, snapshot.reference?.release(), publish({ status: "empty", sessionId: null, reference: null });
       return;
     }
-    let existing = workspace.sessionIds?.[0] ?? ownedSessionId;
+    let workspaceId = workspace.workspaceId ?? workspace.id;
+    if (workspaceId === void 0 || workspaceId === "") {
+      snapshot.reference?.release(), publish({ status: "empty", sessionId: null, reference: null });
+      return;
+    }
+    let existing = (workspace.sessionIds ?? []).find((id) => sessions2.list.getSnapshot().byId[id]?.projectionValues?.agentPreset === OPS_AGENT_PRESET) ?? ownedSessionId;
     if (existing != null && existing !== "") {
       ownedSessionId = existing, attach(existing);
       return;
     }
-    creatingForWorkspace !== workspace.id && (creatingForWorkspace = workspace.id, publish({ status: "loading", sessionId: null, reference: null }), uiWorkspace.connectWorkspace(workspace.id, { agentPreset: OPS_AGENT_PRESET }).then(
+    creatingForWorkspace !== workspaceId && (creatingForWorkspace = workspaceId, publish({ status: "loading", sessionId: null, reference: null }), uiWorkspace.connectWorkspace(workspaceId, { agentPreset: OPS_AGENT_PRESET }).then(
       (id) => {
         if (id === "") {
           publish({ status: "empty", sessionId: null, reference: null });
