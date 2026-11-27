@@ -195,3 +195,20 @@ body.view-narrow-term .seg span { padding: 4px 7px; }
 body.view-narrow-term .server-chip { max-width: 155px; overflow: hidden; white-space: nowrap; }
 .mobile-menu { display: none; }
 body.view-narrow-term .mobile-menu { display: inline-flex; }
+
+/* ---------------- agent chat pane (A+ variant) ---------------- */
+.chat-panel { width: 356px; background: #202023; }
+.chat-context { display: flex; align-items: center; gap: 7px; padding: 8px 10px; margin: 0 2px; border: 1px solid var(--border); border-radius: 8px; color: var(--muted); font-size: 11px; background: #26262a; }
+.chat-context .dot.green { box-shadow: 0 0 0 3px rgba(95, 211, 154, .08); }
+.chat-log { flex: 1; display: flex; flex-direction: column; gap: 11px; overflow: auto; padding: 14px 2px 8px; }
+.chat-msg { max-width: 92%; padding: 9px 11px; border-radius: 10px; line-height: 1.6; font-size: 12px; }
+.chat-msg.user { align-self: flex-end; background: var(--accent); color: white; border-bottom-right-radius: 3px; }
+.chat-msg.assistant { align-self: flex-start; background: #2b2b30; border: 1px solid #3a3a40; color: #dedee6; border-bottom-left-radius: 3px; }
+.chat-msg code { font-family: var(--mono); font-size: 11px; background: #1e1e21; border: 1px solid #3d3d42; border-radius: 4px; padding: 4px 6px; display: block; white-space: pre-wrap; margin-top: 7px; color: #d6c8ff; }
+.chat-tool { margin-top: 8px; padding: 8px 9px; border: 1px solid #3e3e46; border-radius: 8px; background: #242428; font-size: 10.5px; color: #aaaab5; }
+.chat-tool b { color: #d7d7df; font-weight: 550; }
+.chat-composer { flex: none; border: 1px solid #434349; background: #29292e; border-radius: 9px; padding: 9px 10px; min-height: 62px; display: flex; flex-direction: column; gap: 8px; color: #777780; font-size: 11px; }
+.chat-composer .send { align-self: flex-end; width: 22px; height: 22px; border-radius: 6px; background: var(--accent); color: white; display: grid; place-items: center; font-size: 12px; }
+.chat-quick { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+.chat-quick span { border: 1px solid #3e3e46; border-radius: 99px; padding: 4px 8px; color: #aaaab5; font-size: 10.5px; }
+.chat-note { color: #6f6f78; font-size: 10px; line-height: 1.6; margin-top: 6px; }
