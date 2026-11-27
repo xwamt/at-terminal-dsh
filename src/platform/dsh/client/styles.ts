@@ -2189,6 +2189,28 @@ button.att-hud-pill-chip:hover {
 }
 .att-chat-head { flex: none; display: flex; align-items: center; gap: 8px; height: 42px; padding: 0 12px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
 .att-chat-title { font-size: 12px; font-weight: 650; }
+.att-chat-mode {
+  padding: 1px 6px; border-radius: 99px; background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-brand-primary); font-size: 10px; white-space: nowrap;
+}
+.att-chat-sessionbar {
+  display: flex; align-items: center; gap: 6px; flex: none;
+  min-height: 36px; padding: 5px 10px; border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+.att-chat-session-select {
+  min-width: 0; flex: 1; height: 26px; border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 6px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary);
+  padding: 0 7px; font: inherit; font-size: 11px;
+}
+.att-chat-session-select:focus-visible, .att-chat-new:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px;
+}
+.att-chat-new {
+  width: 26px; height: 26px; flex: none; border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 6px; background: transparent; color: var(--dsw-alias-label-secondary);
+  font: inherit; cursor: pointer;
+}
+.att-chat-new:hover { background: var(--dsw-alias-bg-layer-2); }
 .att-chat-context { margin-left: auto; color: var(--dsw-alias-label-secondary); font-size: 10px; }
 .att-chat-rail > .att-workspace-surface, .att-chat-rail > div { flex: 1; min-height: 0; }
 .att-chat-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 24px; color: var(--dsw-alias-label-secondary); text-align: center; font-size: 11px; line-height: 1.7; }

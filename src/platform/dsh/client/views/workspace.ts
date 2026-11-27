@@ -35,6 +35,10 @@ export interface AtTerminalWorkspaceProps extends Record<string, unknown> {
   useWorkspace: <T>(selector: (snapshot: WorkspaceSnapshot) => T) => T;
   /** Converted by the slot renderer from `inject.hooks.chatSession`. */
   useChatSession?: <T>(selector: (snapshot: ChatSessionSnapshot) => T) => T;
+  chatSessionActions?: {
+    createSession: () => void;
+    selectSession: (sessionId: string) => void;
+  };
   openSessionTab: (serverId: string) => boolean;
   openMonitorTab: (options?: {
     serverId?: string;
@@ -138,7 +142,9 @@ export function AtTerminalWorkspace(props: AtTerminalWorkspaceProps): ReactEleme
   const chat = props.useChatSession?.((value) => value) ?? {
     status: 'unavailable' as const,
     sessionId: null,
-    reference: null
+    reference: null,
+    agentPreset: null,
+    sessions: []
   };
   const [managerOpen, setManagerOpen] = React.useState(false);
   const active = activeWorkspaceTab(snapshot);
@@ -264,6 +270,11 @@ export function AtTerminalWorkspace(props: AtTerminalWorkspaceProps): ReactEleme
         t,
         status: chat.status,
         session: chat.reference,
+        agentPreset: chat.agentPreset,
+        sessions: chat.sessions,
+        activeSessionId: chat.sessionId,
+        onSelectSession: (id: string) => props.chatSessionActions?.selectSession(id),
+        onNewSession: props.chatSessionActions === undefined ? undefined : () => props.chatSessionActions?.createSession(),
         SessionProvider: props.SessionProvider,
         renderChatSlot
       })

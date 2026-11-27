@@ -61,6 +61,11 @@ export interface AtTerminalChatRailProps extends Record<string, unknown> {
   t: { (key: string): string };
   status: 'loading' | 'ready' | 'empty' | 'unavailable';
   session?: unknown;
+  agentPreset?: string | null;
+  sessions?: readonly { id: string; title: string; blank: boolean }[];
+  activeSessionId?: string | null;
+  onSelectSession?: (sessionId: string) => void;
+  onNewSession?: () => void;
   SessionProvider?: (props: Record<string, unknown>) => unknown;
   renderChatSlot?: () => unknown;
 }
@@ -75,7 +80,37 @@ export function AtTerminalChatRail(props: AtTerminalChatRailProps): ReactElement
       'header',
       { className: 'att-chat-head' },
       h('span', { className: 'att-chat-title' }, t('chat.title')),
+      props.agentPreset === undefined || props.agentPreset === null
+        ? null
+        : h('span', { className: 'att-chat-mode', 'data-at-terminal-agent-preset': props.agentPreset },
+            props.agentPreset === 'at-ops' ? t('chat.opsMode') : props.agentPreset),
       h('span', { className: 'att-chat-context' }, t('chat.currentSession'))
+    ),
+    h(
+      'div',
+      { className: 'att-chat-sessionbar' },
+      h('select', {
+        className: 'att-chat-session-select',
+        value: props.activeSessionId ?? '',
+        'aria-label': t('chat.switchSession'),
+        disabled: (props.sessions?.length ?? 0) === 0,
+        onChange: (event: { target?: { value?: unknown } }) => {
+          const id = String(event.target?.value ?? '');
+          if (id !== '') props.onSelectSession?.(id);
+        }
+      },
+        (props.sessions?.length ?? 0) === 0
+          ? h('option', { value: '' }, t('chat.noSessions'))
+          : props.sessions?.map((session, index) => h('option', { key: session.id, value: session.id }, (props.sessions?.length ?? 0) > 1 ? `${session.title} · ${index + 1}` : session.title))
+      ),
+      h('button', {
+        type: 'button',
+        className: 'att-chat-new',
+        title: t('chat.newSession'),
+        'aria-label': t('chat.newSession'),
+        disabled: props.onNewSession === undefined,
+        onClick: () => props.onNewSession?.()
+      }, '＋')
     ),
     props.status === 'ready' && props.SessionProvider !== undefined && props.renderChatSlot !== undefined
       ? h(props.SessionProvider as never, { session: props.session }, props.renderChatSlot())

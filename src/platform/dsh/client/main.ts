@@ -1029,6 +1029,10 @@ export function apply(ctx: ClientContext): void {
             children: { 'at-terminal.chat': { kind: 'single', scope: 'session-maybe' } },
             inject: () => ({
               hooks: { workspace, chatSession: chatSession.source },
+              chatSessionActions: {
+                createSession: () => chatSession.createSession(),
+                selectSession: (sessionId: string) => chatSession.selectSession(sessionId)
+              },
               openSessionTab,
               openMonitorTab,
               selectTab: (id: string) => workspace.selectTab(id),

@@ -7,12 +7,22 @@ import {
   type ChatSessionReference
 } from '../../src/platform/dsh/client/chatSession';
 
-function sessionsStub(options: { onRetain?: () => void; retainThrows?: boolean } = {}) {
+function sessionsStub(options: {
+  onRetain?: () => void;
+  retainThrows?: boolean;
+  byId?: Record<string, {
+    retainedBy?: Record<string, number>;
+    projectionValues?: { agentPreset?: unknown };
+    displayTitle?: string;
+    blank?: boolean;
+    updatedAt?: number;
+  }>;
+} = {}) {
   const listeners = new Set<() => void>();
   const reference: ChatSessionReference = { sessionId: 'session-ops', release: vi.fn() };
   return {
     list: {
-      getSnapshot: () => ({ byId: {} }),
+      getSnapshot: () => ({ byId: options.byId ?? {} }),
       subscribe(listener: () => void) {
         listeners.add(listener);
         return () => listeners.delete(listener);
@@ -61,7 +71,26 @@ describe('AT ops chat session controller', () => {
       expect(controller.source.getSnapshot().status).toBe('ready');
     });
     expect(controller.source.getSnapshot().sessionId).toBe('session-ops');
+    expect(controller.source.getSnapshot().agentPreset).toBe(OPS_AGENT_PRESET);
     expect(sessions.retain).toHaveBeenCalledWith('session-ops', { source: 'at-terminal-chat' });
+    controller.dispose();
+  });
+
+  it('lists at-ops sessions and switches the rail without changing the main view', () => {
+    const sessions = sessionsStub({
+      byId: {
+        'session-a': { projectionValues: { agentPreset: OPS_AGENT_PRESET }, displayTitle: 'A', blank: false, updatedAt: 1 },
+        'session-b': { projectionValues: { agentPreset: OPS_AGENT_PRESET }, displayTitle: 'B', blank: false, updatedAt: 2 }
+      }
+    });
+    const workspaces = workspacesStub([{ workspaceId: 'workspace-ops', title: OPS_WORKSPACE_TITLE, sessionIds: ['session-a', 'session-b'] }]);
+    const uiWorkspace = { connectWorkspace: vi.fn(async () => 'session-a') };
+    const controller = createChatSessionController(sessions, workspaces, uiWorkspace);
+
+    expect(controller.source.getSnapshot().sessions.map((session) => session.id)).toEqual(['session-a', 'session-b']);
+    controller.selectSession('session-b');
+    expect(controller.source.getSnapshot().sessionId).toBe('session-b');
+    expect(sessions.retain).toHaveBeenCalledWith('session-b', { source: 'at-terminal-chat' });
     controller.dispose();
   });
 
