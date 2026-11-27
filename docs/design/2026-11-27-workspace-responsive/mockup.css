@@ -219,3 +219,22 @@ body.view-narrow-term .mobile-menu { display: inline-flex; }
 .session-tabs { height: 38px; flex: none; display: flex; align-items: center; padding: 0 12px; gap: 8px; border-bottom: 1px solid var(--border); background: #1e1e21; }
 .session-tabs .ws-tabs { flex: 1; height: 100%; }
 .session-tabs .ws-tab { height: 26px; border-radius: 6px; font-size: 11.5px; }
+
+/* ---------------- final layout: logo / assets / terminal tabs / agent ---------------- */
+.view-final .app { grid-template-columns: minmax(0, 1fr); }
+.view-final .global-sidebar { display: none; }
+.final-shell { width: 100vw; height: 100vh; display: flex; flex-direction: column; background: var(--bg); }
+.final-logo { height: 56px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 18px; border-bottom: 1px solid var(--border); }
+.final-logo .brand-mark { width: 24px; height: 24px; }
+.final-title { font-size: 14px; font-weight: 650; }
+.final-sub { color: var(--faint); font-size: 11px; margin-left: 2px; }
+.final-logo .spacer { flex: 1; }
+.final-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 302px minmax(0, 1fr) 360px; }
+.final-body .asset-rail { width: auto; }
+.final-center { min-width: 0; display: flex; flex-direction: column; background: var(--bg); }
+.final-center .session-tabs { height: 38px; flex: none; display: flex; align-items: center; padding: 0 10px; border-bottom: 1px solid var(--border); background: #1e1e21; }
+.final-center .ws-tabs { flex: 1; }
+.final-center .ws-tab { height: 26px; border-radius: 6px; font-size: 11.5px; }
+.final-center .canvas-bar { height: 42px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 12px; border-bottom: 1px solid var(--border); }
+.final-center .terminal { flex: 1; }
+.final-body .chat-panel { width: auto; border-left: 1px solid var(--border); }
