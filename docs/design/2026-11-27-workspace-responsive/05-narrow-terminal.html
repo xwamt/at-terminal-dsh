@@ -31,16 +31,21 @@
     <section class="workspace">
       <header class="ws-header">
         <div class="ws-brand"><span class="glyph">▣</span> AT Terminal</div>
-        <div class="ws-tabs">
-          <div class="ws-tab active"><span class="dot green"></span> prod-01 <span class="tab-close">×</span></div>
-          <div class="ws-tab"><span class="dot green"></span> staging-02 <span class="tab-close">×</span></div>
-          <div class="ws-tab extra"><span class="dot amber"></span> db-bastion <span class="tab-close">×</span></div>
-        </div>
         <div class="ws-actions">
           <button class="icon-btn raised">＋</button>
           <button class="icon-btn">⋯</button>
         </div>
       </header>
+      <!-- This strip belongs to the terminal workspace, immediately above the canvas. -->
+      <div class="session-tabs" role="tablist" aria-label="终端会话">
+        <div class="ws-tabs">
+          <div class="ws-tab active"><span class="dot green"></span> prod-01 · 1 <span class="tab-close">×</span></div>
+          <div class="ws-tab"><span class="dot green"></span> prod-01 · 2 <span class="tab-close">×</span></div>
+          <div class="ws-tab"><span class="dot green"></span> staging-02 <span class="tab-close">×</span></div>
+          <div class="ws-tab extra"><span class="dot amber"></span> db-bastion <span class="tab-close">×</span></div>
+          <div class="ws-tab more">⌄ 全部终端 <span class="tab-close">3</span></div>
+        </div>
+      </div>
 
       <div class="ws-body">
         <aside class="asset-rail">
@@ -53,7 +58,11 @@
             <input class="asset-search" placeholder="搜索服务器">
           </div>
           <div class="asset-scroll">
-            <div class="group-head"><span class="chev">▾</span> 本地 <span style="margin-left:auto">5</span></div>
+            <div class="group-head"><span class="chev">▾</span> 已连接 <span style="margin-left:auto">3</span></div>
+            <div class="asset-row connected"><span class="status ok"></span><div class="asset-info"><div class="asset-name">prod-01 · 终端 1 <span class="badge">当前</span></div><div class="asset-addr">root@192.168.99.90:22 · 已连接 18m</div></div></div>
+            <div class="asset-row connected"><span class="status ok"></span><div class="asset-info"><div class="asset-name">prod-01 · 终端 2</div><div class="asset-addr">root@192.168.99.90:22 · 已连接 6m</div></div></div>
+            <div class="asset-row connected"><span class="status ok"></span><div class="asset-info"><div class="asset-name">staging-02 · 终端 1</div><div class="asset-addr">root@10.0.4.12:22 · 已连接 4m</div></div></div>
+            <div class="group-head"><span class="chev">▾</span> 服务器 <span style="margin-left:auto">25</span></div>
             <div class="asset-row selected"><span class="status ok"></span><div class="asset-info"><div class="asset-name">99.90</div><div class="asset-addr">root@192.168.99.90:22</div></div><span class="badge">密码</span></div>
             <div class="asset-row"><span class="status ok"></span><div class="asset-info"><div class="asset-name">99.92</div><div class="asset-addr">root@192.168.99.92:22</div></div><span class="badge">密码</span></div>
             <div class="asset-row"><span class="status"></span><div class="asset-info"><div class="asset-name">99.94</div><div class="asset-addr">root@192.168.99.94:22</div></div><span class="badge">密码</span></div>

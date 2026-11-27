@@ -212,3 +212,10 @@ body.view-narrow-term .mobile-menu { display: inline-flex; }
 .chat-quick { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
 .chat-quick span { border: 1px solid #3e3e46; border-radius: 99px; padding: 4px 8px; color: #aaaab5; font-size: 10.5px; }
 .chat-note { color: #6f6f78; font-size: 10px; line-height: 1.6; margin-top: 6px; }
+.asset-row.connected { height: 46px; background: #28282c; }
+.asset-row.connected .asset-name { color: #dcdce4; }
+.asset-row.connected .badge { border-color: #51465e; color: #cbbdff; background: #322b3b; }
+.ws-tab.more { color: #888892; font-size: 11px; border: 1px dashed #3a3a40; }
+.session-tabs { height: 38px; flex: none; display: flex; align-items: center; padding: 0 12px; gap: 8px; border-bottom: 1px solid var(--border); background: #1e1e21; }
+.session-tabs .ws-tabs { flex: 1; height: 100%; }
+.session-tabs .ws-tab { height: 26px; border-radius: 6px; font-size: 11.5px; }
