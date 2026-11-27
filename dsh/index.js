@@ -27,7 +27,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -77,6 +77,32 @@ function storageDir() {
 
 /** `tools` must be ready before `apply` runs, so registration cannot race. */
 export const inject = ['tools']
+
+/**
+ * Ensure the dedicated AT Ops workspace exists.
+ *
+ * The workspace registry owns durable project records; its `create` is idempotent for an
+ * existing directory, so plugin activation on every boot safely reuses the same record. The
+ * directory lives under this plugin's own data dir, which keeps the record out of the user's
+ * source projects. A profile without the workspace registry keeps working; only this
+ * convenience is skipped.
+ */
+function ensureOpsWorkspace(ctx) {
+  ctx.inject(['workspaceRegistry'], (scoped) => {
+    const registry = scoped.workspaceRegistry
+    if (registry === undefined || typeof registry.create !== 'function') return
+    const directory = join(storageDir(), 'at-ops')
+    try {
+      mkdirSync(directory, { recursive: true })
+    } catch (error) {
+      scoped.logger?.warn?.('at-terminal: could not create ops workspace directory: %s', error?.message ?? String(error))
+      return
+    }
+    void Promise.resolve(registry.create(directory, 'at运维')).catch((error) => {
+      scoped.logger?.warn?.('at-terminal: could not create ops workspace: %s', error?.message ?? String(error))
+    })
+  })
+}
 
 /** Editable configuration, read and written through the dsh settings panel. */
 export const Config = createConfigSchema(z)
@@ -180,6 +206,7 @@ function auditEntryFrom(exec, result) {
  *   patch layer, resolved against `Config` into per-field volatile accessors.
  */
 export function apply(ctx, config = {}) {
+  ensureOpsWorkspace(ctx)
   const callContextStorage = new AsyncLocalStorage()
   let currentCallContextFallback = undefined
   let agentService = undefined

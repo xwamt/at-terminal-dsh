@@ -59,7 +59,7 @@ export function AtTerminalChatSlot(props: AtTerminalChatSlotProps): ReactElement
 
 export interface AtTerminalChatRailProps extends Record<string, unknown> {
   t: { (key: string): string };
-  status: 'ready' | 'empty' | 'unavailable';
+  status: 'loading' | 'ready' | 'empty' | 'unavailable';
   session?: unknown;
   SessionProvider?: (props: Record<string, unknown>) => unknown;
   renderChatSlot?: () => unknown;
@@ -83,7 +83,7 @@ export function AtTerminalChatRail(props: AtTerminalChatRailProps): ReactElement
           'div',
           { className: 'att-chat-empty', role: 'status' },
           h('div', { className: 'att-chat-empty-title' }, t('chat.emptyTitle')),
-          h('div', null, t(props.status === 'unavailable' ? 'chat.unavailable' : 'chat.empty'))
+          h('div', null, t(props.status === 'unavailable' ? 'chat.unavailable' : props.status === 'loading' ? 'chat.loading' : 'chat.empty'))
         )
   );
 }

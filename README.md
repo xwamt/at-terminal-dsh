@@ -4,7 +4,7 @@
 > **Native SSH terminal, SFTP remote file workspace, and direct Agent ops suite for DeepSeek Harness.**
 
 [![DSH Verified](https://img.shields.io/badge/DSH-0.2.2--rc.5_Verified-brightgreen.svg)](#installation--setup--安装与配置)
-[![Test Coverage](https://img.shields.io/badge/tests-105%2F105%20passed%20(1604%20tests)-blue.svg)](#build--verification--构建与验证)
+[![Test Coverage](https://img.shields.io/badge/tests-106%2F106%20passed%20(1607%20tests)-blue.svg)](#build--verification--构建与验证)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![GitHub Topics](https://img.shields.io/badge/topics-dsh--plugin-purple.svg)](https://github.com/topics/dsh-plugin)
 
@@ -227,7 +227,7 @@ independently toggled rows.
 | **敏感远程写二次确认** | 标题：<br>`⚠️ Sensitive remote write warning`<br>展示：目标敏感文件路径与修改意图 | 针对敏感配置文件（如 `/etc/`、系统服务 unit 等）的 SFTP 覆盖或修改操作，防止误改关键系统环境。 |
 
 #### 6. 原生 WebGL 加速终端与多会话管理
-- **左侧栏入口 + 三栏工作台**：入口位于左侧栏「插件」下方；工作台左侧为常驻资产栏，中间为终端 tabs + 「终端 / 文件」页面 + 终端内容，右侧为 **AT Terminal 助手**（嵌入式 Agent 对话）；不再占用右侧栏标签页。
+- **左侧栏入口 + 三栏工作台**：入口位于左侧栏「插件」下方；工作台左侧为常驻资产栏，中间为终端 tabs + 「终端 / 文件」页面 + 终端内容，右侧为 **AT Terminal 助手**（嵌入式 Agent 对话）；插件安装时自动创建 **at运维模式** 和 **at运维** 工作区，右侧助手在该工作区内创建/复用会话。不再占用右侧栏标签页。
 - **高性能前端渲染**：基于 `@xterm/xterm` 5.5 及 WebGL 插件，在 DSH 客户端界面流畅渲染海量日志与高频输出。
 - **增强视觉体验**：集成终端语义高亮（Semantic Highlight）、斑马纹交替行底色（Zebra Stripes）、多配色方案对比度自动校正。
 - **多标签会话管理**：原生多会话 Tab 自由切换与断线重连保障。

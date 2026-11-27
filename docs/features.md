@@ -11,6 +11,7 @@ The MCP build still includes the base AT Terminal workflow:
 - Host key verification and changed-host-key blocking.
 - SSH terminal tabs inside the AT Terminal main-panel workspace.
 - The left-sidebar **AT Terminal** entry opens a three-column workspace: asset navigator / terminal tabs / the embedded **AT Terminal assistant** Agent rail.
+- The plugin creates the **AT Ops mode** (`at-ops` agent preset) and the **at运维** workspace automatically; the Agent rail creates or reuses a dedicated Session in that workspace.
 - SFTP browse, upload, download, and drag upload.
 - SFTP create, rename, delete, copy path, and preview.
 - Local editing for remote files with upload-on-save.

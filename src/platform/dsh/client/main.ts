@@ -63,7 +63,7 @@ import type { PanelMode } from './views/shared';
 import { h } from './views/shared';
 import { AtTerminalSettingsTab } from './views/settingsTab';
 import { createWorkspaceStore } from './workspace';
-import { createChatSessionController, type ChatSessionsService } from './chatSession';
+import { createChatSessionController, type ChatSessionsService, type ChatWorkspacesService, type ChatUiWorkspaceService } from './chatSession';
 import { AtTerminalWorkspace } from './views/workspace';
 import { AtTerminalPanelIcon } from './views/panelIcon';
 import { AtTerminalChatSlot } from './views/chatPanel';
@@ -936,7 +936,9 @@ export function apply(ctx: ClientContext): void {
    * one SessionReference and releases it when the selection or the plugin goes away.
    */
   const chatSession = createChatSessionController(
-    optionalService<ChatSessionsService>(ctx, 'sessions') ?? null
+    optionalService<ChatSessionsService>(ctx, 'sessions') ?? null,
+    optionalService<ChatWorkspacesService>(ctx, 'workspaces') ?? null,
+    optionalService<ChatUiWorkspaceService>(ctx, 'uiWorkspace') ?? null
   );
   ctx.effect(() => () => chatSession.dispose(), 'at-terminal: chat session reference');
 

@@ -45,6 +45,7 @@ export const zh: Record<string, string> = {
   'chat.title': 'AT Terminal 助手',
   'chat.currentSession': '当前会话',
   'chat.emptyTitle': '还没有活动会话',
+  'chat.loading': '正在准备 AT 运维模式的会话 …',
   'chat.empty': '打开一个 DSH 会话后，右侧会显示可用的 AT Terminal 助手。',
   'chat.unavailable': '当前宿主没有提供会话服务，Agent 栏暂不可用。',
   // The 终端 tab's chip, used until a server is known and then suffixed with its label. A separate
@@ -549,6 +550,7 @@ export const en: Record<string, string> = {
   'chat.title': 'AT Terminal assistant',
   'chat.currentSession': 'Current session',
   'chat.emptyTitle': 'No active session',
+  'chat.loading': 'Preparing an AT Ops session …',
   'chat.empty': 'Open a DSH session and the AT Terminal assistant will appear here.',
   'chat.unavailable': 'This host does not provide a session service, so the Agent rail is unavailable.',
   'session.label': 'AT Terminal',

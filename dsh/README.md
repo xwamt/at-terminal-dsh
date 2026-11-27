@@ -452,7 +452,9 @@ and shipped through `exports["./client"]`. It registers the **global-panel pair*
 specifies: a `sidebar.panellist` row (`id='at-terminal'`, `order=5`) and the `main` key
 with the same id. Its workspace is a three-column layout: a persistent asset navigator,
 centre terminal tabs plus terminal/SFTP content, and an embedded Agent conversation rail
-(the real DSH `conversation.content` Factory, bound to the current Session). It no longer
+(the real DSH `conversation.content` Factory, bound to a dedicated `at-ops` Session in the
+`at运维` workspace). The bundle patch declares the **at运维模式** agent preset, and the Host
+half creates the workspace on activation. It no longer
 registers anything in the right sidebar, and the stylesheet stays a lazy chunk loaded by
 the first surface that renders.
 

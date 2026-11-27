@@ -540,7 +540,11 @@ await check('patch', 'cordis.patch.yml inserts this bundle row', async () => {
   assert.match(row.id, /^[a-z0-9][a-z0-9-]*$/, 'row id must be a slug')
   assert.equal(row.id, AT_TERMINAL_PLUGIN_ID, 'row id must match AT_TERMINAL_PLUGIN_ID')
 
-  return `row id=${row.id}`
+  const preset = rows.find((candidate) => candidate?.config?.id === 'at-ops')
+  assert.ok(preset, 'patch must declare the at-ops agent preset')
+  assert.equal(preset.name, '@deepseek-ai/dsh-agent-preset', 'at-ops preset is an agent-preset row')
+
+  return `row id=${row.id}; preset at-ops`
 })
 
 /* ---------------------------------- 4. deps ----------------------------------- */

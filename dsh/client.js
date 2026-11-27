@@ -641,6 +641,7 @@ var NS = "atTerminal", zh = {
   "chat.title": "AT Terminal \u52A9\u624B",
   "chat.currentSession": "\u5F53\u524D\u4F1A\u8BDD",
   "chat.emptyTitle": "\u8FD8\u6CA1\u6709\u6D3B\u52A8\u4F1A\u8BDD",
+  "chat.loading": "\u6B63\u5728\u51C6\u5907 AT \u8FD0\u7EF4\u6A21\u5F0F\u7684\u4F1A\u8BDD \u2026",
   "chat.empty": "\u6253\u5F00\u4E00\u4E2A DSH \u4F1A\u8BDD\u540E\uFF0C\u53F3\u4FA7\u4F1A\u663E\u793A\u53EF\u7528\u7684 AT Terminal \u52A9\u624B\u3002",
   "chat.unavailable": "\u5F53\u524D\u5BBF\u4E3B\u6CA1\u6709\u63D0\u4F9B\u4F1A\u8BDD\u670D\u52A1\uFF0CAgent \u680F\u6682\u4E0D\u53EF\u7528\u3002",
   // The 终端 tab's chip, used until a server is known and then suffixed with its label. A separate
@@ -1141,6 +1142,7 @@ var NS = "atTerminal", zh = {
   "chat.title": "AT Terminal assistant",
   "chat.currentSession": "Current session",
   "chat.emptyTitle": "No active session",
+  "chat.loading": "Preparing an AT Ops session \u2026",
   "chat.empty": "Open a DSH session and the AT Terminal assistant will appear here.",
   "chat.unavailable": "This host does not provide a session service, so the Agent rail is unavailable.",
   "session.label": "AT Terminal",
@@ -7765,12 +7767,13 @@ function activeWorkspaceTab(snapshot) {
 }
 
 // src/platform/dsh/client/chatSession.ts
-function createChatSessionController(service) {
+var OPS_WORKSPACE_TITLE = "at\u8FD0\u7EF4", OPS_AGENT_PRESET = "at-ops";
+function createChatSessionController(sessions2, workspaces, uiWorkspace) {
   let snapshot = {
-    status: service === null ? "unavailable" : "empty",
+    status: sessions2 === null || workspaces === null || uiWorkspace === null ? "unavailable" : "loading",
     sessionId: null,
     reference: null
-  }, listeners = /* @__PURE__ */ new Set(), unsubscribe = null, publish = (next) => {
+  }, listeners = /* @__PURE__ */ new Set(), unsubscribeSessions = null, unsubscribeWorkspaces = null, ownedSessionId = null, creatingForWorkspace = null, retaining = !1, publish = (next) => {
     if (!(next.status === snapshot.status && next.sessionId === snapshot.sessionId && next.reference === snapshot.reference)) {
       snapshot = next;
       for (let listener of [...listeners])
@@ -7779,36 +7782,59 @@ function createChatSessionController(service) {
         } catch {
         }
     }
+  }, attach = (id) => {
+    if (id !== snapshot.sessionId && !retaining) {
+      if (retaining = !0, snapshot.reference?.release(), id === null) {
+        retaining = !1, publish({ status: "empty", sessionId: null, reference: null });
+        return;
+      }
+      try {
+        let reference = sessions2?.retain(id, { source: "at-terminal-chat" }) ?? null;
+        publish(reference === null ? { status: "empty", sessionId: id, reference: null } : { status: "ready", sessionId: id, reference });
+      } catch {
+        publish({ status: "empty", sessionId: id, reference: null });
+      } finally {
+        retaining = !1;
+      }
+    }
   }, sync = () => {
-    if (service === null) return;
-    let selected = null;
+    if (sessions2 === null || workspaces === null || uiWorkspace === null) return;
+    let workspace;
     try {
-      let list = service.list.getSnapshot();
-      for (let [id, row] of Object.entries(list.byId))
-        if ((row.retainedBy?.mainView ?? 0) > 0) {
-          selected = id;
-          break;
-        }
+      workspace = workspaces.list.getSnapshot().items.find(
+        (item) => item.title === OPS_WORKSPACE_TITLE || item.path?.endsWith("/at-ops") === !0
+      );
     } catch {
       publish({ status: "unavailable", sessionId: null, reference: null });
       return;
     }
-    if (selected !== snapshot.sessionId) {
-      if (snapshot.reference?.release(), selected === null) {
-        publish({ status: "empty", sessionId: null, reference: null });
-        return;
-      }
-      try {
-        let reference = service.retain(selected, { source: "at-terminal-chat" });
-        publish({ status: "ready", sessionId: selected, reference });
-      } catch {
-        publish({ status: "empty", sessionId: selected, reference: null });
-      }
+    if (workspace === void 0) {
+      ownedSessionId = null, snapshot.reference?.release(), publish({ status: "empty", sessionId: null, reference: null });
+      return;
     }
+    let existing = workspace.sessionIds?.[0] ?? ownedSessionId;
+    if (existing != null && existing !== "") {
+      ownedSessionId = existing, attach(existing);
+      return;
+    }
+    creatingForWorkspace !== workspace.id && (creatingForWorkspace = workspace.id, publish({ status: "loading", sessionId: null, reference: null }), uiWorkspace.connectWorkspace(workspace.id, { agentPreset: OPS_AGENT_PRESET }).then(
+      (id) => {
+        if (id === "") {
+          publish({ status: "empty", sessionId: null, reference: null });
+          return;
+        }
+        ownedSessionId = id, attach(id);
+      },
+      () => {
+        publish({ status: "empty", sessionId: null, reference: null });
+      }
+    ).finally(() => {
+      creatingForWorkspace = null;
+    }));
   };
-  if (service !== null)
+  if (sessions2 !== null && workspaces !== null && uiWorkspace !== null)
     try {
-      unsubscribe = service.list.subscribe(sync), sync();
+      unsubscribeSessions = sessions2.list.subscribe(sync), unsubscribeWorkspaces = workspaces.list.subscribe(sync), sync();
     } catch {
       publish({ status: "unavailable", sessionId: null, reference: null });
     }
@@ -7822,7 +7848,7 @@ function createChatSessionController(service) {
       }
     },
     dispose() {
-      unsubscribe?.(), unsubscribe = null, snapshot.reference?.release(), snapshot = { status: "unavailable", sessionId: null, reference: null }, listeners.clear();
+      unsubscribeSessions?.(), unsubscribeWorkspaces?.(), unsubscribeSessions = null, unsubscribeWorkspaces = null, snapshot.reference?.release(), snapshot = { status: "unavailable", sessionId: null, reference: null }, listeners.clear();
     }
   };
 }
@@ -8202,7 +8228,7 @@ function AtTerminalChatRail(props) {
       "div",
       { className: "att-chat-empty", role: "status" },
       h("div", { className: "att-chat-empty-title" }, t("chat.emptyTitle")),
-      h("div", null, t(props.status === "unavailable" ? "chat.unavailable" : "chat.empty"))
+      h("div", null, t(props.status === "unavailable" ? "chat.unavailable" : props.status === "loading" ? "chat.loading" : "chat.empty"))
     )
   );
 }
@@ -8732,7 +8758,9 @@ function apply(ctx) {
       disposeSession(tab.id, !0, "workspace-close"), clearTabState(tab.id), forgetRememberedSftpFile(tab.id);
     }
   }), chatSession = createChatSessionController(
-    optionalService(ctx, "sessions") ?? null
+    optionalService(ctx, "sessions") ?? null,
+    optionalService(ctx, "workspaces") ?? null,
+    optionalService(ctx, "uiWorkspace") ?? null
   );
   ctx.effect(() => () => chatSession.dispose(), "at-terminal: chat session reference");
   let showWorkspace = () => {
