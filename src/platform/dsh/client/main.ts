@@ -32,7 +32,8 @@ import {
   getAgentExecutionStatusRpc
 } from './channel';
 import { NS, en, zh } from './i18n';
-import { wrapWithLocale, type FileActionsService } from './body';
+import { AtTerminalBody, wrapWithLocale, type FileActionsService } from './body';
+import { AtTerminalSessionBody } from './body-session';
 import {
   resolveServerMenuActions,
   resolveSftpMenuActions,
@@ -62,8 +63,10 @@ import type { PanelMode } from './views/shared';
 import { h } from './views/shared';
 import { AtTerminalSettingsTab } from './views/settingsTab';
 import { createWorkspaceStore } from './workspace';
+import { createChatSessionController, type ChatSessionsService } from './chatSession';
 import { AtTerminalWorkspace } from './views/workspace';
 import { AtTerminalPanelIcon } from './views/panelIcon';
+import { AtTerminalChatSlot } from './views/chatPanel';
 import { closeLegacyTabs, type LegacySidebarRight } from './legacyTabs';
 import { PANEL_ID } from './panel';
 
@@ -111,7 +114,7 @@ export interface ClientContext {
  * for a Context implementation that only exposes services as properties. `undefined` is the
  * answer in both failure cases, which is what every caller treats as "use the old path".
  */
-function optionalService<T>(ctx: ClientContext, name: 'contextMenus' | 'fileActions'): T | undefined {
+function optionalService<T>(ctx: ClientContext, name: string): T | undefined {
   if (typeof ctx.get === 'function') {
     // `ctx.get` is authoritative when present: reading `ctx.contextMenus` directly on a
     // Cordis context throws for an undeclared/unprovided service ("cannot get property
@@ -120,8 +123,7 @@ function optionalService<T>(ctx: ClientContext, name: 'contextMenus' | 'fileActi
   }
   // Context doubles without a `get` (older fakes, non-Cordis harnesses) expose the service
   // as a plain object property.
-  const direct = name === 'contextMenus' ? ctx.contextMenus : ctx.fileActions;
-  return direct as T | undefined;
+  return (ctx as unknown as Record<string, unknown>)[name] as T | undefined;
 }
 
 /**
@@ -774,6 +776,28 @@ function MonitorHudContainer(props: {
  */
 export const inject = ['slots', 'locale', 'shortcuts', 'layout'];
 
+/**
+ * Test seam for the full asset manager body.
+ *
+ * The final layout keeps the asset manager as an overlay opened from the persistent rail;
+ * the bundle suite still drives that body directly so the create/edit/import/export
+ * workflows stay covered. Production never calls this export.
+ */
+export function createAssetManagerBody(
+  t: Translate,
+  extras: Record<string, unknown> = {}
+): (props: Record<string, unknown>) => unknown {
+  return wrapWithLocale(withStyles(AtTerminalBody), t, extras as never);
+}
+
+/** Test seam for the terminal/SFTP body; production renders it through the workspace. */
+export function createSessionBodyForTests(
+  t: Translate,
+  extras: Record<string, unknown> = {}
+): (props: Record<string, unknown>) => unknown {
+  return wrapWithLocale(withStyles(AtTerminalSessionBody), t, extras as never);
+}
+
 /** Client plugin body. Every registration is owned by an effect, so unloading removes it. */
 export function apply(ctx: ClientContext): void {
   const t = ctx.locale.bind(NS);
@@ -908,6 +932,15 @@ export function apply(ctx: ClientContext): void {
   });
 
   /**
+   * The right Agent rail follows the main view's selected Session. The controller retains
+   * one SessionReference and releases it when the selection or the plugin goes away.
+   */
+  const chatSession = createChatSessionController(
+    optionalService<ChatSessionsService>(ctx, 'sessions') ?? null
+  );
+  ctx.effect(() => () => chatSession.dispose(), 'at-terminal: chat session reference');
+
+  /**
    * Select the main panel. `selectPanel` throws when the `main` key is not registered
    * (a host without our entry, or an activation order window); that is a refusal the
    * caller turns into a visible no-op rather than a crashed click.
@@ -991,12 +1024,14 @@ export function apply(ctx: ClientContext): void {
             name: 'main',
             key: PANEL_ID,
             locale: NS,
+            children: { 'at-terminal.chat': { kind: 'single', scope: 'session-maybe' } },
             inject: () => ({
-              hooks: { workspace },
+              hooks: { workspace, chatSession: chatSession.source },
               openSessionTab,
               openMonitorTab,
               selectTab: (id: string) => workspace.selectTab(id),
               closeTab: (id: string) => workspace.closeTab(id),
+              selectServer: (id: string) => workspace.selectServer(id),
               contextMenus: () => optionalService<ContextMenuService>(ctx, 'contextMenus'),
               fileActions,
               // Read at render time: the HUD controller is registered by the overlay's
@@ -1013,6 +1048,17 @@ export function apply(ctx: ClientContext): void {
         )
       ),
     'at-terminal: main panel'
+  );
+
+  ctx.effect(
+    () =>
+      ctx.slots.inject('at-terminal.chat', () =>
+        ctx.slots.register(
+          { name: 'at-terminal.chat', locale: NS },
+          wrapWithLocale(AtTerminalChatSlot, t)
+        )
+      ),
+    'at-terminal: embedded agent chat'
   );
 
   ctx.effect(

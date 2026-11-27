@@ -39,10 +39,12 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 var main_exports = {};
 __export(main_exports, {
   apply: () => apply,
+  createAssetManagerBody: () => createAssetManagerBody,
+  createSessionBodyForTests: () => createSessionBodyForTests,
   inject: () => inject
 });
 module.exports = __toCommonJS(main_exports);
-var import_react14 = require("react");
+var import_react16 = require("react");
 
 // src/sftp/FileSize.ts
 var UNITS = ["B", "KB", "MB", "GB", "TB"];
@@ -614,6 +616,33 @@ var NS = "atTerminal", zh = {
   "workspace.assets": "\u8D44\u4EA7",
   "workspace.monitor": "\u76D1\u63A7",
   "workspace.closeTab": "\u5173\u95ED {name}",
+  "workspace.subtitle": "SSH \u5DE5\u4F5C\u53F0",
+  "workspace.newTerminal": "\u65B0\u5EFA\u7EC8\u7AEF",
+  "workspace.manage": "\u7BA1\u7406\u8D44\u4EA7",
+  "rail.search": "\u641C\u7D22\u670D\u52A1\u5668",
+  "rail.empty": "\u8FD8\u6CA1\u6709\u670D\u52A1\u5668",
+  "rail.manage": "\u7BA1\u7406\u8D44\u4EA7",
+  "rail.add": "\u65B0\u589E\u670D\u52A1\u5668",
+  "rail.refresh": "\u5237\u65B0",
+  "rail.connectedCount": "{count} \u4E2A\u5DF2\u8FDE\u63A5",
+  "rail.connected": "\u5DF2\u8FDE\u63A5",
+  "rail.sessionName": "{name} \xB7 \u7EC8\u7AEF {index}",
+  "detail.eyebrow": "\u670D\u52A1\u5668\u8BE6\u60C5",
+  "detail.group": "\u5206\u7EC4\uFF1A{group}",
+  "detail.connected": "\u5DF2\u8FDE\u63A5",
+  "detail.disconnected": "\u672A\u8FDE\u63A5",
+  "detail.copy": "\u9009\u62E9\u4E00\u53F0\u670D\u52A1\u5668\u67E5\u770B\u8FDE\u63A5\u4FE1\u606F\uFF0C\u6216\u76F4\u63A5\u6253\u5F00\u7EC8\u7AEF\u5F00\u59CB\u5DE5\u4F5C\u3002",
+  "detail.connect": "\u8FDE\u63A5\u5E76\u6253\u5F00\u7EC8\u7AEF",
+  "detail.manage": "\u7F16\u8F91\u670D\u52A1\u5668",
+  "detail.noServers": "\u8FD8\u6CA1\u6709\u670D\u52A1\u5668",
+  "detail.noServersCopy": "\u65B0\u589E\u6216\u5BFC\u5165\u670D\u52A1\u5668\u540E\uFF0C\u8FD9\u91CC\u4F1A\u663E\u793A\u8FDE\u63A5\u8BE6\u60C5\u3002",
+  "detail.pick": "\u4ECE\u5DE6\u4FA7\u9009\u62E9\u670D\u52A1\u5668",
+  "detail.pickCopy": "\u5355\u51FB\u67E5\u770B\u8BE6\u60C5\uFF0C\u53CC\u51FB\u76F4\u63A5\u6253\u5F00\u7EC8\u7AEF\u3002",
+  "chat.title": "AT Terminal \u52A9\u624B",
+  "chat.currentSession": "\u5F53\u524D\u4F1A\u8BDD",
+  "chat.emptyTitle": "\u8FD8\u6CA1\u6709\u6D3B\u52A8\u4F1A\u8BDD",
+  "chat.empty": "\u6253\u5F00\u4E00\u4E2A DSH \u4F1A\u8BDD\u540E\uFF0C\u53F3\u4FA7\u4F1A\u663E\u793A\u53EF\u7528\u7684 AT Terminal \u52A9\u624B\u3002",
+  "chat.unavailable": "\u5F53\u524D\u5BBF\u4E3B\u6CA1\u6709\u63D0\u4F9B\u4F1A\u8BDD\u670D\u52A1\uFF0CAgent \u680F\u6682\u4E0D\u53EF\u7528\u3002",
   // The 终端 tab's chip, used until a server is known and then suffixed with its label. A separate
   // key so a strip holding both kinds is readable without reading the titles.
   "session.label": "AT \u7EC8\u7AEF",
@@ -1087,6 +1116,33 @@ var NS = "atTerminal", zh = {
   "workspace.assets": "Assets",
   "workspace.monitor": "Monitor",
   "workspace.closeTab": "Close {name}",
+  "workspace.subtitle": "SSH workspace",
+  "workspace.newTerminal": "New terminal",
+  "workspace.manage": "Manage assets",
+  "rail.search": "Search servers",
+  "rail.empty": "No servers yet",
+  "rail.manage": "Manage assets",
+  "rail.add": "New server",
+  "rail.refresh": "Refresh",
+  "rail.connectedCount": "{count} connected",
+  "rail.connected": "Connected",
+  "rail.sessionName": "{name} \xB7 Terminal {index}",
+  "detail.eyebrow": "Server details",
+  "detail.group": "Group: {group}",
+  "detail.connected": "Connected",
+  "detail.disconnected": "Disconnected",
+  "detail.copy": "Select a server to inspect its connection, or open a terminal to start working.",
+  "detail.connect": "Connect and open terminal",
+  "detail.manage": "Edit server",
+  "detail.noServers": "No servers yet",
+  "detail.noServersCopy": "Add or import a server to see its connection details here.",
+  "detail.pick": "Select a server on the left",
+  "detail.pickCopy": "Click for details; double-click to open a terminal.",
+  "chat.title": "AT Terminal assistant",
+  "chat.currentSession": "Current session",
+  "chat.emptyTitle": "No active session",
+  "chat.empty": "Open a DSH session and the AT Terminal assistant will appear here.",
+  "chat.unavailable": "This host does not provide a session service, so the Agent rail is unavailable.",
   "session.label": "AT Terminal",
   "guide.title": "AT Terminal",
   "guide.description": "SSH server assets and terminals",
@@ -7576,7 +7632,7 @@ function AtTerminalSettingsTab() {
 }
 
 // src/platform/dsh/client/workspace.ts
-var ASSETS_TAB_ID = "assets", MONITOR_TAB_ID = "monitor", WORKSPACE_STORAGE_KEY = "dsh.at-terminal.workspace.v1";
+var ASSETS_TAB_ID = "assets", MONITOR_TAB_ID = "monitor", WORKSPACE_STORAGE_KEY = "dsh.at-terminal.workspace.v2";
 var generatedId = 0;
 function defaultNewId() {
   let cryptoApi = typeof crypto < "u" ? crypto : void 0;
@@ -7615,8 +7671,8 @@ function parsePersisted(raw) {
   try {
     let parsed = JSON.parse(raw);
     if (parsed === null || typeof parsed != "object" || parsed.version !== 1) return null;
-    let tabs = normalizeTabs(parsed.tabs), active = typeof parsed.activeTabId == "string" ? parsed.activeTabId : "", activeTabId = tabs.some((tab) => tab.id === active) ? active : ASSETS_TAB_ID;
-    return { tabs, activeTabId };
+    let tabs = normalizeTabs(parsed.tabs), active = typeof parsed.activeTabId == "string" ? parsed.activeTabId : "", activeTabId = tabs.some((tab) => tab.id === active) ? active : ASSETS_TAB_ID, selectedServerId = typeof parsed.selectedServerId == "string" ? parsed.selectedServerId : "";
+    return { tabs, activeTabId, selectedServerId };
   } catch {
     return null;
   }
@@ -7629,7 +7685,7 @@ function initialSnapshot(storage) {
       return null;
     }
   })();
-  return restored === null ? { tabs: [ASSETS_TAB], activeTabId: ASSETS_TAB_ID } : restored;
+  return restored === null ? { tabs: [ASSETS_TAB], activeTabId: ASSETS_TAB_ID, selectedServerId: "" } : restored;
 }
 function createWorkspaceStore(options = {}) {
   let storage = options.storage === void 0 ? defaultStorage() : options.storage, newId = options.newId ?? defaultNewId, disposeSessionTab = options.disposeSessionTab, snapshot = initialSnapshot(storage), warnedStorage = !1, listeners = /* @__PURE__ */ new Set(), persist = (next) => {
@@ -7637,15 +7693,16 @@ function createWorkspaceStore(options = {}) {
     let payload = {
       version: 1,
       tabs: next.tabs.map((tab) => ({ ...tab })),
-      activeTabId: next.activeTabId
+      activeTabId: next.activeTabId,
+      selectedServerId: next.selectedServerId
     };
     try {
       storage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(payload));
     } catch {
       warnedStorage || (warnedStorage = !0, console.warn("at-terminal: workspace storage is unavailable; continuing in memory"));
     }
-  }, commit = (tabs, activeTabId) => {
-    let next = { tabs: [...tabs], activeTabId };
+  }, commit = (tabs, activeTabId, selectedServerId = snapshot.selectedServerId) => {
+    let next = { tabs: [...tabs], activeTabId, selectedServerId };
     snapshot = next, persist(next);
     for (let listener of [...listeners])
       try {
@@ -7669,7 +7726,7 @@ function createWorkspaceStore(options = {}) {
     openSession(serverId) {
       if (serverId === "") return this.ensureAssets();
       let tab = { id: newId(), kind: "session", serverId };
-      return commit([...snapshot.tabs, tab], tab.id), tab.id;
+      return commit([...snapshot.tabs, tab], tab.id, serverId), tab.id;
     },
     openMonitor(input) {
       let existing = snapshot.tabs.find((tab2) => tab2.kind === "monitor"), tab = {
@@ -7678,7 +7735,10 @@ function createWorkspaceStore(options = {}) {
         target: input.target,
         monitorServerId: input.serverId ?? ""
       }, tabs = existing === void 0 ? [...snapshot.tabs, tab] : snapshot.tabs.map((candidate) => candidate.id === existing.id ? tab : candidate);
-      return commit(tabs, tab.id), tab.id;
+      return commit(tabs, tab.id, input.serverId ?? snapshot.selectedServerId), tab.id;
+    },
+    selectServer(id) {
+      snapshot.selectedServerId !== id && commit(snapshot.tabs, snapshot.activeTabId, id);
     },
     selectTab(id) {
       find(id) === void 0 || snapshot.activeTabId === id || commit(snapshot.tabs, id);
@@ -7703,6 +7763,72 @@ function createWorkspaceStore(options = {}) {
 function activeWorkspaceTab(snapshot) {
   return snapshot.tabs.find((tab) => tab.id === snapshot.activeTabId) ?? ASSETS_TAB;
 }
+
+// src/platform/dsh/client/chatSession.ts
+function createChatSessionController(service) {
+  let snapshot = {
+    status: service === null ? "unavailable" : "empty",
+    sessionId: null,
+    reference: null
+  }, listeners = /* @__PURE__ */ new Set(), unsubscribe = null, publish = (next) => {
+    if (!(next.status === snapshot.status && next.sessionId === snapshot.sessionId && next.reference === snapshot.reference)) {
+      snapshot = next;
+      for (let listener of [...listeners])
+        try {
+          listener();
+        } catch {
+        }
+    }
+  }, sync = () => {
+    if (service === null) return;
+    let selected = null;
+    try {
+      let list = service.list.getSnapshot();
+      for (let [id, row] of Object.entries(list.byId))
+        if ((row.retainedBy?.mainView ?? 0) > 0) {
+          selected = id;
+          break;
+        }
+    } catch {
+      publish({ status: "unavailable", sessionId: null, reference: null });
+      return;
+    }
+    if (selected !== snapshot.sessionId) {
+      if (snapshot.reference?.release(), selected === null) {
+        publish({ status: "empty", sessionId: null, reference: null });
+        return;
+      }
+      try {
+        let reference = service.retain(selected, { source: "at-terminal-chat" });
+        publish({ status: "ready", sessionId: selected, reference });
+      } catch {
+        publish({ status: "empty", sessionId: selected, reference: null });
+      }
+    }
+  };
+  if (service !== null)
+    try {
+      unsubscribe = service.list.subscribe(sync), sync();
+    } catch {
+      publish({ status: "unavailable", sessionId: null, reference: null });
+    }
+  return {
+    source: {
+      getSnapshot: () => snapshot,
+      subscribe(listener) {
+        return listeners.add(listener), () => {
+          listeners.delete(listener);
+        };
+      }
+    },
+    dispose() {
+      unsubscribe?.(), unsubscribe = null, snapshot.reference?.release(), snapshot = { status: "unavailable", sessionId: null, reference: null }, listeners.clear();
+    }
+  };
+}
+
+// src/platform/dsh/client/views/workspace.ts
+var import_react15 = __toESM(require("react"), 1);
 
 // src/platform/dsh/client/views/monitorPane.ts
 var import_react13 = require("react");
@@ -7872,15 +7998,221 @@ function AtTerminalMonitorBody(props) {
   );
 }
 
-// src/platform/dsh/client/views/workspace.ts
-function WorkspaceTabButton(props) {
-  let { tab, active, t } = props, badge = useTabBadge(tab.kind === "session" ? tab.id : ""), fallback = tab.kind === "session" ? t("session.label") : tab.kind === "monitor" ? t("workspace.monitor") : t("workspace.assets"), label = badge?.label !== void 0 && badge.label !== "" ? badge.label : fallback, closable = tab.kind !== "assets";
+// src/platform/dsh/client/views/assetRail.ts
+var import_react14 = __toESM(require("react"), 1);
+function matches(server, query) {
+  if (query === "") return !0;
+  let needle = query.toLowerCase();
+  return [text(server.label), text(server.host), text(server.username), text(server.group)].join(" ").toLowerCase().includes(needle);
+}
+function RailRow(props) {
+  let { t, server } = props, connected = server.connected === !0;
   return h(
     "div",
     {
-      className: "att-workspace-tab-wrap",
-      "data-at-terminal-tab-kind": tab.kind
+      className: "att-rail-row",
+      role: "option",
+      "aria-selected": props.selected,
+      tabIndex: 0,
+      "data-at-terminal-rail-row": text(server.id),
+      onClick: props.onSelect,
+      onDoubleClick: props.onOpenSession,
+      onKeyDown: (event) => {
+        event.key === "Enter" && props.onOpenSession();
+      }
     },
+    h("span", { className: `att-rail-status${connected ? " connected" : ""}`, "aria-hidden": "true" }),
+    h(
+      "span",
+      { className: "att-rail-copy" },
+      h("span", { className: "att-rail-name" }, text(server.label)),
+      h("span", { className: "att-rail-address" }, `${text(server.username)}@${text(server.host)}:${count(server.port)}`)
+    ),
+    h("span", { className: "att-rail-auth" }, authLabel(t, server.authType)),
+    connected ? h("span", { className: "att-rail-count" }, "1") : null
+  );
+}
+function AtTerminalAssetRail(props) {
+  let { t } = props, [query, setQuery] = import_react14.default.useState(""), [revision, setRevision] = import_react14.default.useState(0), state = useHostRead("servers.list", revision), servers = state.kind === "ok" ? serverViews(state.result) : [], visible = servers.filter((server) => matches(server, query)), groups = groupServers(visible), connected = servers.filter((server) => server.connected === !0).length, sessionTabs = props.sessionTabs.filter((tab) => tab.kind === "session"), connectedRows = sessionTabs.map((tab, index) => {
+    let server = servers.find((entry) => text(entry.id) === tab.serverId);
+    return {
+      tab,
+      label: server?.label === void 0 ? tab.serverId ?? "" : text(server.label),
+      address: server === void 0 ? tab.serverId ?? "" : `${text(server.username)}@${text(server.host)}:${count(server.port)}`,
+      ordinal: sessionTabs.filter((candidate) => candidate.serverId === tab.serverId).findIndex((candidate) => candidate.id === tab.id) + 1,
+      auth: server === void 0 ? "" : authLabel(t, server.authType)
+    };
+  });
+  return h(
+    "aside",
+    { className: "att-asset-rail", "data-at-terminal-asset-rail": "" },
+    h(
+      "header",
+      { className: "att-rail-head" },
+      h(
+        "div",
+        { className: "att-rail-title-row" },
+        h("span", { className: "att-rail-title" }, t("servers.title")),
+        h("span", { className: "att-rail-count-pill" }, String(servers.length)),
+        connected > 0 ? h("span", { className: "att-rail-connected-pill" }, t("rail.connectedCount", { count: connected })) : null,
+        h("button", { type: "button", className: "att-rail-icon", title: t("rail.manage"), onClick: props.onManage }, "\u22EF")
+      ),
+      h("input", {
+        className: "att-rail-search",
+        value: query,
+        placeholder: t("rail.search"),
+        "aria-label": t("rail.search"),
+        onChange: (event) => setQuery(String(event.target?.value ?? ""))
+      })
+    ),
+    h(
+      "div",
+      { className: "att-rail-scroll", role: "listbox", "aria-label": t("servers.title") },
+      state.kind === "pending" ? h("div", { className: "att-rail-muted" }, t("servers.pending")) : state.kind === "failed" ? h("div", { className: "att-rail-error", role: "alert" }, t("error.title"), " \xB7 ", state.code) : h(
+        "div",
+        null,
+        connectedRows.length > 0 ? h(
+          "section",
+          { className: "att-rail-group", key: "connected" },
+          h("div", { className: "att-rail-group-head" }, chevronDownRegular({ size: 10, className: "att-rail-chevron" }), h("span", null, t("rail.connected")), h("span", { className: "att-rail-group-count" }, String(connectedRows.length))),
+          ...connectedRows.map((row) => h(
+            "div",
+            {
+              key: row.tab.id,
+              className: "att-rail-row connected",
+              role: "option",
+              "aria-selected": !1,
+              "data-at-terminal-rail-session": row.tab.id,
+              onClick: () => props.onSelectTab(row.tab.id)
+            },
+            h("span", { className: "att-rail-status connected" }),
+            h(
+              "span",
+              { className: "att-rail-copy" },
+              h("span", { className: "att-rail-name" }, t("rail.sessionName", { name: row.label, index: row.ordinal })),
+              h("span", { className: "att-rail-address" }, row.address)
+            ),
+            row.auth === "" ? null : h("span", { className: "att-rail-auth" }, row.auth)
+          ))
+        ) : null,
+        groups.length === 0 ? h("div", { className: "att-rail-empty" }, t("rail.empty")) : groups.map((group) => h(
+          "section",
+          { key: group.name ?? ":ungrouped", className: "att-rail-group" },
+          h("div", { className: "att-rail-group-head" }, chevronDownRegular({ size: 10, className: "att-rail-chevron" }), h("span", null, group.name ?? t("servers.ungrouped")), h("span", { className: "att-rail-group-count" }, String(group.servers.length))),
+          ...group.servers.map((server) => h(RailRow, {
+            key: text(server.id),
+            t,
+            server,
+            selected: text(server.id) === props.selectedServerId,
+            onSelect: () => props.onSelect(text(server.id)),
+            onOpenSession: () => props.onOpenSession(text(server.id))
+          }))
+        ))
+      )
+    ),
+    h(
+      "footer",
+      { className: "att-rail-foot" },
+      h("button", { type: "button", className: "att-rail-primary", onClick: props.onManage }, "\uFF0B ", t("rail.add")),
+      h("span", { className: "att-rail-spacer" }),
+      props.onOpenMonitor !== void 0 ? h("button", { type: "button", className: "att-rail-icon", title: t("monitor.title"), onClick: props.onOpenMonitor }, "\u25C9") : null,
+      h("button", { type: "button", className: "att-rail-icon", title: t("rail.refresh"), onClick: () => setRevision((value) => value + 1) }, "\u21BB")
+    )
+  );
+}
+
+// src/platform/dsh/client/views/assetDetail.ts
+function DetailCard(props) {
+  let { t, server } = props;
+  return h(
+    "div",
+    { className: "att-asset-detail-card", "data-at-terminal-server-detail": text(server.id) },
+    h("div", { className: "att-asset-detail-eyebrow" }, t("detail.eyebrow")),
+    h("div", { className: "att-asset-detail-title" }, text(server.label), h("span", { className: "att-rail-auth" }, authLabel(t, server.authType))),
+    h("div", { className: "att-asset-detail-address" }, `${text(server.username)}@${text(server.host)}:${count(server.port)}`),
+    h(
+      "div",
+      { className: "att-asset-detail-meta" },
+      h("span", null, t("detail.group", { group: text(server.group) || t("servers.ungrouped") })),
+      h("span", null, server.connected === !0 ? t("detail.connected") : t("detail.disconnected"))
+    ),
+    h("p", { className: "att-asset-detail-copy" }, t("detail.copy")),
+    h(
+      "div",
+      { className: "att-asset-detail-actions" },
+      h("button", { type: "button", className: "att-btn primary", "data-at-terminal-action": "detail-connect", onClick: props.onConnect }, t("detail.connect")),
+      h("button", { type: "button", className: "att-btn", "data-at-terminal-action": "detail-manage", onClick: props.onManage }, t("detail.manage")),
+      props.onOpenMonitor !== void 0 ? h("button", { type: "button", className: "att-btn", "data-at-terminal-action": "detail-monitor", onClick: props.onOpenMonitor }, t("monitor.title")) : null
+    )
+  );
+}
+function AtTerminalAssetDetail(props) {
+  let { t } = props, state = useHostRead("servers.list", 0), servers = state.kind === "ok" ? serverViews(state.result) : [], selected = servers.find((server) => text(server.id) === props.selectedServerId);
+  return h(
+    "section",
+    { className: "att-asset-detail", "data-at-terminal-asset-detail": "" },
+    state.kind === "failed" ? h("div", { className: "att-banner", role: "alert" }, t("error.title"), " \xB7 ", state.code) : servers.length === 0 && state.kind === "ok" ? h(
+      "div",
+      { className: "att-asset-detail-empty" },
+      h("div", { className: "att-asset-detail-eyebrow" }, t("detail.eyebrow")),
+      h("h2", null, t("detail.noServers")),
+      h("p", null, t("detail.noServersCopy")),
+      h("button", { type: "button", className: "att-btn primary", onClick: props.onManage }, t("rail.add"))
+    ) : selected === void 0 ? h(
+      "div",
+      { className: "att-asset-detail-empty" },
+      h("div", { className: "att-asset-detail-eyebrow" }, t("detail.eyebrow")),
+      h("h2", null, t("detail.pick")),
+      h("p", null, t("detail.pickCopy"))
+    ) : h(DetailCard, {
+      t,
+      server: selected,
+      onConnect: () => props.onConnect(text(selected.id)),
+      onManage: props.onManage,
+      onOpenMonitor: props.onOpenMonitor === void 0 ? void 0 : () => props.onOpenMonitor?.(text(selected.id))
+    })
+  );
+}
+
+// src/platform/dsh/client/views/chatPanel.ts
+function FixedChatConversationView(props) {
+  let renderSlot = props.renderSlot;
+  return renderSlot("conversation.session", { view: "chat" });
+}
+function AtTerminalChatSlot(props) {
+  let session = props.useSession((value) => value), shellPhase = (props.useConversation((value) => value)?.activeTargets?.size ?? 0) > 0 || session?.blank === !1 && session?.awaitingFirstTurn !== !0 || session?.running === !0 ? "active" : session?.promptAttempted === !0 ? "engaging" : "blank", summaryBlank = props.useSessions((state) => state?.byId?.[props.sessionId]?.blank), settling = shellPhase === "blank" && session?.openState === "loading" && summaryBlank !== !0, hero = shellPhase === "blank" && (session?.openState === "open" || summaryBlank === !0), phase = settling ? "settling" : hero ? "hero" : "active";
+  return typeof props.renderFactorySlot != "function" ? h("div", { className: "att-chat-empty" }, "Conversation renderer is unavailable.") : props.renderFactorySlot(
+    "conversation.content",
+    { variant: "embedded", phase, hero },
+    { slots: { views: FixedChatConversationView } }
+  );
+}
+function AtTerminalChatRail(props) {
+  let { t } = props;
+  return h(
+    "aside",
+    { className: "att-chat-rail", "data-at-terminal-chat": "" },
+    h(
+      "header",
+      { className: "att-chat-head" },
+      h("span", { className: "att-chat-title" }, t("chat.title")),
+      h("span", { className: "att-chat-context" }, t("chat.currentSession"))
+    ),
+    props.status === "ready" && props.SessionProvider !== void 0 && props.renderChatSlot !== void 0 ? h(props.SessionProvider, { session: props.session }, props.renderChatSlot()) : h(
+      "div",
+      { className: "att-chat-empty", role: "status" },
+      h("div", { className: "att-chat-empty-title" }, t("chat.emptyTitle")),
+      h("div", null, t(props.status === "unavailable" ? "chat.unavailable" : "chat.empty"))
+    )
+  );
+}
+
+// src/platform/dsh/client/views/workspace.ts
+function WorkspaceTabButton(props) {
+  let { tab, active, t } = props, badge = useTabBadge(tab.kind === "session" ? tab.id : ""), fallback = tab.kind === "session" ? t("session.label") : t("workspace.monitor"), base = badge?.label !== void 0 && badge.label !== "" ? badge.label : fallback, label = tab.kind === "session" && props.duplicateServer ? `${base} \xB7 ${props.ordinal}` : base, closable = tab.kind !== "assets";
+  return h(
+    "div",
+    { className: "att-workspace-tab-wrap", "data-at-terminal-tab-kind": tab.kind },
     h(
       "button",
       {
@@ -7889,7 +8221,7 @@ function WorkspaceTabButton(props) {
         "aria-selected": active,
         "aria-label": label,
         title: label,
-        className: "att-workspace-tab",
+        className: `att-workspace-tab${active ? " active" : ""}`,
         "data-at-terminal-tab": tab.id,
         onClick: props.onSelect
       },
@@ -7899,11 +8231,7 @@ function WorkspaceTabButton(props) {
         "aria-hidden": "true"
       }) : null,
       h("span", { className: "att-workspace-tab-label" }, label),
-      badge !== void 0 ? h(
-        "span",
-        { className: "att-sr-only" },
-        t(`terminal.state.${badge.kind === "problem" ? "disconnected" : badge.kind}`)
-      ) : null
+      badge !== void 0 ? h("span", { className: "att-sr-only" }, t(`terminal.state.${badge.kind === "problem" ? "disconnected" : badge.kind}`)) : null
     ),
     closable ? h(
       "button",
@@ -7929,69 +8257,135 @@ function onTabKeyDown(event, tabs, activeId, onSelect) {
   next !== void 0 && onSelect(next.id);
 }
 function AtTerminalWorkspace(props) {
-  let { t } = props, snapshot = props.useWorkspace((value) => value), active = activeWorkspaceTab(snapshot);
+  let { t } = props, snapshot = props.useWorkspace((value) => value), chat = props.useChatSession?.((value) => value) ?? {
+    status: "unavailable",
+    sessionId: null,
+    reference: null
+  }, [managerOpen, setManagerOpen] = import_react15.default.useState(!1), active = activeWorkspaceTab(snapshot), visibleTabs = snapshot.tabs.filter((tab) => tab.kind !== "assets"), serverCounts = /* @__PURE__ */ new Map();
+  for (let tab of visibleTabs)
+    tab.kind === "session" && tab.serverId !== void 0 && serverCounts.set(tab.serverId, (serverCounts.get(tab.serverId) ?? 0) + 1);
+  let seen = /* @__PURE__ */ new Map(), ordinals = /* @__PURE__ */ new Map();
+  for (let tab of visibleTabs)
+    if (tab.kind === "session" && tab.serverId !== void 0) {
+      let next = (seen.get(tab.serverId) ?? 0) + 1;
+      seen.set(tab.serverId, next), ordinals.set(tab.id, next);
+    }
+  let openSession = (serverId) => {
+    serverId !== "" && props.openSessionTab(serverId);
+  }, renderChatSlot = props.renderSlot === void 0 ? void 0 : () => props.renderSlot?.("at-terminal.chat", {});
   return h(
     "section",
-    {
-      className: "att-root att-workspace-root",
-      "data-at-terminal-workspace": ""
-    },
+    { className: "att-root att-workspace-root", "data-at-terminal-workspace": "" },
     h(
       "header",
-      { className: "att-workspace-bar" },
-      h(
-        "div",
-        { className: "att-workspace-brand" },
-        terminalRegular({ size: 16 }),
-        h("span", { className: "att-workspace-brand-label" }, t("type.label"))
-      ),
-      h(
-        "div",
-        {
-          className: "att-workspace-tabs",
-          role: "tablist",
-          "aria-label": t("workspace.tabs.label"),
-          onKeyDown: (event) => onTabKeyDown(event, snapshot.tabs, snapshot.activeTabId, props.selectTab)
-        },
-        ...snapshot.tabs.map(
-          (tab) => h(WorkspaceTabButton, {
-            key: tab.id,
-            tab,
-            active: tab.id === snapshot.activeTabId,
-            t,
-            onSelect: () => props.selectTab(tab.id),
-            onClose: () => props.closeTab(tab.id)
-          })
-        )
-      )
+      { className: "att-workspace-logo" },
+      h("span", { className: "att-workspace-logo-mark" }, "AT"),
+      h("span", { className: "att-workspace-logo-title" }, t("type.label")),
+      h("span", { className: "att-workspace-logo-sub" }, t("workspace.subtitle")),
+      h("span", { className: "att-workspace-logo-spacer" }),
+      h("button", { type: "button", className: "att-workspace-logo-action", title: t("workspace.newTerminal"), onClick: () => {
+        let selected = snapshot.selectedServerId;
+        selected !== "" && openSession(selected);
+      } }, "\uFF0B"),
+      h("button", { type: "button", className: "att-workspace-logo-action", title: t("workspace.manage"), onClick: () => setManagerOpen(!0) }, "\u22EF")
     ),
     h(
       "div",
-      { className: "att-workspace-body" },
-      active.kind === "assets" ? h(AtTerminalBody, {
-        key: active.id,
-        tabKey: active.id,
+      { className: "att-workspace-grid" },
+      h(AtTerminalAssetRail, {
+        t,
+        selectedServerId: snapshot.selectedServerId,
+        onSelect: (id) => props.selectServer(id),
+        onOpenSession: openSession,
+        onSelectTab: (id) => props.selectTab(id),
+        sessionTabs: visibleTabs,
+        onManage: () => setManagerOpen(!0),
+        onOpenMonitor: () => {
+          props.openMonitorTab({ target: "hardware" });
+        }
+      }),
+      h(
+        "section",
+        { className: "att-terminal-column" },
+        h(
+          "div",
+          {
+            className: "att-terminal-tabs",
+            role: "tablist",
+            "aria-label": t("workspace.tabs.label"),
+            onKeyDown: (event) => onTabKeyDown(event, visibleTabs, snapshot.activeTabId, props.selectTab)
+          },
+          ...visibleTabs.map(
+            (tab) => h(WorkspaceTabButton, {
+              key: tab.id,
+              tab,
+              active: tab.id === snapshot.activeTabId,
+              ordinal: ordinals.get(tab.id) ?? 1,
+              duplicateServer: tab.kind === "session" && tab.serverId !== void 0 && (serverCounts.get(tab.serverId) ?? 0) > 1,
+              t,
+              onSelect: () => props.selectTab(tab.id),
+              onClose: () => props.closeTab(tab.id)
+            })
+          ),
+          h("button", {
+            type: "button",
+            className: "att-terminal-tab-add",
+            title: t("workspace.newTerminal"),
+            onClick: () => {
+              snapshot.selectedServerId !== "" && openSession(snapshot.selectedServerId);
+            }
+          }, "\uFF0B")
+        ),
+        active.kind === "assets" ? h(AtTerminalAssetDetail, {
+          t,
+          selectedServerId: snapshot.selectedServerId,
+          onConnect: openSession,
+          onManage: () => setManagerOpen(!0),
+          onOpenMonitor: (serverId) => {
+            props.openMonitorTab({ target: "hardware", serverId });
+          }
+        }) : active.kind === "session" ? h(AtTerminalSessionBody, {
+          key: active.id,
+          tabKey: active.id,
+          serverId: active.serverId ?? "",
+          openMonitorTab: props.openMonitorTab,
+          contextMenus: props.contextMenus,
+          useContextMenu: props.useContextMenu,
+          fileActions: props.fileActions
+        }) : h(AtTerminalMonitorBody, {
+          key: active.id,
+          t,
+          initialTarget: active.target,
+          initialServerId: active.monitorServerId,
+          hud: props.hud
+        })
+      ),
+      h(AtTerminalChatRail, {
+        t,
+        status: chat.status,
+        session: chat.reference,
+        SessionProvider: props.SessionProvider,
+        renderChatSlot
+      })
+    ),
+    managerOpen ? h(
+      "div",
+      { className: "att-asset-manager-overlay", role: "dialog", "aria-modal": "true", "aria-label": t("workspace.manage") },
+      h("button", {
+        type: "button",
+        className: "att-asset-manager-close",
+        "aria-label": t("dialog.close"),
+        onClick: () => setManagerOpen(!1)
+      }, "\xD7"),
+      h(AtTerminalBody, {
+        tabKey: "assets",
         openSessionTab: props.openSessionTab,
         openMonitorTab: props.openMonitorTab,
         contextMenus: props.contextMenus,
         useContextMenu: props.useContextMenu,
         fileActions: props.fileActions
-      }) : active.kind === "session" ? h(AtTerminalSessionBody, {
-        key: active.id,
-        tabKey: active.id,
-        serverId: active.serverId ?? "",
-        openMonitorTab: props.openMonitorTab,
-        contextMenus: props.contextMenus,
-        useContextMenu: props.useContextMenu,
-        fileActions: props.fileActions
-      }) : h(AtTerminalMonitorBody, {
-        key: active.id,
-        t,
-        initialTarget: active.target,
-        initialServerId: active.monitorServerId,
-        hud: props.hud
       })
-    )
+    ) : null
   );
 }
 
@@ -8026,7 +8420,7 @@ function closeLegacyTabs(service, log = () => {
 
 // src/platform/dsh/client/main.ts
 function optionalService(ctx, name) {
-  return typeof ctx.get == "function" ? ctx.get(name) : name === "contextMenus" ? ctx.contextMenus : ctx.fileActions;
+  return typeof ctx.get == "function" ? ctx.get(name) : ctx[name];
 }
 function newTabCommand(t, openSessionTab) {
   return {
@@ -8173,9 +8567,9 @@ function MonitorHeaderButton(props) {
   );
 }
 function MonitorHudContainer(props) {
-  let { t, onRegisterController } = props, [metrics, setMetrics] = (0, import_react14.useState)(null), [snapshot, setSnapshot] = (0, import_react14.useState)(null), [visible, setVisible] = (0, import_react14.useState)(!1), [activeServerId, setActiveServerId] = (0, import_react14.useState)(null), [activeLabel, setActiveLabel] = (0, import_react14.useState)(null), activeServerIdRef = (0, import_react14.useRef)(null);
+  let { t, onRegisterController } = props, [metrics, setMetrics] = (0, import_react16.useState)(null), [snapshot, setSnapshot] = (0, import_react16.useState)(null), [visible, setVisible] = (0, import_react16.useState)(!1), [activeServerId, setActiveServerId] = (0, import_react16.useState)(null), [activeLabel, setActiveLabel] = (0, import_react16.useState)(null), activeServerIdRef = (0, import_react16.useRef)(null);
   activeServerIdRef.current = activeServerId;
-  let [forceExpanded, setForceExpanded] = (0, import_react14.useState)(void 0), [capsuleRequest, setCapsuleRequest] = (0, import_react14.useState)(0), [initialSubtab, setInitialSubtab] = (0, import_react14.useState)("overview"), [auditHistory, setAuditHistory] = (0, import_react14.useState)([]), connectedRef = (0, import_react14.useRef)(!1), connectionStartedAtRef = (0, import_react14.useRef)(0), seenAuditIdsRef = (0, import_react14.useRef)(/* @__PURE__ */ new Set()), dismissedRef = (0, import_react14.useRef)(!1), visibleRef = (0, import_react14.useRef)(!1), visibilityListenersRef = (0, import_react14.useRef)(/* @__PURE__ */ new Set()), publishVisibility = (next) => {
+  let [forceExpanded, setForceExpanded] = (0, import_react16.useState)(void 0), [capsuleRequest, setCapsuleRequest] = (0, import_react16.useState)(0), [initialSubtab, setInitialSubtab] = (0, import_react16.useState)("overview"), [auditHistory, setAuditHistory] = (0, import_react16.useState)([]), connectedRef = (0, import_react16.useRef)(!1), connectionStartedAtRef = (0, import_react16.useRef)(0), seenAuditIdsRef = (0, import_react16.useRef)(/* @__PURE__ */ new Set()), dismissedRef = (0, import_react16.useRef)(!1), visibleRef = (0, import_react16.useRef)(!1), visibilityListenersRef = (0, import_react16.useRef)(/* @__PURE__ */ new Set()), publishVisibility = (next) => {
     visibleRef.current = next, setVisible(next);
     for (let listener of visibilityListenersRef.current) listener(next);
   }, showHud = () => {
@@ -8183,7 +8577,7 @@ function MonitorHudContainer(props) {
   }, hideHud = () => {
     dismissedRef.current = !0, publishVisibility(!1);
   };
-  (0, import_react14.useEffect)(() => {
+  (0, import_react16.useEffect)(() => {
     if (onRegisterController)
       return onRegisterController({
         open: (target, serverId, options) => {
@@ -8215,7 +8609,7 @@ function MonitorHudContainer(props) {
       }), () => {
         onRegisterController(null);
       };
-  }, [onRegisterController]), (0, import_react14.useEffect)(() => {
+  }, [onRegisterController]), (0, import_react16.useEffect)(() => {
     let handleActiveTerminal = (state) => {
       setActiveServerId(state.activeServerId), setActiveLabel(state.activeLabel), state.hasAnyConnected ? connectedRef.current || (connectedRef.current = !0, connectionStartedAtRef.current = Date.now(), seenAuditIdsRef.current = /* @__PURE__ */ new Set(), setAuditHistory([]), setForceExpanded(!1), setInitialSubtab("overview"), postDiagnostic("info", `hud autoshow dismissed=${dismissedRef.current}`, "hud", null, null), dismissedRef.current || showHud()) : (connectedRef.current = !1, connectionStartedAtRef.current = 0, seenAuditIdsRef.current = /* @__PURE__ */ new Set(), setAuditHistory([]), setForceExpanded(!1), setMetrics(null), publishVisibility(!1));
     }, unsubscribe = subscribeActiveTerminal(handleActiveTerminal);
@@ -8223,10 +8617,10 @@ function MonitorHudContainer(props) {
       unsubscribe();
     };
   }, []);
-  let lastTargetRef = (0, import_react14.useRef)(null);
-  return (0, import_react14.useEffect)(() => {
+  let lastTargetRef = (0, import_react16.useRef)(null);
+  return (0, import_react16.useEffect)(() => {
     lastTargetRef.current !== activeServerId && (lastTargetRef.current = activeServerId, setMetrics(null));
-  }, [activeServerId]), (0, import_react14.useEffect)(() => {
+  }, [activeServerId]), (0, import_react16.useEffect)(() => {
     if (!visible) return;
     let unmounted = !1, fetchLatest = () => {
       Promise.all([
@@ -8278,6 +8672,12 @@ function MonitorHudContainer(props) {
   }) : null;
 }
 var inject = ["slots", "locale", "shortcuts", "layout"];
+function createAssetManagerBody(t, extras = {}) {
+  return wrapWithLocale(withStyles(AtTerminalBody), t, extras);
+}
+function createSessionBodyForTests(t, extras = {}) {
+  return wrapWithLocale(withStyles(AtTerminalSessionBody), t, extras);
+}
 function apply(ctx) {
   let t = ctx.locale.bind(NS);
   if (typeof ctx.locale.getLocale == "function")
@@ -8331,7 +8731,11 @@ function apply(ctx) {
     disposeSessionTab: (tab) => {
       disposeSession(tab.id, !0, "workspace-close"), clearTabState(tab.id), forgetRememberedSftpFile(tab.id);
     }
-  }), showWorkspace = () => {
+  }), chatSession = createChatSessionController(
+    optionalService(ctx, "sessions") ?? null
+  );
+  ctx.effect(() => () => chatSession.dispose(), "at-terminal: chat session reference");
+  let showWorkspace = () => {
     try {
       return ctx.layout.selectPanel(PANEL_ID), !0;
     } catch (error) {
@@ -8357,12 +8761,14 @@ function apply(ctx) {
           name: "main",
           key: PANEL_ID,
           locale: NS,
+          children: { "at-terminal.chat": { kind: "single", scope: "session-maybe" } },
           inject: () => ({
-            hooks: { workspace },
+            hooks: { workspace, chatSession: chatSession.source },
             openSessionTab,
             openMonitorTab,
             selectTab: (id) => workspace.selectTab(id),
             closeTab: (id) => workspace.closeTab(id),
+            selectServer: (id) => workspace.selectServer(id),
             contextMenus: () => optionalService(ctx, "contextMenus"),
             fileActions,
             // Read at render time: the HUD controller is registered by the overlay's
@@ -8379,6 +8785,15 @@ function apply(ctx) {
       )
     ),
     "at-terminal: main panel"
+  ), ctx.effect(
+    () => ctx.slots.inject(
+      "at-terminal.chat",
+      () => ctx.slots.register(
+        { name: "at-terminal.chat", locale: NS },
+        wrapWithLocale(AtTerminalChatSlot, t)
+      )
+    ),
+    "at-terminal: embedded agent chat"
   ), ctx.effect(
     () => ctx.slots.inject(
       "sidebar.panellist",

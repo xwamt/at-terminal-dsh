@@ -608,6 +608,24 @@ function deepRender(harness: Harness, element: unknown): unknown {
     }
     if (mode === 'body') return current;
     const className = typeof current.props.className === 'string' ? current.props.className : '';
+    if (className.split(/\s+/).includes('att-workspace-surface')) return current;
+    if (className.split(/\s+/).includes('att-terminal-column')) {
+      const children = Array.isArray(current.props.children) ? current.props.children : [current.props.children];
+      return {
+        ...current,
+        props: {
+          ...current.props,
+          children: children.map((child: unknown) => {
+            if (child !== null && typeof child === 'object' && typeof (child as ElementLike).type === 'function') {
+              // The terminal body: keep its host subtree opaque so TerminalView stays a
+              // function node for the existing protocol assertions.
+              return harness.shim.instantiate(child as ElementLike);
+            }
+            return expand(child, 'shell');
+          })
+        }
+      };
+    }
     const childMode = className.split(/\s+/).includes('att-workspace-body') ? 'body' : 'shell';
     return {
       ...current,
@@ -1141,6 +1159,8 @@ function createHarness(
   const plugin = registrations[0].factory(harnessRequire) as {
     apply: (ctx: unknown) => void;
     inject: string[];
+    createAssetManagerBody?: (t: (key: string, args?: Record<string, unknown>) => string, extras?: Record<string, unknown>) => (props: Record<string, unknown>) => unknown;
+    createSessionBodyForTests?: (t: (key: string, args?: Record<string, unknown>) => string, extras?: Record<string, unknown>) => (props: Record<string, unknown>) => unknown;
   };
 
   /**
@@ -1312,6 +1332,46 @@ function createHarness(
     render() {
       if (workspaceComponent === null) {
         throw new Error('apply() has not run, or no at-terminal main panel was registered');
+      }
+      if (page === 'assets' && plugin.createAssetManagerBody !== undefined) {
+        const AssetBody = plugin.createAssetManagerBody(translate, {
+          openSessionTab: (serverId: string) => {
+            openTabCalls.push({ kind: 'at-terminal-session', options: { params: { serverId } } });
+            return true;
+          },
+          openMonitorTab: (options?: Record<string, unknown>) => {
+            openTabCalls.push(options === undefined ? { kind: 'at-terminal-monitor' } : { kind: 'at-terminal-monitor', options });
+            return true;
+          },
+          contextMenus: options.contextMenus === true ? () => contextMenusStub : undefined,
+          fileActions: options.fileActions === true ? () => fileActionsStub : undefined
+        });
+        harness.tree = deepRender(harness, AssetBody({
+          tabKey: 'assets',
+          useTabInfo: () => ({ tab: tabRecord ?? { id: 'assets', contentId: 'assets' } }),
+          ...menuRenderProps()
+        }));
+        return harness.tree;
+      }
+      if (page === 'session' && plugin.createSessionBodyForTests !== undefined) {
+        const record = tabRecord as
+          | { id?: unknown; navigation?: { getSnapshot?: () => { params?: Record<string, unknown> } } }
+          | null;
+        const params = record?.navigation?.getSnapshot?.()?.params ?? {};
+        const Body = plugin.createSessionBodyForTests(translate, {
+          openMonitorTab: (options?: Record<string, unknown>) => {
+            openTabCalls.push(options === undefined ? { kind: 'at-terminal-monitor' } : { kind: 'at-terminal-monitor', options });
+            return true;
+          },
+          contextMenus: options.contextMenus === true ? () => contextMenusStub : undefined,
+          fileActions: options.fileActions === true ? () => fileActionsStub : undefined
+        });
+        harness.tree = deepRender(harness, Body({
+          tabKey: typeof record?.id === 'string' ? record.id : 'tab-under-test',
+          serverId: typeof params.serverId === 'string' ? params.serverId : '',
+          ...menuRenderProps()
+        }));
+        return harness.tree;
       }
       const record = tabRecord as
         | { id?: unknown; navigation?: { getSnapshot?: () => { params?: Record<string, unknown> } } }
@@ -1534,7 +1594,7 @@ describe('client bundle — apply wiring', () => {
     const resolve = command?.resolve as (arg: unknown) => { status: string; run?: () => void; reason?: string };
 
     const lastServer = (): string | undefined => {
-      const raw = harness.workspaceStorage.get('dsh.at-terminal.workspace.v1');
+      const raw = harness.workspaceStorage.get('dsh.at-terminal.workspace.v2');
       if (raw === undefined) return undefined;
       const record = JSON.parse(raw) as { tabs?: Array<{ serverId?: string }> };
       return record.tabs?.filter((tab) => tab.serverId !== undefined).at(-1)?.serverId;
@@ -1716,6 +1776,7 @@ describe('client bundle — apply wiring', () => {
   it('injects the workspace panel and the remaining outer seats', () => {
     expect(harness.slotInjects).toEqual([
       'main',
+      'at-terminal.chat',
       'sidebar.panellist',
       'settings.plugins.tab',
       'shell.overlay',
@@ -1771,7 +1832,7 @@ describe('client bundle — apply wiring', () => {
     });
 
     expect(harness.selectedPanels.slice(before)).toEqual(['at-terminal']);
-    const raw = harness.workspaceStorage.get('dsh.at-terminal.workspace.v1');
+    const raw = harness.workspaceStorage.get('dsh.at-terminal.workspace.v2');
     expect(raw).toBeDefined();
     const record = JSON.parse(raw as string) as {
       tabs: Array<{ kind: string; target?: string; monitorServerId?: string }>;
@@ -2431,7 +2492,7 @@ describe('client bundle — terminal over the websocket', () => {
     expect(resolved.status).toBe('handled');
     (resolved.run as () => void)();
     // The workspace recorded the server the gesture named, and left its seed behind.
-    const raw = harness.workspaceStorage.get('dsh.at-terminal.workspace.v1');
+    const raw = harness.workspaceStorage.get('dsh.at-terminal.workspace.v2');
     expect(raw).toBeDefined();
     expect(JSON.parse(raw as string).tabs.at(-1)).toMatchObject({ kind: 'session', serverId: 'srv-dev-1' });
 

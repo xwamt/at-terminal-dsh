@@ -28,6 +28,7 @@ describe('workspace store', () => {
     expect(store.getSnapshot()).toEqual({
       tabs: [{ id: ASSETS_TAB_ID, kind: 'assets' }],
       activeTabId: ASSETS_TAB_ID,
+      selectedServerId: '',
     });
   });
 
@@ -77,6 +78,15 @@ describe('workspace store', () => {
     expect(store.getSnapshot().activeTabId).toBe(second);
   });
 
+  it('selects a server without opening a terminal', () => {
+    const store = createWorkspaceStore({ storage: null });
+    store.selectServer('srv-1');
+
+    expect(store.getSnapshot().selectedServerId).toBe('srv-1');
+    expect(store.getSnapshot().tabs).toEqual([{ id: ASSETS_TAB_ID, kind: 'assets' }]);
+    expect(store.getSnapshot().activeTabId).toBe(ASSETS_TAB_ID);
+  });
+
   it('ignores closing the assets tab and unknown selections', () => {
     const store = createWorkspaceStore({ storage: null });
     store.closeTab(ASSETS_TAB_ID);
@@ -94,6 +104,7 @@ describe('workspace store', () => {
     expect(store.getSnapshot()).toEqual({
       tabs: [{ id: ASSETS_TAB_ID, kind: 'assets' }],
       activeTabId: ASSETS_TAB_ID,
+      selectedServerId: 'srv-1',
     });
   });
 
@@ -129,6 +140,7 @@ describe('workspace store', () => {
       expect(store.getSnapshot()).toEqual({
         tabs: [{ id: ASSETS_TAB_ID, kind: 'assets' }],
         activeTabId: ASSETS_TAB_ID,
+        selectedServerId: '',
       });
     }
   });

@@ -450,9 +450,11 @@ Two consequences worth knowing:
 `dsh/client.js` is the browser half, declared with `"dsh": { "client": { "platform": "web", "immediately": true } }`
 and shipped through `exports["./client"]`. It registers the **global-panel pair** DSH
 specifies: a `sidebar.panellist` row (`id='at-terminal'`, `order=5`) and the `main` key
-with the same id, whose workspace owns the internal asset/terminal/SFTP/monitor tabs.
-It no longer registers anything in the right sidebar, and the stylesheet stays a lazy
-chunk loaded by the first surface that renders.
+with the same id. Its workspace is a three-column layout: a persistent asset navigator,
+centre terminal tabs plus terminal/SFTP content, and an embedded Agent conversation rail
+(the real DSH `conversation.content` Factory, bound to the current Session). It no longer
+registers anything in the right sidebar, and the stylesheet stays a lazy chunk loaded by
+the first surface that renders.
 
 It is a **built artifact, not hand-written**: `node dsh/esbuild.dsh.mjs` bundles
 `src/platform/dsh/client/**` — plus xterm and its addons, the reused `webview/terminal/*`

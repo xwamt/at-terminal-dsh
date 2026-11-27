@@ -10,6 +10,7 @@ The MCP build still includes the base AT Terminal workflow:
 - Password and private-key authentication.
 - Host key verification and changed-host-key blocking.
 - SSH terminal tabs inside the AT Terminal main-panel workspace.
+- The left-sidebar **AT Terminal** entry opens a three-column workspace: asset navigator / terminal tabs / the embedded **AT Terminal assistant** Agent rail.
 - SFTP browse, upload, download, and drag upload.
 - SFTP create, rename, delete, copy path, and preview.
 - Local editing for remote files with upload-on-save.

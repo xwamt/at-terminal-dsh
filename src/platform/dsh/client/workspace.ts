@@ -28,7 +28,7 @@ export const ASSETS_TAB_ID = 'assets';
 export const MONITOR_TAB_ID = 'monitor';
 
 /** Key for the browser-side workspace record. Versioned so a future shape can migrate. */
-export const WORKSPACE_STORAGE_KEY = 'dsh.at-terminal.workspace.v1';
+export const WORKSPACE_STORAGE_KEY = 'dsh.at-terminal.workspace.v2';
 
 /** The three internally-rendered workspace surfaces. */
 export type WorkspaceTabKind = 'assets' | 'session' | 'monitor';
@@ -49,6 +49,8 @@ export interface WorkspaceTab {
 export interface WorkspaceSnapshot {
   readonly tabs: readonly WorkspaceTab[];
   readonly activeTabId: string;
+  /** The server highlighted in the persistent asset rail. */
+  readonly selectedServerId: string;
 }
 
 /** The bare `getSnapshot`/`subscribe` shape DSH's slot renderer accepts as a hook source. */
@@ -70,6 +72,8 @@ export interface WorkspaceStore extends WorkspaceSource {
   openSession(serverId: string): string;
   /** Open the singleton monitor tab, or retarget the one already present. */
   openMonitor(input: { target: 'hardware' | 'agent_execution'; serverId?: string }): string;
+  /** Highlight one server in the asset rail (does not open a terminal). */
+  selectServer(id: string): void;
   /** Select an existing tab; unknown ids are ignored. */
   selectTab(id: string): void;
   /** Close a session/monitor tab. The assets tab ignores this call. */
@@ -89,6 +93,7 @@ interface PersistedWorkspace {
   version: 1;
   tabs: WorkspaceTab[];
   activeTabId: string;
+  selectedServerId?: string;
 }
 
 const MAX_TABS = 32;
@@ -155,7 +160,7 @@ function normalizeTabs(value: unknown): WorkspaceTab[] {
   return tabs;
 }
 
-function parsePersisted(raw: string | null): { tabs: WorkspaceTab[]; activeTabId: string } | null {
+function parsePersisted(raw: string | null): { tabs: WorkspaceTab[]; activeTabId: string; selectedServerId: string } | null {
   if (raw === null || raw === '') return null;
   try {
     const parsed = JSON.parse(raw) as Partial<PersistedWorkspace> | null;
@@ -163,7 +168,8 @@ function parsePersisted(raw: string | null): { tabs: WorkspaceTab[]; activeTabId
     const tabs = normalizeTabs(parsed.tabs);
     const active = typeof parsed.activeTabId === 'string' ? parsed.activeTabId : '';
     const activeTabId = tabs.some((tab) => tab.id === active) ? active : ASSETS_TAB_ID;
-    return { tabs, activeTabId };
+    const selectedServerId = typeof parsed.selectedServerId === 'string' ? parsed.selectedServerId : '';
+    return { tabs, activeTabId, selectedServerId };
   } catch {
     return null;
   }
@@ -177,7 +183,7 @@ function initialSnapshot(storage: WorkspaceStorage | null): WorkspaceSnapshot {
       return null;
     }
   })();
-  if (restored === null) return { tabs: [ASSETS_TAB], activeTabId: ASSETS_TAB_ID };
+  if (restored === null) return { tabs: [ASSETS_TAB], activeTabId: ASSETS_TAB_ID, selectedServerId: '' };
   return restored;
 }
 
@@ -202,6 +208,7 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions = {}): Works
       version: 1,
       tabs: next.tabs.map((tab) => ({ ...tab })),
       activeTabId: next.activeTabId,
+      selectedServerId: next.selectedServerId,
     };
     try {
       storage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(payload));
@@ -213,8 +220,12 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions = {}): Works
     }
   };
 
-  const commit = (tabs: readonly WorkspaceTab[], activeTabId: string): void => {
-    const next: WorkspaceSnapshot = { tabs: [...tabs], activeTabId };
+  const commit = (
+    tabs: readonly WorkspaceTab[],
+    activeTabId: string,
+    selectedServerId: string = snapshot.selectedServerId
+  ): void => {
+    const next: WorkspaceSnapshot = { tabs: [...tabs], activeTabId, selectedServerId };
     snapshot = next;
     persist(next);
     for (const listener of [...listeners]) {
@@ -249,7 +260,7 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions = {}): Works
     openSession(serverId) {
       if (serverId === '') return this.ensureAssets();
       const tab: WorkspaceTab = { id: newId(), kind: 'session', serverId };
-      commit([...snapshot.tabs, tab], tab.id);
+      commit([...snapshot.tabs, tab], tab.id, serverId);
       return tab.id;
     },
 
@@ -264,8 +275,13 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions = {}): Works
       const tabs = existing === undefined
         ? [...snapshot.tabs, tab]
         : snapshot.tabs.map((candidate) => (candidate.id === existing.id ? tab : candidate));
-      commit(tabs, tab.id);
+      commit(tabs, tab.id, input.serverId ?? snapshot.selectedServerId);
       return tab.id;
+    },
+
+    selectServer(id) {
+      if (snapshot.selectedServerId === id) return;
+      commit(snapshot.tabs, snapshot.activeTabId, id);
     },
 
     selectTab(id) {
