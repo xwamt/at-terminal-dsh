@@ -1,12 +1,10 @@
 /**
  * The AT Terminal settings tab.
  *
- * Registered into `settings.plugins.tab`, the list slot `ui-settings-plugins` owns
- * (`dsh-client-ui-settings-plugins/lib/client.js:201-212`): that package registers the
- * Settings *navigation* entry and the tab chrome, and a feature contributes a tab by
- * `ctx.slots.inject('settings.plugins.tab', () => ctx.slots.register({name, id, order, label}, Body))`.
- * The section renders the body through the same slot with `only: <id>` (`:68`), so this
- * component *is* the tab.
+ * Registered into `settings.section`, the list slot the settings shell renders through the
+ * `settings.section.view` Factory. The Plugins page also shows a settings section on the
+ * listed bundle whose module matches the registering package when that bundle has no
+ * `plugins.bundle.config` of its own, so one registration covers both surfaces.
  *
  * Three sections, each answering a question the panel cannot:
  *

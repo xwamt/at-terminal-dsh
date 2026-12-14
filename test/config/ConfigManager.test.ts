@@ -1,6 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConfigManager, type ExtensionMemento, type SecretStore } from '../../src/config/ConfigManager';
-import type { ServerConfig } from '../../src/config/schema';
+import { parseServerConfigList, type ServerConfig } from '../../src/config/schema';
+
+// Count real parses without changing their behaviour: the cache test asserts that repeated
+// reads skip zod validation entirely.
+vi.mock('../../src/config/schema', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/config/schema')>();
+  return { ...actual, parseServerConfigList: vi.fn(actual.parseServerConfigList) };
+});
 
 class MemoryMemento implements ExtensionMemento {
   private data = new Map<string, unknown>();
@@ -54,6 +61,10 @@ function server(overrides: Partial<ServerConfig> = {}): ServerConfig {
 }
 
 describe('ConfigManager', () => {
+  beforeEach(() => {
+    vi.mocked(parseServerConfigList).mockClear();
+  });
+
   it('creates and lists servers without storing passwords in config', async () => {
     const secrets = new MemorySecretStore();
     const manager = new ConfigManager(new MemoryMemento(), secrets);
@@ -212,5 +223,91 @@ describe('ConfigManager', () => {
       expect.objectContaining({ id: 'app-1', label: 'App One' }),
       expect.objectContaining({ id: 'app-2', label: 'App Two' })
     ]);
+  });
+
+  it('parses the stored list only once across repeated list/get/find calls', async () => {
+    const memento = new MemoryMemento();
+    await memento.update('sshManager.servers', [server()]);
+    const manager = new ConfigManager(memento, new MemorySecretStore());
+    const parseList = vi.mocked(parseServerConfigList);
+    parseList.mockClear();
+
+    const first = await manager.listServers();
+    const second = await manager.listServers();
+    const fetched = await manager.getServer('server-1');
+    const references = await manager.findJumpHostReferences('missing');
+
+    expect(first).toEqual([server()]);
+    expect(second).toEqual([server()]);
+    expect(fetched).toEqual(server());
+    expect(references).toEqual([]);
+    expect(parseList).toHaveBeenCalledTimes(1);
+  });
+
+  it('parses an absent stored list only once', async () => {
+    const manager = new ConfigManager(new MemoryMemento(), new MemorySecretStore());
+    const parseList = vi.mocked(parseServerConfigList);
+    parseList.mockClear();
+
+    expect(await manager.listServers()).toEqual([]);
+    expect(await manager.listServers()).toEqual([]);
+    expect(await manager.getServer('missing')).toBeUndefined();
+    expect(parseList).toHaveBeenCalledTimes(1);
+  });
+
+  it('invalidates the cache after saveServer and deleteServer', async () => {
+    const memento = new MemoryMemento();
+    const manager = new ConfigManager(memento, new MemorySecretStore());
+    await manager.saveServer(server({ id: 'a', label: 'Alpha' }));
+    expect(await manager.listServers()).toEqual([server({ id: 'a', label: 'Alpha' })]);
+    const parseList = vi.mocked(parseServerConfigList);
+    parseList.mockClear();
+
+    await manager.saveServer(server({ id: 'b', label: 'Beta' }));
+    expect((await manager.listServers()).map((entry) => entry.id)).toEqual(['a', 'b']);
+    expect(parseList).toHaveBeenCalledTimes(1);
+
+    parseList.mockClear();
+    await manager.deleteServer('a');
+    expect(await manager.getServer('a')).toBeUndefined();
+    expect((await manager.getServer('b'))?.label).toBe('Beta');
+    expect(parseList).toHaveBeenCalledTimes(1);
+  });
+
+  it('notices an in-place push on the same stored array reference', async () => {
+    const memento = new MemoryMemento();
+    const stored = [server({ id: 'a', label: 'Alpha' })];
+    await memento.update('sshManager.servers', stored);
+    const manager = new ConfigManager(memento, new MemorySecretStore());
+
+    expect(await manager.listServers()).toHaveLength(1);
+    stored.push(server({ id: 'b', label: 'Beta' }));
+
+    expect((await manager.listServers()).map((entry) => entry.id)).toEqual(['a', 'b']);
+  });
+
+  it('does not let callers pollute the cached records', async () => {
+    const memento = new MemoryMemento();
+    await memento.update('sshManager.servers', [server()]);
+    const manager = new ConfigManager(memento, new MemorySecretStore());
+
+    const listed = await manager.listServers();
+    listed.push(server({ id: 'injected', label: 'Injected' }));
+
+    expect(Object.isFrozen(listed[0])).toBe(true);
+    expect(await manager.listServers()).toEqual([server()]);
+  });
+
+  it('does not lose getServer() lookups when saveServer() invalidates the cache concurrently', async () => {
+    const memento = new MemoryMemento();
+    await memento.update('sshManager.servers', [server({ id: 'srv-a', label: 'A' })]);
+    const manager = new ConfigManager(memento, new MemorySecretStore());
+
+    // Simulate a concurrent save invalidating cachedById after getServer started resolving.
+    const lookup = manager.getServer('srv-a');
+    await manager.saveServer(server({ id: 'srv-b', label: 'B' }));
+
+    expect((await lookup)?.id).toBe('srv-a');
+    expect((await manager.getServer('srv-b'))?.id).toBe('srv-b');
   });
 });

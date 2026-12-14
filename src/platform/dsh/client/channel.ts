@@ -16,35 +16,10 @@ import {
   type MonitorControlMessage,
   rpcError
 } from './models';
+import { PANEL_ID } from './panel';
 
 /** The channel's route prefix, mirroring `dsh/channel.js`'s `PREFIX`. */
 export const CHANNEL_PREFIX = '/dsh-at-terminal';
-
-/** The tab kind this package owns. A new kind, so the official `terminal` is untouched. */
-export const KIND = 'at-terminal';
-
-/**
- * The second tab kind: **one live terminal**, its file tree, and nothing else.
- */
-export const KIND_SESSION = 'at-terminal-session';
-
-/**
- * The third tab kind: **monitor floating pane** for hardware metrics & agent status.
- */
-export const KIND_MONITOR = 'at-terminal-monitor';
-
-/** This implementation's identity, and the key the tab-type registry holds it under. */
-export const ID = '@at-series/dsh-at-terminal';
-
-/**
- * The session kind's registry id, and therefore the slot key its body and chip register under.
- */
-export const ID_SESSION = '@at-series/dsh-at-terminal/session';
-
-/**
- * The monitor kind's registry id, and slot key for monitor body and chip.
- */
-export const ID_MONITOR = '@at-series/dsh-at-terminal/monitor';
 
 let requestSeq = 0;
 
@@ -183,9 +158,44 @@ export async function callRpc(
   return body.result;
 }
 
-/** Fetch real-time hardware metrics from the Host. */
-export async function getHardwareMetricsRpc(serverId?: string): Promise<HardwareMetrics> {
-  return (await callRpc('monitor.metrics.get', { serverId })) as HardwareMetrics;
+/**
+ * In-flight `monitor.metrics.get` requests, keyed by `serverId` ('' is the local machine).
+ *
+ * The HUD (4s) and the monitor page (3s) both show metrics for whichever server is active, so
+ * they routinely ask the same question within the same few hundred milliseconds. Each answer is
+ * a full probe on the remote host — not a cached state read — so two callers means two SSH
+ * command executions for one screen. Sharing the pending promise collapses that to one.
+ *
+ * The entry is removed in `finally`, so the map only ever holds requests that are still running:
+ * the next poll after a completion starts a fresh probe instead of replaying a stale answer.
+ */
+const hardwareMetricsInFlight = new Map<string, Promise<HardwareMetrics>>();
+
+/** Fetch real-time hardware metrics from the Host, coalescing concurrent calls per server. */
+export function getHardwareMetricsRpc(serverId?: string): Promise<HardwareMetrics> {
+  // `undefined` and `''` both mean "the local machine" — one key, one probe.
+  const key = serverId ?? '';
+  const existing = hardwareMetricsInFlight.get(key);
+  if (existing !== undefined) return existing;
+
+  /*
+   * Not an `async` function on purpose: an async wrapper would return a *new* Promise adopting
+   * this one, so two concurrent callers would not literally share the object. Callers may rely
+   * on the dedup being visible (`first === second`), and it also makes the map value exactly
+   * what every caller receives.
+   */
+  const pending = (async (): Promise<HardwareMetrics> => {
+    try {
+      return (await callRpc('monitor.metrics.get', { serverId })) as HardwareMetrics;
+    } finally {
+      // No same-key caller can replace this entry while it is pending — that is what the map
+      // guarantees — so this is exactly the slot this request owns. Clearing in `finally` covers
+      // both success and failure; a rejected probe must not pin every later poll to it.
+      hardwareMetricsInFlight.delete(key);
+    }
+  })();
+  hardwareMetricsInFlight.set(key, pending);
+  return pending;
 }
 
 /** Fetch agent execution status snapshot from the Host. */
@@ -216,6 +226,45 @@ export function listenMonitorEvents(
     es.addEventListener('monitor-control', handler as EventListener);
     return () => {
       es.removeEventListener('monitor-control', handler as EventListener);
+      es.close();
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+export interface SftpProgressEvent {
+  transferId: string;
+  kind: 'download' | 'upload';
+  loaded: number;
+  total: number;
+  percent: number;
+}
+
+/**
+ * Listen for `sftp-progress` SSE events pushed by the Host for a specific `transferId`.
+ */
+export function listenSftpProgress(
+  transferId: string,
+  onProgress: (progress: RpcProgressInfo) => void
+): () => void {
+  if (typeof EventSource === 'undefined' || !transferId) return () => {};
+  try {
+    const es = new EventSource(`${CHANNEL_PREFIX}/events`);
+    const handler = (event: MessageEvent) => {
+      try {
+        const data = JSON.parse(event.data) as Partial<SftpProgressEvent>;
+        if (data?.transferId === transferId && typeof data.loaded === 'number' && typeof data.total === 'number') {
+          const percent = typeof data.percent === 'number'
+            ? data.percent
+            : (data.total > 0 ? Math.min(100, Math.round((data.loaded / data.total) * 100)) : 0);
+          onProgress({ loaded: data.loaded, total: data.total, percent });
+        }
+      } catch {}
+    };
+    es.addEventListener('sftp-progress', handler as EventListener);
+    return () => {
+      es.removeEventListener('sftp-progress', handler as EventListener);
       es.close();
     };
   } catch {
@@ -371,7 +420,7 @@ export function installDiagnostics(): void {
 export function announceToHost(): void {
   try {
     const params = {
-      kind: KIND,
+      kind: PANEL_ID,
       origin: typeof location === 'undefined' ? null : location.origin,
       href: typeof location === 'undefined' ? null : location.href,
       userAgent: typeof navigator === 'undefined' ? null : navigator.userAgent

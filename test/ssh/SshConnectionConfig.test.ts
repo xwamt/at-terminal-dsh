@@ -6,6 +6,7 @@ import {
   requireHostKeyVerifier,
   resolveAgentSocket
 } from '../../src/ssh/SshConnectionConfig';
+import type { JumpHostPool } from '../../src/ssh/JumpHostPool';
 import type { ServerConfig } from '../../src/config/schema';
 
 const sshMocks = vi.hoisted(() => ({
@@ -158,6 +159,18 @@ describe('buildSshConnectConfig', () => {
     expect(config.tryKeyboard).toBe(true);
   });
 
+  it('leaves cipher negotiation to ssh2 runtime defaults without hardcoding algorithms', async () => {
+    const config = await buildSshConnectConfig(
+      server(),
+      { getPassword: async () => 'secret' },
+      { verify: async () => true }
+    );
+
+    // Electron/BoringSSL omits raw `chacha20`, causing ssh2 to throw `Unsupported algorithm`
+    // if `chacha20-poly1305@openssh.com` is hardcoded in `algorithms.cipher`.
+    expect(config.algorithms).toBeUndefined();
+  });
+
   it('throws a clear error when password auth has no stored password', async () => {
     await expect(
       buildSshConnectConfig(server(), { getPassword: async () => undefined }, { verify: async () => true })
@@ -234,6 +247,26 @@ describe('buildSshConnectConfig', () => {
     expect('privateKey' in config).toBe(false);
   });
 
+  it('applies readyTimeout and keepaliveCountMax overrides only when provided', async () => {
+    const passwordProvider = { getPassword: async () => 'secret' };
+    const verifier = { verify: async () => true };
+
+    const defaults = await buildSshConnectConfig(server(), passwordProvider, verifier);
+    // The keys must be absent, not `undefined`: ssh2 applies its own defaults only for an
+    // omitted property, and `undefined` would overwrite them.
+    expect('readyTimeout' in defaults).toBe(false);
+    expect('keepaliveCountMax' in defaults).toBe(false);
+
+    const tuned = await buildSshConnectConfig(server(), passwordProvider, verifier, {
+      readyTimeout: 10_000,
+      keepaliveCountMax: 2
+    });
+    expect(tuned.readyTimeout).toBe(10_000);
+    expect(tuned.keepaliveCountMax).toBe(2);
+    // The rest of the config is untouched by the override path.
+    expect(tuned).toMatchObject({ host: 'example.com', password: 'secret', keepaliveInterval: 30_000 });
+  });
+
   it('waits for async host key verification callback instead of accepting synchronously', async () => {
     let resolveVerification: (value: boolean) => void = () => undefined;
     const verifier = {
@@ -263,6 +296,18 @@ describe('buildSshConnectConfig', () => {
 });
 
 describe('buildSshConnectionHandle', () => {
+  it('passes readyTimeout and keepaliveCountMax overrides through to ssh2', async () => {
+    const handle = await buildSshConnectionHandle(
+      server(),
+      { getPassword: async () => 'secret' },
+      { verify: async () => true },
+      { readyTimeout: 10_000, keepaliveCountMax: 2 }
+    );
+
+    expect(handle.config).toMatchObject({ readyTimeout: 10_000, keepaliveCountMax: 2 });
+    handle.dispose();
+  });
+
   it('builds a routed target config through a direct jump host', async () => {
     const fakeSock = { readable: true };
     sshMocks.forwardOut.mockImplementationOnce((_srcIp, _srcPort, _dstHost, _dstPort, callback) => {
@@ -293,6 +338,97 @@ describe('buildSshConnectionHandle', () => {
     handle.dispose();
 
     expect(sshMocks.end).toHaveBeenCalled();
+  });
+
+  it('delegates jump-host dialling to an injected pool and releases only the tunnel lease', async () => {
+    const fakeChannel = { close: vi.fn(), destroy: vi.fn() };
+    const release = vi.fn();
+    // A cached jump client can itself ride an outer bastion; the target handle must publish
+    // that dependency so a later edit of the outer server can evict this target too.
+    const openTunnel = vi.fn(async () => ({ channel: fakeChannel, release, chainIds: ['outer-bastion'] }));
+    const pool = { openTunnel } as unknown as JumpHostPool;
+
+    const target = server({ id: 'target-1', host: '10.0.0.20', jumpHostId: 'jump-1' });
+    const jump = server({ id: 'jump-1', host: 'bastion.example.com', username: 'ops' });
+
+    const handle = await buildSshConnectionHandle(
+      target,
+      {
+        getPassword: async () => 'secret',
+        getServer: async (id) => (id === 'jump-1' ? jump : undefined)
+      },
+      { verify: async () => true },
+      { jumpHostPool: pool }
+    );
+
+    expect(openTunnel).toHaveBeenCalledTimes(1);
+    const [jumpArg, targetHost, targetPort, tunnelOptions] = openTunnel.mock.calls[0] as unknown as [
+      ServerConfig,
+      string,
+      number,
+      { chainIds: string[]; createUpstreamHandle: () => Promise<unknown> }
+    ];
+    expect(jumpArg).toMatchObject({ id: 'jump-1', host: 'bastion.example.com' });
+    expect([targetHost, targetPort]).toEqual(['10.0.0.20', 22]);
+    expect(tunnelOptions.chainIds).toEqual(['jump-1']);
+    expect(tunnelOptions.createUpstreamHandle).toEqual(expect.any(Function));
+    expect(handle.config).toMatchObject({ host: '10.0.0.20', sock: fakeChannel });
+    expect(handle.chainIds).toEqual(expect.arrayContaining(['jump-1', 'outer-bastion']));
+    // The pool owns the jump Client: this path must not open a second one itself.
+    expect(sshMocks.clients).toHaveLength(0);
+    expect(sshMocks.connect).not.toHaveBeenCalled();
+
+    handle.dispose();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it('honours a pool carried by the provider when options omit one', async () => {
+    const release = vi.fn();
+    const openTunnel = vi.fn(async () => ({ channel: { close: vi.fn() }, release }));
+    const pool = { openTunnel } as unknown as JumpHostPool;
+    const target = server({ id: 'target-1', host: '10.0.0.20', jumpHostId: 'jump-1' });
+    const jump = server({ id: 'jump-1', host: 'bastion.example.com' });
+
+    const handle = await buildSshConnectionHandle(
+      target,
+      {
+        getPassword: async () => 'secret',
+        getServer: async (id) => (id === 'jump-1' ? jump : undefined),
+        jumpHostPool: pool
+      },
+      { verify: async () => true }
+    );
+
+    expect(openTunnel).toHaveBeenCalledTimes(1);
+    handle.dispose();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases the pooled tunnel when the target config cannot be built', async () => {
+    const release = vi.fn();
+    const pool = {
+      openTunnel: vi.fn(async () => ({ channel: { close: vi.fn() }, release }))
+    } as unknown as JumpHostPool;
+    const target = server({
+      id: 'target-1',
+      jumpHostId: 'jump-1',
+      authType: 'privateKey',
+      privateKeyPath: undefined
+    });
+    const jump = server({ id: 'jump-1', host: 'bastion.example.com' });
+
+    await expect(
+      buildSshConnectionHandle(
+        target,
+        {
+          getPassword: async () => 'secret',
+          getServer: async (id) => (id === 'jump-1' ? jump : undefined)
+        },
+        { verify: async () => true },
+        { jumpHostPool: pool }
+      )
+    ).rejects.toThrow('Missing private key path.');
+    expect(release).toHaveBeenCalledTimes(1);
   });
 
   it('routes a two-level jump chain bastion-1 -> bastion-2 -> target and disposes in reverse', async () => {
@@ -438,5 +574,51 @@ describe('buildSshConnectionHandle', () => {
       'The server requested keyboard-interactive authentication, but no interactive prompt is available in this context.'
     );
     expect(sshMocks.end).toHaveBeenCalled();
+  });
+
+  it('keeps chainIds strictly upstream across two-level chains (never polluting outer bastions with downstream ids)', async () => {
+    const b1 = server({ id: 'bastion-1', host: 'b1.example.com' });
+    const b2 = server({ id: 'bastion-2', host: 'b2.example.com', jumpHostId: 'bastion-1' });
+    const target = server({ id: 'target-app', host: '10.0.0.99', jumpHostId: 'bastion-2' });
+    const map = new Map([
+      ['bastion-1', b1],
+      ['bastion-2', b2]
+    ]);
+    const poolCalls: Array<{ jumpId: string; passedChainIds: readonly string[] | undefined; upstreamChainIds: readonly string[] | undefined }> = [];
+    const pool = {
+      openTunnel: vi.fn(async (jump: ServerConfig, _h: string, _p: number, opts: { chainIds?: readonly string[]; createUpstreamHandle: () => Promise<{ chainIds?: readonly string[]; dispose: () => void }> }) => {
+        const up = await opts.createUpstreamHandle();
+        poolCalls.push({ jumpId: jump.id, passedChainIds: opts.chainIds, upstreamChainIds: up.chainIds });
+        return {
+          channel: { close: vi.fn() },
+          release: () => up.dispose(),
+          chainIds: [...new Set([...(opts.chainIds ?? []), ...(up.chainIds ?? [])])]
+        };
+      })
+    } as unknown as JumpHostPool;
+
+    const pooledHandle = await buildSshConnectionHandle(
+      target,
+      { getPassword: async () => 'secret', getServer: async (id) => map.get(id) },
+      { verify: async () => true },
+      { jumpHostPool: pool }
+    );
+    expect(poolCalls).toEqual([
+      { jumpId: 'bastion-1', passedChainIds: ['bastion-1'], upstreamChainIds: [] },
+      { jumpId: 'bastion-2', passedChainIds: ['bastion-2'], upstreamChainIds: ['bastion-1'] }
+    ]);
+    expect(pooledHandle.chainIds).toEqual(expect.arrayContaining(['bastion-2', 'bastion-1']));
+    expect(pooledHandle.chainIds).not.toContain('target-app');
+    pooledHandle.dispose();
+
+    // Non-pooled path must also keep all upstream hops (both bastion-2 and bastion-1).
+    sshMocks.forwardOut.mockImplementation((_si, _sp, _dh, _dp, cb) => cb(undefined, { hop: 'sock' }));
+    const directHandle = await buildSshConnectionHandle(
+      target,
+      { getPassword: async () => 'secret', getServer: async (id) => map.get(id) },
+      { verify: async () => true }
+    );
+    expect(directHandle.chainIds).toEqual(expect.arrayContaining(['bastion-2', 'bastion-1']));
+    directHandle.dispose();
   });
 });

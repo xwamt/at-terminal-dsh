@@ -1,11 +1,12 @@
 {
   "name": "@at-series/dsh-at-terminal-ssh",
+  "displayName": "AT Terminal SSH (DSH)",
   "description": "Keep an AT Terminal SSH shell alive across tool calls — the opt-in composition bundle for @at-series/dsh-at-terminal.",
-  "version": "0.3.3",
+  "version": "1.0.0",
   "type": "module",
   "engines": {
     "node": ">=24.9",
-    "dsh": ">=0.2.1-rc.5 <0.2.2-0 || >=0.2.2-rc.1 <0.3.0-0"
+    "dsh": ">=0.2.1-rc.5 <0.2.2-0 || >=0.2.2-rc.1 <0.2.3-0 || >=0.3.0-rc.1 <0.4.0-0"
   },
   "dsh": {
     "bundle": {
@@ -20,6 +21,7 @@
     "dsh",
     "deepseek-harness",
     "dsh-bundle",
+    "at-terminal",
     "ssh",
     "terminal"
   ],
@@ -34,6 +36,6 @@
     "url": "https://github.com/xwamt/at-terminal-dsh/issues"
   },
   "peerDependencies": {
-    "@at-series/dsh-at-terminal": "^0.3.3"
+    "@at-series/dsh-at-terminal": "^1.0.0"
   }
 }

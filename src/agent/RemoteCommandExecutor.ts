@@ -1,15 +1,12 @@
 import { StringDecoder } from 'node:string_decoder';
-import type { Client, ClientChannel } from 'ssh2';
+import type { ClientChannel } from 'ssh2';
 import type { ConfigManager } from '../config/ConfigManager';
 import type { ServerConfig } from '../config/schema';
-import { attachKeyboardInteractive } from '../ssh/KeyboardInteractive';
-import { getSsh2 } from '../ssh/ssh2Loader';
+import { SshConnectionHub, type SshClientLease } from '../ssh/SshConnectionHub';
+import type { HostKeyVerifier } from '../ssh/SshConnectionConfig';
 import { wrapCommand } from './remoteCommandShell';
-import {
-  buildSshConnectionHandle,
-  type HostKeyVerifier,
-  type SshConnectionHandle
-} from '../ssh/SshConnectionConfig';
+
+export { MAX_CONCURRENT_CHANNELS } from '../ssh/SshConnectionHub';
 
 /** One decoded chunk of remote output, tagged with the stream it came from. */
 export interface RemoteCommandOutputChunk {
@@ -61,59 +58,46 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 64_000;
 const MAX_OUTPUT_BYTES = 256_000;
-
 /**
- * How long a pooled connection may sit unused before it is closed. Long enough to cover
- * the pauses in a conversation with an agent, short enough that an abandoned chat does
- * not hold a server-side session all day.
+ * Background connections have no UI watching them, so a hung handshake must fail faster
+ * than ssh2's 20 s default, and a NAT-dropped socket should be noticed after two
+ * unanswered keepalives instead of three.
  */
-const IDLE_CONNECTION_TTL_MS = 5 * 60_000;
-
-class PooledConnection {
-  /** Resolves once the connection is authenticated; rejects if it never got there. */
-  readonly ready: Promise<Client>;
-  client: Client | undefined;
-  handle: SshConnectionHandle | undefined;
-  /** Commands currently holding a channel on this connection. */
-  inFlight = 0;
-  idleTimer: ReturnType<typeof setTimeout> | undefined;
-  closed = false;
-
-  constructor(open: (connection: PooledConnection) => Promise<Client>) {
-    this.ready = open(this);
-  }
-}
-
-interface ConnectionLease {
-  client: Client;
-  release(): void;
-}
+const BACKGROUND_READY_TIMEOUT_MS = 10_000;
+const BACKGROUND_KEEPALIVE_COUNT_MAX = 2;
 
 /**
- * Runs agent commands over SSH, reusing one connection per server.
+ * Runs agent commands over SSH, reusing one background connection per server.
  *
- * A fresh TCP + KEX + auth round trip per command costs a few hundred milliseconds each
- * (more with a jump host, which needs a second connection), which an agent firing a
- * dozen commands pays over and over. Connections are therefore keyed by `serverId` and
- * kept until they go idle, drop, or the extension shuts down.
+ * Connections are not owned here any more: they live in {@link SshConnectionHub}, keyed by
+ * `serverId + configuration fingerprint`, so an agent SFTP session and an agent command on
+ * the same server share one TCP/KEX/auth handshake. The hub caps the open channels at
+ * `MAX_CONCURRENT_CHANNELS` and queues the excess in FIFO order, because a server whose
+ * `MaxSessions` is exhausted rejects that one `exec` — an error the caller cannot safely
+ * retry for a non-idempotent command. A connection that has gone half-dead (NAT entry
+ * expired, socket silently dropped) is retried once on a fresh connection, but only before
+ * its `execStream` exists: after that point the command may already have run.
  *
- * Concurrent commands on one server share the connection and open a channel each, which
- * is what SSH multiplexing is for; queueing them behind a single channel would serialize
- * an agent that legitimately fans out. A server whose `MaxSessions` is exhausted fails
- * that one `exec` rather than the whole connection.
+ * Reusing the `Client` behind an open terminal session would save one more connection, but
+ * it would put the agent's commands at the mercy of the user closing that panel, so the
+ * interactive `SshSession` deliberately stays outside the hub.
  *
- * Reusing the `Client` behind an open terminal session would save one more connection,
- * but it would put the agent's commands at the mercy of the user closing that panel, so
- * the agent keeps its own.
+ * A hub may be injected (the plugin creates one shared with `SftpAgentService`). When it is
+ * omitted this executor creates and owns its own; `dispose()` only closes a hub it owns.
  */
 export class RemoteCommandExecutor {
-  private readonly pool = new Map<string, PooledConnection>();
+  private readonly hub: SshConnectionHub;
+  private readonly ownsHub: boolean;
   private disposed = false;
 
   constructor(
     private readonly configManager: ConfigManager,
-    private readonly hostKeyVerifier: HostKeyVerifier
-  ) {}
+    private readonly hostKeyVerifier: HostKeyVerifier,
+    hub?: SshConnectionHub
+  ) {
+    this.hub = hub ?? new SshConnectionHub(configManager, hostKeyVerifier);
+    this.ownsHub = hub === undefined;
+  }
 
   async execute(server: ServerConfig, request: RemoteCommandRequest): Promise<RemoteCommandResult> {
     const command = request.command.trim();
@@ -142,8 +126,13 @@ export class RemoteCommandExecutor {
       // decoder that is never read is just an object to keep alive.
       const decodeOut = request.onOutput ? new StringDecoder('utf8') : undefined;
       const decodeErr = request.onOutput ? new StringDecoder('utf8') : undefined;
-      let lease: ConnectionLease | undefined;
+      let lease: SshClientLease | undefined;
+      let releaseChannel: (() => void) | undefined;
       let abortListener: (() => void) | undefined;
+      let retriedReusedConnection = false;
+      // Queueing for a channel must end the instant this command times out or is aborted;
+      // aborting this private signal removes the FIFO entry without touching the pool.
+      const channelQueue = new AbortController();
       // Armed before acquisition so the caller's timeout still covers a connection that
       // never comes up, not just a command that never returns.
       const timeout =
@@ -151,13 +140,43 @@ export class RemoteCommandExecutor {
           ? undefined
           : setTimeout(() => {
               timedOut = true;
+              channelQueue.abort();
               stream?.close();
               finish(null);
             }, timeoutMs);
 
-      const onConnectionLost = (error?: Error): void => {
-        rejectOnce(error ?? new Error('SSH connection closed before the command finished.'));
+      const detachClient = (): void => {
+        if (!lease) {
+          return;
+        }
+        lease.client.off('error', onConnectionLost);
+        lease.client.off('close', onConnectionLost);
       };
+
+      const releaseChannelSlot = (): void => {
+        if (!releaseChannel) {
+          return;
+        }
+        const release = releaseChannel;
+        releaseChannel = undefined;
+        release();
+      };
+
+      const releaseLease = (): void => {
+        if (!lease) {
+          return;
+        }
+        const held = lease;
+        lease = undefined;
+        held.release();
+      };
+
+      const onConnectionLost = (error?: unknown): void => {
+        failBeforeStream(
+          error instanceof Error ? error : new Error('SSH connection closed before the command finished.')
+        );
+      };
+
       const detach = (): void => {
         if (timeout !== undefined) {
           clearTimeout(timeout);
@@ -165,12 +184,9 @@ export class RemoteCommandExecutor {
         if (abortListener && request.signal) {
           request.signal.removeEventListener('abort', abortListener);
         }
-        if (!lease) {
-          return;
-        }
-        lease.client.off('error', onConnectionLost);
-        lease.client.off('close', onConnectionLost);
-        lease.release();
+        detachClient();
+        releaseChannelSlot();
+        releaseLease();
       };
 
       if (request.signal) {
@@ -180,6 +196,7 @@ export class RemoteCommandExecutor {
           return;
         }
         abortListener = () => {
+          channelQueue.abort();
           stream?.close();
           rejectOnce(new Error('Remote command was aborted.'));
         };
@@ -236,138 +253,145 @@ export class RemoteCommandExecutor {
         reject(error);
       }
 
-      void this.acquire(server).then((acquired) => {
-        if (settled) {
-          // Timed out while connecting; hand the connection straight back.
-          acquired.release();
+      /**
+       * Only a lease that reused an existing connection is retried, and only while no
+       * `execStream` exists: opening the stream is the line after which the remote command
+       * may already have run, so retrying would execute a non-idempotent command twice.
+       */
+      const canRetryReusedConnection = (): boolean =>
+        !settled &&
+        !timedOut &&
+        !request.signal?.aborted &&
+        stream === undefined &&
+        lease?.reused === true &&
+        !retriedReusedConnection;
+
+      const retryAfterPreStreamFailure = (): void => {
+        retriedReusedConnection = true;
+        detachClient();
+        releaseChannelSlot();
+        const failed = lease;
+        lease = undefined;
+        if (failed) {
+          // Evict before acquiring so the retry cannot pick up the same half-dead client.
+          failed.evict();
+          failed.release();
+        }
+        attempt();
+      };
+
+      const failBeforeStream = (error: Error): void => {
+        if (stream === undefined && !isChannelLimitError(error) && canRetryReusedConnection()) {
+          retryAfterPreStreamFailure();
           return;
         }
-        lease = acquired;
-        acquired.client.once('error', onConnectionLost);
-        acquired.client.once('close', onConnectionLost);
-        acquired.client.exec(execCommand, (error, execStream) => {
-          if (error) {
-            rejectOnce(error);
-            return;
-          }
+        rejectOnce(error);
+      };
 
-          stream = execStream;
-          execStream.on('data', (data: Buffer) => {
-            stdout.append(data);
-            const text = decodeOut?.write(data);
-            if (text) request.onOutput?.({ channel: 'stdout', text });
-          });
-          execStream.stderr.on('data', (data: Buffer) => {
-            stderr.append(data);
-            const text = decodeErr?.write(data);
-            if (text) request.onOutput?.({ channel: 'stderr', text });
-          });
-          execStream.once('close', (code: number | null, signalName?: string) => {
-            // Whatever the streaming decoder still holds is the tail of the last chunk —
-            // a partial character cannot be, since the stream is done, but a whole
-            // character can still be buffered from an incomplete sequence.
-            const restOut = decodeOut?.end();
-            if (restOut) request.onOutput?.({ channel: 'stdout', text: restOut });
-            const restErr = decodeErr?.end();
-            if (restErr) request.onOutput?.({ channel: 'stderr', text: restErr });
-            finish(code, signalName);
-          });
-        });
-      }, rejectOnce);
+      const attempt = (): void => {
+        void this.acquire(server)
+          .then(async (acquired) => {
+            if (settled) {
+              // Timed out while connecting; hand the connection straight back.
+              acquired.release();
+              return;
+            }
+            lease = acquired;
+            acquired.client.once('error', onConnectionLost);
+            acquired.client.once('close', onConnectionLost);
+
+            let release: () => void;
+            try {
+              release = await acquired.acquireChannel(channelQueue.signal);
+            } catch (error) {
+              // A stale attempt (the connection died, a retry is already running) must not
+              // reject the command from under the retry that replaced it.
+              if (settled || lease !== acquired) {
+                return;
+              }
+              failBeforeStream(toError(error));
+              return;
+            }
+            if (settled || lease !== acquired) {
+              release();
+              return;
+            }
+            releaseChannel = release;
+
+            try {
+              acquired.client.exec(execCommand, (error, execStream) => {
+                if (settled || lease !== acquired) {
+                  try {
+                    execStream?.close();
+                  } catch {}
+                  return;
+                }
+                if (error) {
+                  failBeforeStream(toError(error));
+                  return;
+                }
+
+                stream = execStream;
+                execStream.on('data', (data: Buffer) => {
+                  stdout.append(data);
+                  const text = decodeOut?.write(data);
+                  if (text) request.onOutput?.({ channel: 'stdout', text });
+                });
+                execStream.stderr.on('data', (data: Buffer) => {
+                  stderr.append(data);
+                  const text = decodeErr?.write(data);
+                  if (text) request.onOutput?.({ channel: 'stderr', text });
+                });
+                execStream.once('close', (code: number | null, signalName?: string) => {
+                  // Whatever the streaming decoder still holds is the tail of the last chunk —
+                  // a partial character cannot be, since the stream is done, but a whole
+                  // character can still be buffered from an incomplete sequence.
+                  const restOut = decodeOut?.end();
+                  if (restOut) request.onOutput?.({ channel: 'stdout', text: restOut });
+                  const restErr = decodeErr?.end();
+                  if (restErr) request.onOutput?.({ channel: 'stderr', text: restErr });
+                  finish(code, signalName);
+                });
+              });
+            } catch (error) {
+              // ssh2 normally reports through the callback, but a disconnected client can throw
+              // synchronously. Treat it as the same pre-stream failure so a reused socket still
+              // gets its one safe retry.
+              failBeforeStream(toError(error));
+            }
+          })
+          .catch(rejectOnce);
+      };
+
+      attempt();
     });
   }
 
-  /** Closes every pooled connection. Must run on extension deactivate. */
+  /** Closes the owned hub (and every connection it holds). Must run on extension deactivate. */
   dispose(): void {
-    this.disposed = true;
-    for (const [serverId, connection] of [...this.pool]) {
-      this.evict(serverId, connection);
+    if (this.disposed) {
+      return;
     }
-    this.pool.clear();
+    this.disposed = true;
+    // An injected hub belongs to the composition, which disposes it once every consumer
+    // (this executor and SftpAgentService) has stopped using it. Disposing it here would
+    // cut the SFTP sessions off from under their owner.
+    if (this.ownsHub) {
+      this.hub.dispose();
+    }
   }
 
-  private async acquire(server: ServerConfig): Promise<ConnectionLease> {
+  private async acquire(server: ServerConfig): Promise<SshClientLease> {
     if (this.disposed) {
       throw new Error('The remote command executor has been disposed.');
     }
-
-    let connection = this.pool.get(server.id);
-    if (!connection || connection.closed) {
-      connection = this.open(server);
-      this.pool.set(server.id, connection);
-    }
-
-    connection.inFlight += 1;
-    if (connection.idleTimer) {
-      clearTimeout(connection.idleTimer);
-      connection.idleTimer = undefined;
-    }
-
-    const held = connection;
-    try {
-      return {
-        client: await held.ready,
-        release: () => this.release(server.id, held)
-      };
-    } catch (error) {
-      this.release(server.id, held);
-      throw error;
-    }
-  }
-
-  private open(server: ServerConfig): PooledConnection {
-    const connection = new PooledConnection(async (self) => {
-      // Pooling reuses an already-verified socket; every connection it opens still goes
-      // through buildSshConnectionHandle, so host key verification is never skipped.
-      const handle = await buildSshConnectionHandle(server, this.configManager, this.hostKeyVerifier);
-      self.handle = handle;
-      const client = new (await getSsh2()).Client();
-      // Each in-flight command attaches its own error/close listeners, so the default
-      // ceiling of 10 would warn once a handful of channels run at once.
-      client.setMaxListeners(64);
-      self.client = client;
-      // A dropped connection must leave the pool, or the next command is handed a dead
-      // client and fails for a reason that has nothing to do with the command.
-      const drop = (): void => this.evict(server.id, self);
-      client.on('error', drop);
-      client.on('close', drop);
-      client.on('end', drop);
-      await new Promise<void>((resolve, reject) => {
-        client.once('ready', resolve);
-        client.once('error', reject);
-        attachKeyboardInteractive(client, undefined, reject);
-        client.connect(handle.config);
-      });
-      return client;
+    // Background handshakes converge on a 10 s deadline and two unanswered keepalives;
+    // the hub applies those defaults but accepts them explicitly here so the policy stays
+    // visible in the executor's own tests.
+    return await this.hub.acquire(server, {
+      readyTimeout: BACKGROUND_READY_TIMEOUT_MS,
+      keepaliveCountMax: BACKGROUND_KEEPALIVE_COUNT_MAX
     });
-    connection.ready.catch(() => this.evict(server.id, connection));
-
-    return connection;
-  }
-
-  private release(serverId: string, connection: PooledConnection): void {
-    connection.inFlight = Math.max(0, connection.inFlight - 1);
-    if (connection.inFlight > 0 || connection.closed || connection.idleTimer) {
-      return;
-    }
-    connection.idleTimer = setTimeout(() => this.evict(serverId, connection), IDLE_CONNECTION_TTL_MS);
-    connection.idleTimer.unref?.();
-  }
-
-  private evict(serverId: string, connection: PooledConnection): void {
-    if (connection.closed) {
-      return;
-    }
-    connection.closed = true;
-    if (connection.idleTimer) {
-      clearTimeout(connection.idleTimer);
-      connection.idleTimer = undefined;
-    }
-    if (this.pool.get(serverId) === connection) {
-      this.pool.delete(serverId);
-    }
-    connection.client?.end();
-    connection.handle?.dispose();
   }
 }
 
@@ -398,6 +422,24 @@ export class RemoteCommandTimeoutError extends Error {
     this.stdout = stdout;
     this.stderr = stderr;
   }
+}
+
+/** ssh2 callbacks type errors as `Error`, but a structurally-typed fake may pass anything. */
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+/**
+ * Channel-level rejections on a healthy shared SSH client (for instance OpenSSH `MaxSessions`
+ * returning `Channel open failure`) must not evict the shared client and kill sibling
+ * commands or SFTP transfers riding the same connection.
+ */
+function isChannelLimitError(error: Error): boolean {
+  const reason = (error as { reason?: unknown }).reason;
+  if (reason === 'ADMINISTRATIVELY_PROHIBITED' || reason === 'RESOURCE_SHORTAGE') {
+    return true;
+  }
+  return /(?:channel open failure|administratively prohibited|resource shortage)/i.test(error.message);
 }
 
 function clampPositiveInteger(value: number | undefined, fallback: number, max: number): number {

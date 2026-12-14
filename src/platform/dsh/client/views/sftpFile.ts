@@ -39,8 +39,10 @@ import {
   text,
   type SftpFilePaneState,
   type SftpFileTextView,
+  type SftpSaveState,
   type Translate
 } from '../models';
+import { primaryModifierLabel } from '../../../../../webview/terminal/platform';
 import {
   h,
   navPanelId,
@@ -57,6 +59,10 @@ export interface SftpFileViewProps {
   visible: boolean;
   mode: PanelMode;
   onMode(mode: PanelMode): void;
+  /** Hide the 终端/文件 segmented nav when hosted as a standalone centre workbench tab. */
+  hideNav?: boolean;
+  /** Optional server chip shown in standalone file tabs. */
+  serverLabel?: string;
   pane: SftpFilePaneState;
   /** The editor's buffer changed. */
   onDraft(value: string): void;
@@ -72,6 +78,12 @@ export interface SftpFileViewProps {
   onClose(): void;
   /** Save this file to the local machine as it is on the server. */
   onDownload(): void;
+  /** True while the download RPC is in flight; the button is disabled and says so. */
+  downloading?: boolean;
+  /** Optional download progress percentage (0-100) while downloading. */
+  downloadPercent?: number;
+  /** A download that failed, shown as a banner rather than swallowed. */
+  downloadFailure?: { code: string; message: string } | null;
   /**
    * The tree column for the wide two-pane layout (U3). The body builds it from `SftpTree`,
    * so the pane reuses the exact tree the 文件 page renders — expansion, focus memory and
@@ -132,11 +144,20 @@ function onEditorKeyDown(
   event: {
     key: string;
     shiftKey?: boolean;
+    ctrlKey?: boolean;
+    metaKey?: boolean;
     currentTarget: HTMLTextAreaElement;
     preventDefault(): void;
   },
   props: SftpFileViewProps
 ): void {
+  if ((event.metaKey === true || event.ctrlKey === true) && (event.key === 's' || event.key === 'S')) {
+    event.preventDefault();
+    if (props.pane.kind === 'ready' && props.pane.save.kind !== 'pending' && !props.pane.file.truncated) {
+      props.onSave(false);
+    }
+    return;
+  }
   if (event.key !== 'Tab' || event.shiftKey === true) return;
   event.preventDefault();
   const target = event.currentTarget;
@@ -154,7 +175,13 @@ function onEditorKeyDown(
 }
 
 /** The status line: what is knowable about this buffer, and nothing invented. */
-function renderFileStatus(t: Translate, file: SftpFileTextView, draft: string, dirty: boolean): El {
+function renderFileStatus(
+  t: Translate,
+  file: SftpFileTextView,
+  draft: string,
+  dirty: boolean,
+  save: SftpSaveState
+): El {
   const count = lineCount(draft);
   const nodes: El[] = [
     h(
@@ -182,12 +209,29 @@ function renderFileStatus(t: Translate, file: SftpFileTextView, draft: string, d
       ? h('span', { key: 'dirty', className: 'att-chip', 'data-at-terminal-sftp-file': 'dirty' }, t('sftp.fileDirty'))
       : h('span', { key: 'clean', className: 'att-chip', 'data-at-terminal-sftp-file': 'clean' }, t('sftp.fileClean'))
   ];
+  // The save result belongs on the status bar, not in a line above it: a success row inserted
+  // between the editor and this bar changed the editor's height for a message that is a fact.
+  if (save.kind === 'saved') {
+    nodes.push(
+      h(
+        'span',
+        { key: 'saved', className: 'att-statusbar-note', role: 'status', 'data-at-terminal-sftp-file': 'saved' },
+        t('sftp.fileSaved', { size: sftpFileSize({ size: save.size }) })
+      )
+    );
+  }
   return h('div', { className: 'att-statusbar' }, nodes);
 }
 
 /** The truncated / conflict banners, split out so the main render stays readable. */
 function renderNotices(t: Translate, props: SftpFileViewProps, file: SftpFileTextView): El[] {
   const nodes: El[] = [];
+
+  if (props.downloadFailure !== undefined && props.downloadFailure !== null) {
+    nodes.push(
+      h('div', { key: 'download-failed', 'data-at-terminal-sftp-download': 'failed' }, renderFailure(t, props.downloadFailure))
+    );
+  }
 
   if (file.truncated) {
     // Said in both modes, because the two consequences differ: in 查看 the tail is simply
@@ -262,7 +306,10 @@ function renderToolbar(t: Translate, props: SftpFileViewProps, showNav = true): 
     // In the split layout the nav is hoisted to a page-wide header above the tree|file row
     // (see renderSftpFileView) so the 终端/文件 switch does not jump into the file pane's
     // toolbar and read as if it belonged to the file. The single-column layout keeps it here.
-    showNav ? renderNav(t, props.mode, props.onMode, 'sftp') : null,
+    showNav && props.hideNav !== true ? renderNav(t, props.mode, props.onMode, 'sftp') : null,
+    props.serverLabel !== undefined && props.serverLabel !== ''
+      ? h('span', { className: 'att-chip' }, props.serverLabel)
+      : null,
     h('div', { className: 'att-spacer' }),
     // The file being looked at, as a path. Named here rather than only in a title attribute:
     // a `<textarea>` in a narrow column pushes everything else out of sight, and "which file
@@ -286,7 +333,7 @@ function renderToolbar(t: Translate, props: SftpFileViewProps, showNav = true): 
              * nothing visible either. Name the actual cause here, per state.
              */
             title: canSave
-              ? ''
+              ? t('sftp.fileSaveHint', { mod: primaryModifierLabel() })
               : pane.kind !== 'ready'
                 ? t('sftp.fileNotReady')
                 : pane.save.kind === 'pending'
@@ -332,11 +379,15 @@ function renderToolbar(t: Translate, props: SftpFileViewProps, showNav = true): 
         key: 'download',
         type: 'button',
         className: 'att-btn',
-        disabled: ready && pane.save.kind === 'pending',
+        disabled: (ready && pane.save.kind === 'pending') || props.downloading === true,
         onClick: props.onDownload,
         'data-at-terminal-action': 'sftp-file-download'
       },
-      t('sftp.download')
+      props.downloading === true
+        ? (typeof props.downloadPercent === 'number' && props.downloadPercent > 0
+            ? `${t('sftp.downloading')} ${props.downloadPercent}%`
+            : t('sftp.downloading'))
+        : t('sftp.download')
     ),
     h(
       'button',
@@ -347,7 +398,7 @@ function renderToolbar(t: Translate, props: SftpFileViewProps, showNav = true): 
         onClick: props.onClose,
         'data-at-terminal-action': 'sftp-file-close'
       },
-      t('sftp.fileBack')
+      props.hideNav === true ? t('sftp.fileCloseTab') : t('sftp.fileBack')
     )
   );
 }
@@ -358,6 +409,9 @@ function renderBody(t: Translate, props: SftpFileViewProps): El[] {
   if (pane.kind === 'pending') return [renderPending(t, 'sftp.filePending')];
   if (pane.kind === 'failed') {
     return [
+      ...(props.downloadFailure !== undefined && props.downloadFailure !== null
+        ? [h('div', { key: 'download-failed', 'data-at-terminal-sftp-download': 'failed' }, renderFailure(t, props.downloadFailure))]
+        : []),
       h('div', { key: 'failed' }, renderFailure(t, pane)),
       h(
         'div',
@@ -369,7 +423,14 @@ function renderBody(t: Translate, props: SftpFileViewProps): El[] {
         ),
         h(
           'button',
-          { key: 'download', type: 'button', className: 'att-btn', onClick: props.onDownload, 'data-at-terminal-action': 'sftp-file-download-fallback' },
+          {
+            key: 'download',
+            type: 'button',
+            className: 'att-btn',
+            disabled: props.downloading === true,
+            onClick: props.onDownload,
+            'data-at-terminal-action': 'sftp-file-download-fallback'
+          },
           // Offered unconditionally, and it is the useful escape from two of the failures
           // this pane has: a file too large to show, and a binary one. Both are files the
           // user still wants.
@@ -409,6 +470,8 @@ function renderBody(t: Translate, props: SftpFileViewProps): El[] {
         onKeyDown: (event: {
           key: string;
           shiftKey?: boolean;
+          ctrlKey?: boolean;
+          metaKey?: boolean;
           currentTarget: HTMLTextAreaElement;
           preventDefault(): void;
         }) => onEditorKeyDown(event, props),
@@ -433,17 +496,7 @@ function renderBody(t: Translate, props: SftpFileViewProps): El[] {
     );
   }
 
-  if (pane.save.kind === 'saved') {
-    nodes.push(
-      h(
-        'div',
-        { key: 'saved', className: 'att-line', role: 'status', 'data-at-terminal-sftp-file': 'saved' },
-        t('sftp.fileSaved', { size: sftpFileSize({ size: pane.save.size }) })
-      )
-    );
-  }
-
-  nodes.push(renderFileStatus(t, pane.file, pane.draft, pane.dirty));
+  nodes.push(renderFileStatus(t, pane.file, pane.draft, pane.dirty, pane.save));
   return nodes;
 }
 

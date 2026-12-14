@@ -27,7 +27,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -36,8 +36,17 @@ import z from '@deepseek-ai/schemastery'
 
 import { broadcastMonitorEvent, getChannelPresence, registerChannel } from './channel.js'
 import { createCommands, registerCommands } from './commands.js'
-import { classify, createGuard, createPreExecute } from './policy.js'
-import { SERVER_TOOL_NAMES, TRUST_VARIABLE, promptSection, recordSectionRegistration, trustFact } from './prompt.js'
+import { TOOL_POLICY, classify, createGuard, createPreExecute } from './policy.js'
+import {
+  ACTIVE_TARGET_VARIABLE,
+  SERVER_TOOL_NAMES,
+  TRUST_VARIABLE,
+  activeTargetFact,
+  promptSection,
+  recordSectionRegistration,
+  trustFact,
+  updateActiveTargetFact
+} from './prompt.js'
 import { RUNTIME_SKILLS, recordSkillStatus, registerRuntimeSkills, verifyRegisteredSkills } from './skills.js'
 import { createConfigSchema, readSettings } from './settings.js'
 import { loadDialogMessages, resolveDialogLanguage, systemLanguageTag } from './locale.js'
@@ -77,6 +86,32 @@ function storageDir() {
 
 /** `tools` must be ready before `apply` runs, so registration cannot race. */
 export const inject = ['tools']
+
+/**
+ * Ensure the dedicated AT Ops workspace exists.
+ *
+ * The workspace registry owns durable project records; its `create` is idempotent for an
+ * existing directory, so plugin activation on every boot safely reuses the same record. The
+ * directory lives under this plugin's own data dir, which keeps the record out of the user's
+ * source projects. A profile without the workspace registry keeps working; only this
+ * convenience is skipped.
+ */
+function ensureOpsWorkspace(ctx) {
+  ctx.inject(['workspaceRegistry'], (scoped) => {
+    const registry = scoped.workspaceRegistry
+    if (registry === undefined || typeof registry.create !== 'function') return
+    const directory = join(storageDir(), 'at-ops')
+    try {
+      mkdirSync(directory, { recursive: true })
+    } catch (error) {
+      scoped.logger?.warn?.('at-terminal: could not create ops workspace directory: %s', error?.message ?? String(error))
+      return
+    }
+    void Promise.resolve(registry.create(directory, 'at运维')).catch((error) => {
+      scoped.logger?.warn?.('at-terminal: could not create ops workspace: %s', error?.message ?? String(error))
+    })
+  })
+}
 
 /** Editable configuration, read and written through the dsh settings panel. */
 export const Config = createConfigSchema(z)
@@ -180,9 +215,11 @@ function auditEntryFrom(exec, result) {
  *   patch layer, resolved against `Config` into per-field volatile accessors.
  */
 export function apply(ctx, config = {}) {
+  ensureOpsWorkspace(ctx)
   const callContextStorage = new AsyncLocalStorage()
   let currentCallContextFallback = undefined
   let agentService = undefined
+  let cancelAgentWarmup = undefined
   let agentError = undefined
   let auditLog = undefined
 
@@ -212,16 +249,10 @@ export function apply(ctx, config = {}) {
     const off = ctx.on(
       'tools/pre-execute',
       createPreExecute({
-        authorize: async (input) => {
-          const { server, authorization } = await resolveAgentService().authorizeCommand(input)
-          return {
-            serverLabel: server.label,
-            host: server.host,
-            autoApprove: authorization.autoApprove,
-            destructive: authorization.destructive,
-            riskSummaries: authorization.riskSummaries
-          }
-        },
+        // The whole verdict is returned, not just the approval copy: `runRemoteCommand`
+        // reuses it on the same `exec` object (PERF-04), which is what removes the second
+        // `resolveTarget()` + tree-sitter evaluation per command.
+        authorize: async (input) => resolveAgentService().authorizeCommand(input),
         formatApprovalCopy: buildCommandApprovalCopy
       })
     )
@@ -275,8 +306,36 @@ export function apply(ctx, config = {}) {
   let knownServerCount
   const serverToolNames = new Set(SERVER_TOOL_NAMES)
   const jobToolControlNames = new Set(['at_terminal_job_output', 'at_terminal_job_kill'])
-  /** The job pair the current step can see; feeds the background-result wording. */
-  let resolvedJobToolNames = { output: 'job_output', kill: 'job_kill' }
+  /** Per-agent job pair and bounded per-job snapshot so mixed-preset sessions stay isolated. */
+  const DEFAULT_JOB_TOOL_NAMES = Object.freeze({ output: 'job_output', kill: 'job_kill' })
+  const jobToolNamesByAgentId = new Map()
+  const jobToolNamesByJobId = new Map()
+  let lastKnownJobToolNames = DEFAULT_JOB_TOOL_NAMES
+  const PROMPT_PROBE_TOOL_NAMES = Object.freeze([...Object.keys(TOOL_POLICY), 'job_output', 'job_kill'])
+
+  const recordJobToolNamesForJob = (jobId, agentId) => {
+    if (typeof jobId !== 'string' || jobId === '') return
+    const pair =
+      typeof agentId === 'string' && jobToolNamesByAgentId.has(agentId)
+        ? jobToolNamesByAgentId.get(agentId)
+        : lastKnownJobToolNames
+    if (jobToolNamesByJobId.size >= 256) {
+      const oldest = jobToolNamesByJobId.keys().next().value
+      if (oldest !== undefined) jobToolNamesByJobId.delete(oldest)
+    }
+    jobToolNamesByJobId.set(jobId, pair)
+  }
+
+  const resolveJobToolNames = (jobId) => {
+    if (typeof jobId === 'string' && jobToolNamesByJobId.has(jobId)) {
+      return jobToolNamesByJobId.get(jobId)
+    }
+    const agentId = currentCallContextFallback?.agent?.id ?? callContextStorage.getStore()?.agent?.id
+    if (typeof agentId === 'string' && jobToolNamesByAgentId.has(agentId)) {
+      return jobToolNamesByAgentId.get(agentId)
+    }
+    return lastKnownJobToolNames
+  }
 
   const resolveJobs = () => {
     try {
@@ -289,6 +348,9 @@ export function apply(ctx, config = {}) {
   /** Resolve one tool through the host registry, or `undefined` when it cannot answer. */
   const visibleTool = (name, { scope, toolSet } = {}) => {
     try {
+      if (typeof ctx.tools?.registered === 'function') {
+        return ctx.tools.registered(name, scope)
+      }
       if (typeof ctx.tools?.get !== 'function') return undefined
       return ctx.tools.get(name, scope, toolSet)
     } catch {
@@ -310,9 +372,11 @@ export function apply(ctx, config = {}) {
       const hostToolsVisible =
         visibleTool('job_output', { scope: agent }) !== undefined &&
         visibleTool('job_kill', { scope: agent }) !== undefined
-      resolvedJobToolNames = hostToolsVisible
+      const pair = hostToolsVisible
         ? { output: 'job_output', kill: 'job_kill' }
         : { output: 'at_terminal_job_output', kill: 'at_terminal_job_kill' }
+      lastKnownJobToolNames = pair
+      if (typeof agent?.id === 'string') jobToolNamesByAgentId.set(agent.id, pair)
       return !hostToolsVisible
     } catch {
       // A throwing condition fails the whole step as TOOL_ACTIVATION_FAILED; visibility is
@@ -362,6 +426,164 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  /**
+   * DSH 0.3.0 removed `register(tool, { when })` in favour of per-Agent tool
+   * restrictions. Keep the legacy second argument for older hosts — extra arguments are
+   * ignored by 0.3+ — and mirror the same visibility rules onto every live Agent through
+   * `agent.ctx.tools.restrict()`. The masks are owned by Agent-scoped effects, so they
+   * disappear with the plugin or the Agent, and they are rebuilt when server/job/setting
+   * state changes.
+   */
+  const visibilityMasks = new Map()
+  let visibilityAgents
+  let refreshToolVisibility = () => {}
+  let visibilityBusy = false
+
+  let visibilityUnloading = false
+
+  const hiddenToolNamesFor = (agent) => {
+    const hidden = []
+    if (knownServerCount === 0) hidden.push(...serverToolNames)
+    if (readEnableApplyPatch() !== true || knownServerCount === 0) {
+      hidden.push('at_terminal_sftp_apply_patch')
+    }
+    if (resolveJobs() === undefined) {
+      hidden.push('at_terminal_job_output', 'at_terminal_job_kill')
+    } else {
+      const hostToolsVisible =
+        visibleTool('job_output', { scope: agent }) !== undefined &&
+        visibleTool('job_kill', { scope: agent }) !== undefined
+      const pair = hostToolsVisible
+        ? { output: 'job_output', kill: 'job_kill' }
+        : { output: 'at_terminal_job_output', kill: 'at_terminal_job_kill' }
+      lastKnownJobToolNames = pair
+      if (typeof agent?.id === 'string') jobToolNamesByAgentId.set(agent.id, pair)
+      if (hostToolsVisible) hidden.push('at_terminal_job_output', 'at_terminal_job_kill')
+    }
+    return [...new Set(hidden)]
+  }
+
+  const applyVisibilityMaskUnlocked = (agent) => {
+    if (agent === undefined || agent === null || typeof agent !== 'object') return
+    const id = agent.id
+    const tools = agent.ctx?.tools
+    if (typeof id !== 'string' || tools === undefined || typeof tools.restrict !== 'function') return
+
+    const previous = visibilityMasks.get(id)
+    visibilityMasks.delete(id)
+    try {
+      previous?.()
+    } catch (error) {
+      ctx.logger?.warn?.('at-terminal: could not release tool visibility mask: %s', error?.message ?? String(error))
+    }
+
+    let hidden
+    try {
+      hidden = hiddenToolNamesFor(agent)
+    } catch (error) {
+      ctx.logger?.warn?.('at-terminal: could not compute tool visibility: %s', error?.message ?? String(error))
+      return
+    }
+    if (hidden.length === 0) return
+
+    try {
+      const dispose = tools.restrict({ deny: hidden })
+      if (typeof dispose === 'function') visibilityMasks.set(id, dispose)
+    } catch (error) {
+      ctx.logger?.warn?.('at-terminal: could not apply tool visibility mask: %s', error?.message ?? String(error))
+    }
+  }
+
+  const applyVisibilityMask = (agent) => {
+    // `tools.restrict()` emits `tools/change` synchronously, and that listener refreshes
+    // every Agent. Re-entering here would dispose and recreate the same mask forever.
+    if (visibilityBusy) return
+    visibilityBusy = true
+    try {
+      applyVisibilityMaskUnlocked(agent)
+    } finally {
+      visibilityBusy = false
+    }
+  }
+
+  refreshToolVisibility = () => {
+    if (visibilityBusy || visibilityUnloading) return
+    try {
+      const agents = visibilityAgents?.list?.() ?? []
+      for (const agent of agents) applyVisibilityMask(agent)
+    } catch {
+      // Visibility is an optimisation; a registry that cannot answer must not take the
+      // plugin or the turn down.
+    }
+  }
+
+  if (typeof ctx.tools?.restrict === 'function') {
+    ctx.effect(
+      () => () => {
+        visibilityAgents = undefined
+        visibilityUnloading = true
+        visibilityBusy = true
+        try {
+          for (const dispose of visibilityMasks.values()) {
+            try {
+              dispose()
+            } catch (error) {
+              ctx.logger?.warn?.('at-terminal: could not release tool visibility mask: %s', error?.message ?? String(error))
+            }
+          }
+        } finally {
+          visibilityMasks.clear()
+          jobToolNamesByAgentId.clear()
+          visibilityBusy = false
+        }
+      },
+      'at-terminal: tool visibility masks'
+    )
+    ctx.on(
+      'agent/created',
+      ({ agent }) => {
+        applyVisibilityMask(agent)
+        return undefined
+      },
+      { global: true }
+    )
+    ctx.on(
+      'agent/disposed',
+      ({ agent }) => {
+        if (agent === undefined) return
+        jobToolNamesByAgentId.delete(agent.id)
+        const dispose = visibilityMasks.get(agent.id)
+        visibilityMasks.delete(agent.id)
+        const prevBusy = visibilityBusy
+        visibilityBusy = true
+        try {
+          dispose?.()
+        } catch (error) {
+          ctx.logger?.warn?.('at-terminal: could not release tool visibility mask: %s', error?.message ?? String(error))
+        } finally {
+          visibilityBusy = prevBusy
+        }
+      },
+      { global: true }
+    )
+    ctx.on('tools/change', refreshToolVisibility, { global: true })
+    ctx.on('settings/document-updated', refreshToolVisibility, { global: true })
+    ctx.on('loader/volatile-update', refreshToolVisibility)
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['agents'], (scoped) => {
+        visibilityAgents = scoped.agents
+        scoped.effect(
+          () => () => {
+            if (visibilityAgents === scoped.agents) visibilityAgents = undefined
+          },
+          'at-terminal: visibility agents'
+        )
+        refreshToolVisibility()
+      })
+    }
+    refreshToolVisibility()
+  }
+
   ctx.effect(() => {
     const disposers = createTools({
       version: pkg.version,
@@ -383,10 +605,12 @@ export function apply(ctx, config = {}) {
       // tool to foreground with a stated reason instead of failing it.
       resolveJobs,
       // The current step's job-tool pair, for `run_remote_command`'s background render.
-      resolveJobToolNames: () => resolvedJobToolNames,
+      resolveJobToolNames,
+      onJobStarted: recordJobToolNamesForJob,
       // One successful server read is the only moment the count cache changes.
       onServersListed: (servers) => {
         knownServerCount = Array.isArray(servers) ? servers.length : 0
+        refreshToolVisibility()
       },
       runWithCallContext: (callCtx, fn) => callContextStorage.run(callCtx, fn),
       setCurrentCallContext: (callCtx) => {
@@ -401,9 +625,14 @@ export function apply(ctx, config = {}) {
             : jobToolControlNames.has(definition.name)
               ? jobToolsWhen
               : undefined
-      return ctx.tools.register(definition, when === undefined ? undefined : { when })
+      // These tools reach their remote host through the plugin's own ssh2 layer, so they
+      // are independent of the DSH execution host. Declaring that keeps a PTC program
+      // running under a remote execution host from rejecting them as HOST_UNSUPPORTED.
+      const registered = definition.host === undefined ? { ...definition, host: 'independent' } : definition
+      return ctx.tools.register(registered, when === undefined ? undefined : { when })
     })
     return () => {
+      visibilityUnloading = true
       for (const dispose of disposers) dispose?.()
     }
   })
@@ -472,7 +701,36 @@ export function apply(ctx, config = {}) {
     scoped.effect(() => {
       const disposers = [
         prompt.variable(TRUST_VARIABLE, () => trustFact()),
-        prompt.section(promptSection({ order }))
+        prompt.variable(ACTIVE_TARGET_VARIABLE, () => activeTargetFact()),
+        prompt.section(
+          promptSection({
+            order,
+            // DSH 0.3's prompt assembly no longer carries a `toolSet`; read the same
+            // per-Agent registry restrictions the model sees, and fail open when the
+            // registry cannot answer.
+            visibleTools: (scope) => {
+              try {
+                const names = new Set()
+                if (typeof ctx.tools?.registered === 'function') {
+                  for (const name of PROMPT_PROBE_TOOL_NAMES) {
+                    if (ctx.tools.registered(name, scope) !== undefined) names.add(name)
+                  }
+                }
+                if (typeof ctx.tools?.getAll === 'function') {
+                  for (const definition of ctx.tools.getAll(scope)) {
+                    if (typeof definition?.name === 'string') names.add(definition.name)
+                  }
+                }
+                if (typeof ctx.tools?.registered !== 'function' && typeof ctx.tools?.getAll !== 'function') {
+                  return undefined
+                }
+                return [...names]
+              } catch {
+                return undefined
+              }
+            }
+          })
+        )
       ]
       recordSectionRegistration(`registered (order ${order})`)
       return () => {
@@ -504,7 +762,8 @@ export function apply(ctx, config = {}) {
       // Read back what the catalog actually offers: `register()` answers a duplicate with a
       // no-op disposer, so the call succeeding proves nothing on its own.
       void verifyRegisteredSkills(scoped.skills).then((status) => {
-        if (!status.startsWith('registered 3/3')) scoped.logger?.warn?.(`at-terminal: ${status}`)
+        const expectedPrefix = `registered ${RUNTIME_SKILLS.length}/${RUNTIME_SKILLS.length}`
+        if (!status.startsWith(expectedPrefix)) scoped.logger?.warn?.(`at-terminal: ${status}`)
       })
       return () => {
         recordSkillStatus('not registered: disposed with the plugin')
@@ -690,6 +949,7 @@ export function apply(ctx, config = {}) {
           closingEarly.then(settleTeardown, rejectTeardown)
           return
         }
+        let terminalContextDisposers = []
         try {
           // One platform, four faces. The asset face is the VS Code variant's own services;
           // the server, terminal and SFTP faces compose the same `ConfigManager`,
@@ -697,7 +957,7 @@ export function apply(ctx, config = {}) {
           // saved here is the record VS Code would have written and a terminal here is the
           // same connection it would have made.
           const shared = { platform: handle.platform, hostName: pkg.name, hostVersion: pkg.version }
-          assets = createDshAssetApi(shared)
+          const assetApi = createDshAssetApi(shared)
           const serverApi = createDshServerApi({
             platform: handle.platform,
             privateKeyDirectory: importedPrivateKeyDirectory(handle.platform)
@@ -707,21 +967,39 @@ export function apply(ctx, config = {}) {
            *
            * `knownServerCount` decides whether the server-facing tools are registered as
            * visible in the next model step. Every successful inventory read updates it, and
-           * so do save/remove: a panel that adds a server must make the tools appear without
-           * requiring the model to call `list_ssh_servers` first. The count is only a cache —
-           * `{ when }` never reads storage itself.
+           * so do save/remove/import/open: a panel that adds a server or opens a terminal must
+           * make the tools appear without requiring the model to call `list_ssh_servers` first.
            */
           servers = {
             ...serverApi,
             async list() {
               const result = await serverApi.list()
               knownServerCount = Array.isArray(result?.servers) ? result.servers.length : 0
+              refreshToolVisibility()
               return result
             },
             async save(input) {
-              const created = input?.id === undefined
               const result = await serverApi.save(input)
-              if (created && knownServerCount !== undefined) knownServerCount += 1
+              try {
+                const listed = await serverApi.list()
+                knownServerCount = Array.isArray(listed?.servers) ? listed.servers.length : knownServerCount
+              } catch {
+                if (input?.id === undefined && knownServerCount !== undefined) knownServerCount += 1
+              }
+              refreshToolVisibility()
+              // A saved jump host may have a new address, credentials or key: pooled
+              // tunnels keyed by its old fingerprint must not be reused.
+              try {
+                terminal?.jumpHostPool?.evictByServer?.(result.id)
+              } catch {}
+              // The background hub and the pooled agent-SFTP / panel-SFTP sessions key on the
+              // old configuration too; a saved host/port/key change must rebuild them.
+              try {
+                agentService?.evictServer?.(result.id)
+              } catch {}
+              try {
+                sftp?.evictServer?.(result.id)
+              } catch {}
               return result
             },
             async remove(id) {
@@ -729,6 +1007,41 @@ export function apply(ctx, config = {}) {
               if (result?.removed === true && knownServerCount !== undefined) {
                 knownServerCount = Math.max(0, knownServerCount - 1)
               }
+              refreshToolVisibility()
+              if (result?.removed === true) {
+                try {
+                  terminal?.jumpHostPool?.evictByServer?.(id)
+                } catch {}
+                try {
+                  agentService?.evictServer?.(id)
+                } catch {}
+                try {
+                  sftp?.evictServer?.(id)
+                } catch {}
+              }
+              return result
+            }
+          }
+          assets = {
+            ...assetApi,
+            async importPackage(request) {
+              const result = await assetApi.importPackage(request)
+              try {
+                const listed = await servers.list()
+                if (result?.summary?.overwritten > 0) {
+                  for (const item of listed?.servers ?? []) {
+                    try {
+                      terminal?.jumpHostPool?.evictByServer?.(item.id)
+                    } catch {}
+                    try {
+                      agentService?.evictServer?.(item.id)
+                    } catch {}
+                    try {
+                      sftp?.evictServer?.(item.id)
+                    } catch {}
+                  }
+                }
+              } catch {}
               return result
             }
           }
@@ -742,6 +1055,13 @@ export function apply(ctx, config = {}) {
             )
           })
           const terminalContext = new TerminalContextRegistry()
+          const syncActiveTarget = () => updateActiveTargetFact(terminalContext.getSnapshot())
+          syncActiveTarget()
+          terminalContextDisposers = [
+            terminalContext.onDidChangeActiveContext?.(syncActiveTarget),
+            terminalContext.onDidChangeContext?.(syncActiveTarget),
+            terminalContext.onDidRemoveContext?.(syncActiveTarget)
+          ].filter((disposable) => typeof disposable?.dispose === 'function')
           /*
            * Publish the live registry for the opt-in terminal bundle. That bundle is a
            * separate compilation in the same process and cannot import this one; the
@@ -750,26 +1070,64 @@ export function apply(ctx, config = {}) {
            * terminal on this server" from "this is a pure background connection".
            */
           handle.platform.terminalContext = terminalContext
-          // SFTP before the terminal: the terminal announces its sessions to this face, which
-          // is how the file tree knows which terminal to follow. Constructing them the other
-          // way round would need a wiring step that could be forgotten.
-          sftp = createDshSftpApi({ platform: handle.platform })
           const terminalObserver = {
             opened(presence) {
-              sftp.opened(presence)
+              sftp?.opened(presence)
               terminalContext.setActive({
                 terminalId: presence.terminalId,
                 server: presence.server,
                 connected: true,
                 write: (data) => presence.write(data)
               })
+              if (knownServerCount === 0) {
+                knownServerCount = 1
+                refreshToolVisibility()
+                void servers.list().catch(() => {})
+              }
             },
             closed(terminalId) {
-              sftp.closed(terminalId)
+              sftp?.closed(terminalId)
               terminalContext.markDisconnected(terminalId)
             }
           }
-          terminal = createDshTerminalApi({ platform: handle.platform, observer: terminalObserver })
+          const rawTerminal = createDshTerminalApi({ platform: handle.platform, observer: terminalObserver })
+          handle.platform.jumpHostPool = rawTerminal.jumpHostPool
+          sftp = createDshSftpApi({ platform: handle.platform, jumpHostPool: rawTerminal.jumpHostPool })
+          terminal = {
+            ...rawTerminal,
+            async forgetHost(request) {
+              const result = await rawTerminal.forgetHost(request)
+              if (result?.forgot === true) {
+                const ids = new Set()
+                if (typeof request?.serverId === 'string' && request.serverId !== '') {
+                  ids.add(request.serverId)
+                }
+                try {
+                  const listed = await servers?.list?.()
+                  for (const item of listed?.servers ?? []) {
+                    if (item.host === result.host && item.port === result.port) ids.add(item.id)
+                  }
+                } catch {}
+                for (const id of ids) {
+                  try {
+                    rawTerminal.jumpHostPool?.evictByServer?.(id)
+                  } catch {}
+                  try {
+                    agentService?.evictServer?.(id)
+                  } catch {}
+                  try {
+                    sftp?.evictServer?.(id)
+                  } catch {}
+                }
+                if (ids.size === 0) {
+                  try {
+                    sftp?.evictAll?.()
+                  } catch {}
+                }
+              }
+              return result
+            }
+          }
           const resolveApproval = () => {
             try {
               return scoped?.get?.('approval') ?? ctx?.get?.('approval')
@@ -789,6 +1147,10 @@ export function apply(ctx, config = {}) {
           agentService = createDshAgentToolService({
             platform: handle.platform,
             terminalContext,
+            // One jump-host pool for both faces: a terminal session and an agent command
+            // through the same bastion must share its TCP/KEX/auth cost. The terminal face
+            // created it above; the agent face would create its own if this were omitted.
+            jumpHostPool: terminal?.jumpHostPool,
             resolveApproval,
             resolveUserQuestions,
             logger: scoped?.logger ?? ctx.logger,
@@ -805,6 +1167,13 @@ export function apply(ctx, config = {}) {
             // `user_approved` / `user_cancelled` / `job_killed` never appeared in the file.
             ...(auditLog === undefined ? {} : { audit: auditLog })
           })
+          /**
+           * PERF-12: with every face assembled, let the process idle-warm the two cold-start
+           * costs — ssh2's crypto bindings and the tree-sitter policy runtime — 50 ms from now.
+           * The returned cancel handle is honoured by both teardown paths below, so dispose
+           * before the timer fires never loads modules for a dead plugin.
+           */
+          cancelAgentWarmup = agentService.warmAgentRuntime?.(scoped?.logger ?? ctx.logger)
 
           /**
            * Normal-path teardown, read by the lifetime effect registered before assembly.
@@ -816,20 +1185,79 @@ export function apply(ctx, config = {}) {
            * instance can open it.
            */
           teardown = () => {
-            sftp.dispose()
+            for (const disposable of terminalContextDisposers) {
+              try {
+                disposable.dispose()
+              } catch {}
+            }
+            terminalContextDisposers = []
+            updateActiveTargetFact(undefined)
+            // Agent connections first: they ride forwarded channels on the terminal-owned
+            // jump pool, so releasing them must precede the pool teardown. The terminal face
+            // owns that shared pool and disposes it last, after its live sessions are gone.
+            // `sftp.dispose()` emits through the platform notifier, so it goes before the
+            // platform closes.
+            try {
+              cancelAgentWarmup?.()
+            } catch {}
+            cancelAgentWarmup = undefined
+            try {
+              agentService?.dispose?.()
+            } catch (disposeError) {
+              scoped.logger?.warn?.(
+                'at-terminal: agent service disposal failed: %s',
+                disposeError?.message ?? String(disposeError)
+              )
+            }
+            try {
+              sftp?.dispose?.()
+            } catch (disposeError) {
+              scoped.logger?.warn?.(
+                'at-terminal: SFTP disposal failed: %s',
+                disposeError?.message ?? String(disposeError)
+              )
+            }
+            try {
+              terminal?.dispose?.()
+            } catch (disposeError) {
+              scoped.logger?.warn?.(
+                'at-terminal: terminal disposal failed: %s',
+                disposeError?.message ?? String(disposeError)
+              )
+            }
+            if (handle.platform.jumpHostPool === terminal?.jumpHostPool) {
+              handle.platform.jumpHostPool = undefined
+            }
             return handle.close()
           }
         } catch (error) {
-          // A setup failure after the domain opened must not leak the handle: close it here,
-          // before the failure is reported, so a retry can open the domain again.
+          for (const disposable of terminalContextDisposers) {
+            try {
+              disposable.dispose()
+            } catch {}
+          }
+          terminalContextDisposers = []
+          updateActiveTargetFact(undefined)
           try {
-            sftp?.dispose()
+            cancelAgentWarmup?.()
+          } catch {}
+          cancelAgentWarmup = undefined
+          try {
+            agentService?.dispose?.()
+          } catch {}
+          try {
+            sftp?.dispose?.()
           } catch (cleanupError) {
             scoped.logger?.warn?.(
               'at-terminal: SFTP disposal after a failed assembly failed: %s',
               cleanupError?.message ?? String(cleanupError)
             )
           }
+          try {
+            terminal?.dispose?.()
+          } catch {}
+          // A setup failure after the domain opened must not leak the handle: close it here,
+          // before the failure is reported, so a retry can open the domain again.
           try {
             await handle.close()
           } catch (closeError) {
@@ -884,7 +1312,7 @@ export function apply(ctx, config = {}) {
      * assembly always has it and a bare composition may not — which is why this is a separate
      * inject instead of a member of the list above: the tools must not depend on it.
      */
-    ctx.inject(['pluginManager'], (manager) => {
+    scoped.inject(['pluginManager'], (manager) => {
       pluginManager = manager.pluginManager
       manager.effect(() => () => {
         pluginManager = undefined
@@ -921,4 +1349,3 @@ export function apply(ctx, config = {}) {
     void assembled
   })
 }
-

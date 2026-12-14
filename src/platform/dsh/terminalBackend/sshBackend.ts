@@ -182,9 +182,28 @@ export function sanitizeOutput(text: string): string {
  * conservative here costs a weaker claim, never a false one.
  */
 const PROMPT_TAIL = /(?:^|\n)[^\n]{0,160}[#$%>]\s*$/;
+const PROGRESS_PERCENT_TAIL = /(?:^|[\s(:[])\d+(?:\.\d+)?%\s*$/;
+
+/**
+ * Prompt-tail fast path: when the last output was a prompt, 100ms of silence is already
+ * strong evidence the shell is waiting. A non-prompt tail stays conservative and waits for
+ * the full `idleSilenceMs` window (350ms by default) before claiming `inferred_idle`.
+ */
+const PROMPT_FAST_SETTLE_MS = 100;
+
+/**
+ * Prompt test for text that has already been through {@link sanitizeOutput}.
+ *
+ * The stream is sanitised on the way into the scrollback, so the feed path must not pay for
+ * the four `ESCAPE_SEQUENCES` regexes a second time. Only the last line can be a prompt, and
+ * the regex never looks back further than 160 characters, so a bounded tail is enough.
+ */
+function hasSanitizedPromptTail(tail: string): boolean {
+  return PROMPT_TAIL.test(tail) && !PROGRESS_PERCENT_TAIL.test(tail);
+}
 
 export function looksLikePrompt(tail: string): boolean {
-  return PROMPT_TAIL.test(stripAnsi(tail));
+  return hasSanitizedPromptTail(stripAnsi(tail));
 }
 
 /**
@@ -195,13 +214,17 @@ export function looksLikePrompt(tail: string): boolean {
  */
 export class SshPtySession {
   motd = '';
-  private readonly buffer = new BoundedScrollback(64 * 1024, 4000);
-  private readonly decoder = new TextDecoder('utf-8');
+  private readonly buffer: BoundedScrollback;
   private statusValue: TerminalSessionStatus = { kind: 'running' };
   private closing = false;
   private closePromise?: Promise<void>;
   private active?: SshSendOperation;
+  private abortCleanup?: () => void;
   private lastOutputAt = Date.now();
+  /** True once the current send has produced real text, so a stale prompt is not fast-settled. */
+  private outputSinceSend = false;
+  private settleTimer?: ReturnType<typeof setTimeout>;
+  private deadlineTimer?: ReturnType<typeof setTimeout>;
   private exitWaiters: Array<() => void> = [];
 
   constructor(
@@ -209,7 +232,9 @@ export class SshPtySession {
     private readonly config: Required<Pick<SshBackendDeps, 'idleSilenceMs' | 'sendTimeoutMs' | 'maxReadBytes'>> & {
       scrollbackLines: number;
     }
-  ) {}
+  ) {
+    this.buffer = new BoundedScrollback(64 * 1024, config.scrollbackLines);
+  }
 
   /** Called by the backend for every chunk the connection reports. */
   feed(chunk: string): void {
@@ -218,9 +243,14 @@ export class SshPtySession {
     // every prompt arrived as `\u001b]0;root@cl:/tmp\u0007\u001b[32mroot@cl\u001b[0m$`).
     const text = sanitizeOutput(chunk);
     this.lastOutputAt = Date.now();
-    if (text.length === 0) return;
-    this.buffer.append(text);
-    this.active?.append(text);
+    if (text.length > 0) {
+      // One copy, not three: a send reads its viewport by cursor from this session scrollback
+      // instead of mirroring every chunk into an operation buffer and an unread buffer.
+      this.buffer.append(text);
+      if (this.active !== undefined) this.outputSinceSend = true;
+    }
+    // Any data — even only escape sequences — is liveness and must push the quiet window out.
+    this.rescheduleSettle();
   }
 
   /** Called once when the remote side ends. */
@@ -257,11 +287,12 @@ export class SshPtySession {
     if (this.active !== undefined) throw new Error('Terminal session already has an active send.');
     if (request.signal?.aborted === true) throw new Error('Terminal send aborted before write.');
 
-    const operation = new SshSendOperation((reason, fromCancel) => {
+    const operation = new SshSendOperation(this.buffer, (reason, fromCancel) => {
       void fromCancel;
       this.settle(operation, reason);
     });
     this.active = operation;
+    this.outputSinceSend = false;
     this.lastOutputAt = Date.now();
     this.arm(operation);
 
@@ -273,7 +304,12 @@ export class SshPtySession {
       return operation;
     }
     if (request.signal !== undefined) {
-      request.signal.addEventListener('abort', () => operation.cancel(), { once: true });
+      const signal = request.signal;
+      const onAbort = (): void => {
+        operation.cancel();
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.abortCleanup = () => signal.removeEventListener('abort', onAbort);
     }
     return operation;
   }
@@ -285,9 +321,7 @@ export class SshPtySession {
     lineEnd: number;
     truncated: boolean;
   } {
-    const snapshot = this.buffer.snapshot();
-    const lines = snapshot.text.length === 0 ? [] : snapshot.text.split('\n');
-    const totalLines = lines.length;
+    const totalLines = this.buffer.totalLines;
     const offset = request.offset ?? 0;
     const count = request.count ?? 500;
     if (!Number.isSafeInteger(offset) || offset < 0) {
@@ -297,19 +331,21 @@ export class SshPtySession {
       throw new Error('Terminal read count must be a positive safe integer.');
     }
     if (offset >= totalLines) {
-      return { text: '', totalLines, lineBegin: offset, lineEnd: offset, truncated: snapshot.truncated };
+      return { text: '', totalLines, lineBegin: offset, lineEnd: offset, truncated: this.buffer.truncated };
     }
     // Offset is newest-relative, exactly as the local backend defines it: 0 is the last page.
     const end = totalLines - offset;
     const start = Math.max(0, end - count);
-    const text = tailBytes(lines.slice(start, end).join('\n'), this.config.maxReadBytes);
+    // Line-array indexing: only the requested page is joined, never the whole scrollback.
+    const page = this.buffer.sliceLines(start, end);
+    const text = tailBytes(page, this.config.maxReadBytes);
     const returnedLines = text.text.length === 0 ? 0 : text.text.split('\n').length;
     return {
       text: text.text,
       totalLines,
       lineBegin: offset,
       lineEnd: offset + returnedLines,
-      truncated: snapshot.truncated || text.truncated
+      truncated: this.buffer.truncated || text.truncated
     };
   }
 
@@ -342,7 +378,6 @@ export class SshPtySession {
         // The connection reports the exit; if it does not (a channel that dies without
         // an `exit` event), the session must still settle or `terminal_close` hangs.
         this.end({ exitCode: null, signal: null });
-        this.decoder.decode();
       }
     })();
     return this.closePromise;
@@ -354,33 +389,86 @@ export class SshPtySession {
     return new Promise((resolve) => this.exitWaiters.push(resolve));
   }
 
+  /**
+   * Arm one send: a fixed total-deadline timer plus a quiet-window timer that every chunk of
+   * output pushes out again. Nothing polls, so an idle session costs no wakeups.
+   */
   private arm(operation: SshSendOperation): void {
-    const deadline = Date.now() + this.config.sendTimeoutMs;
-    // Polling, not a one-shot timer: the settle condition is "quiet for N ms", which has to
-    // be re-evaluated as output arrives. The local backend polls for the same reason.
-    const tick = (): void => {
+    this.clearTimers();
+    this.deadlineTimer = setTimeout(() => {
       if (this.active !== operation || operation.settled) return;
-      if (this.statusValue.kind === 'exited') {
-        this.settle(operation, 'session_exit');
-        return;
-      }
-      const quietFor = Date.now() - this.lastOutputAt;
-      if (quietFor >= this.config.idleSilenceMs) {
-        this.settle(operation, looksLikePrompt(this.buffer.tail(4096)) ? 'stdin_read' : 'inferred_idle');
-        return;
-      }
-      if (Date.now() >= deadline) {
-        this.settle(operation, 'timeout');
-        return;
-      }
-      setTimeout(tick, Math.min(50, this.config.idleSilenceMs)).unref?.();
-    };
-    setTimeout(tick, Math.min(50, this.config.idleSilenceMs)).unref?.();
+      this.settle(operation, 'timeout');
+    }, this.config.sendTimeoutMs);
+    this.deadlineTimer.unref?.();
+    this.scheduleSettle(operation);
+  }
+
+  /** Reset the quiet-window timer to the first moment a prompt could settle this send. */
+  private rescheduleSettle(): void {
+    if (this.active === undefined) return;
+    this.scheduleSettle(this.active);
+  }
+
+  private scheduleSettle(operation: SshSendOperation): void {
+    if (this.active !== operation || operation.settled) return;
+    if (this.settleTimer !== undefined) clearTimeout(this.settleTimer);
+    const promptWait = Math.min(PROMPT_FAST_SETTLE_MS, this.config.idleSilenceMs);
+    const quietFor = Date.now() - this.lastOutputAt;
+    const wait = Math.max(0, promptWait - quietFor);
+    this.settleTimer = setTimeout(() => this.checkSettle(operation), wait);
+    this.settleTimer.unref?.();
+  }
+
+  private checkSettle(operation: SshSendOperation): void {
+    this.settleTimer = undefined;
+    if (this.active !== operation || operation.settled) return;
+    if (this.statusValue.kind === 'exited') {
+      this.settle(operation, 'session_exit');
+      return;
+    }
+    const quietFor = Date.now() - this.lastOutputAt;
+    const promptWait = Math.min(PROMPT_FAST_SETTLE_MS, this.config.idleSilenceMs);
+    // `buffer` only ever holds sanitised text, so check its last 200 characters directly;
+    // `looksLikePrompt` stays the public, strip-on-entry wrapper for raw callers. Requiring
+    // real output since the send started keeps a stale prompt from settling a command that
+    // has not produced anything yet.
+    if (
+      quietFor >= promptWait &&
+      this.outputSinceSend &&
+      hasSanitizedPromptTail(this.buffer.tail(200))
+    ) {
+      this.settle(operation, 'stdin_read');
+      return;
+    }
+    if (quietFor >= this.config.idleSilenceMs) {
+      this.settle(operation, hasSanitizedPromptTail(this.buffer.tail(200)) ? 'stdin_read' : 'inferred_idle');
+      return;
+    }
+    // No prompt in the tail: keep waiting for the full conservative idle window.
+    const remaining = Math.max(0, this.config.idleSilenceMs - quietFor);
+    this.settleTimer = setTimeout(() => this.checkSettle(operation), remaining);
+    this.settleTimer.unref?.();
+  }
+
+  private clearTimers(): void {
+    if (this.abortCleanup !== undefined) {
+      this.abortCleanup();
+      this.abortCleanup = undefined;
+    }
+    if (this.settleTimer !== undefined) {
+      clearTimeout(this.settleTimer);
+      this.settleTimer = undefined;
+    }
+    if (this.deadlineTimer !== undefined) {
+      clearTimeout(this.deadlineTimer);
+      this.deadlineTimer = undefined;
+    }
   }
 
   private settle(operation: SshSendOperation, reason: TerminalWaitReason): void {
     if (this.active !== operation) return;
     this.active = undefined;
+    this.clearTimers();
     const view = operation.consume();
     operation.resolve({
       viewport: view.text,
@@ -393,6 +481,7 @@ export class SshPtySession {
   private fail(operation: SshSendOperation, error: unknown): void {
     if (this.active !== operation) return;
     this.active = undefined;
+    this.clearTimers();
     operation.reject(error);
   }
 }
@@ -411,16 +500,50 @@ function createDeferred<T>(): { promise: Promise<T>; resolve(value: T): void; re
   return { promise, resolve, reject };
 }
 
+/** Maximum one send viewport: 48 KiB or 2000 display lines, unchanged from the old buffers. */
+const SEND_VIEWPORT_BYTES = 48 * 1024;
+const SEND_VIEWPORT_LINES = 2000;
+
+/** A position in a {@link BoundedScrollback}: line sequence number plus character offset. */
+interface ScrollCursor {
+  /** Monotonic line number; `baseLineSeq + index` for a complete line, or the partial line. */
+  seq: number;
+  /** Character offset inside that line, counted from the line's original start. */
+  offset: number;
+}
+
+/** A cursor-bounded read of the scrollback. */
+export interface ScrollSlice {
+  text: string;
+  /** Cursor to pass to the next `sliceFrom` call; equal to the end of the buffer. */
+  nextSeq: number;
+  nextOffset: number;
+  /** True when the requested cursor was already dropped from the head, or its partial line was. */
+  truncated: boolean;
+}
+
 /** One send: what it collected, whether it settled, and how to cancel it. */
 class SshSendOperation implements TerminalSendOperation {
-  private readonly buffer = new BoundedScrollback(48 * 1024, 2000);
-  /** Second bounded mirror whose cursor is advanced only by {@link readOutput}. */
-  private readonly unread = new BoundedScrollback(48 * 1024, 2000);
+  /** Where this send's viewport begins in the session scrollback. */
+  private readonly startSeq: number;
+  private readonly startOffset: number;
+  /** Cursor advanced only by {@link readOutput}; independent of the final `consume()` viewport. */
+  private readSeq: number;
+  private readOffset: number;
   private readonly deferred = createDeferred<TerminalSendOutcome>();
   private finished = false;
   private cancelled = false;
 
-  constructor(private readonly onCancel: (reason: TerminalWaitReason, fromCancel: boolean) => void) {}
+  constructor(
+    private readonly scrollback: BoundedScrollback,
+    private readonly onCancel: (reason: TerminalWaitReason, fromCancel: boolean) => void
+  ) {
+    const cursor = scrollback.endCursor();
+    this.startSeq = cursor.seq;
+    this.startOffset = cursor.offset;
+    this.readSeq = cursor.seq;
+    this.readOffset = cursor.offset;
+  }
 
   get done(): Promise<TerminalSendOutcome> {
     return this.deferred.promise;
@@ -430,26 +553,25 @@ class SshSendOperation implements TerminalSendOperation {
     return this.finished;
   }
 
-  append(text: string): void {
-    if (this.finished) return;
-    this.buffer.append(text);
-    this.unread.append(text);
-  }
-
   /**
    * The background-job pull source (`dsh-tool-terminal/background.ts`) calls this repeatedly
-   * and turns each result into an offset-counted job chunk. Draining a second mirror rather
-   * than the main buffer keeps the final `viewport` complete: a background consumer must not
-   * eat output the foreground outcome still promises.
+   * and turns each result into an offset-counted job chunk. It advances only its own cursor,
+   * so a background consumer can never eat output the final `viewport` still promises.
    */
   readOutput(): TerminalSendRead {
-    const snapshot = this.unread.drain();
-    return { delta: snapshot.text, truncated: snapshot.truncated };
+    const slice = this.scrollback.sliceFrom(this.readSeq, this.readOffset);
+    this.readSeq = slice.nextSeq;
+    this.readOffset = slice.nextOffset;
+    const delta = capViewport(slice.text);
+    return { delta: delta.text, truncated: slice.truncated || delta.truncated };
   }
 
   consume(): { text: string; truncated: boolean } {
-    const snapshot = this.buffer.snapshot();
-    return { text: snapshot.text, truncated: snapshot.truncated };
+    // Always from `startSeq`: `consume()` is the end-of-send viewport and must include every
+    // byte the send produced, regardless of how often `readOutput()` drained in between.
+    const slice = this.scrollback.sliceFrom(this.startSeq, this.startOffset);
+    const viewport = capViewport(slice.text);
+    return { text: viewport.text, truncated: slice.truncated || viewport.truncated };
   }
 
   resolve(outcome: TerminalSendOutcome): void {
@@ -475,9 +597,37 @@ class SshSendOperation implements TerminalSendOperation {
   }
 }
 
-/** Last-N-lines scrollback with a byte cap, dropping from the head. */
-class BoundedScrollback {
-  private text = '';
+/**
+ * Incremental line-level scrollback with byte and line caps, dropping from the head.
+ *
+ * The old implementation re-concatenated and re-split the whole retained text on every chunk
+ * (O(n²) over a 10MB stream). This one keeps complete lines as strings and only touches the
+ * new chunk: `append()` splits that chunk, updates the unterminated `partial` tail, and evicts
+ * whole head lines when a cap is crossed. Evicted lines advance `baseLineSeq`, which is what
+ * makes `sliceFrom(seq)` able to say whether a consumer's cursor fell off the head.
+ */
+export class BoundedScrollback {
+  /** Complete lines without their trailing `\n`; `lines[lineStart]` is the oldest retained. */
+  private lines: string[] = [];
+  /** UTF-8 byte length of each complete line, without its newline. */
+  private lineBytes: number[] = [];
+  /** Characters already cut from the head of each line (only non-zero for a trimmed partial). */
+  private lineDropped: number[] = [];
+  /** Head index into `lines`; eviction advances it instead of shifting the whole array. */
+  private lineStart = 0;
+  /** Number of retained complete lines (`lines[lineStart .. lineStart + lineCount)`). */
+  private lineCount = 0;
+  /** The unterminated tail line; an empty string when the text ends with a newline. */
+  private partial = '';
+  /** Whether `partial` is pure ASCII (its length then equals its UTF-8 byte count). */
+  private partialAscii = true;
+  /** Characters already cut from the head of the current partial line. */
+  private partialDroppedChars = 0;
+  private partialTrimmed = false;
+  /** Bytes in all retained complete lines (including their newlines) plus `partial`. */
+  private byteCount = 0;
+  /** Sequence number of the oldest retained line; monotonic across evictions. */
+  private baseLineSeq = 0;
   private dropped = false;
 
   constructor(
@@ -485,41 +635,222 @@ class BoundedScrollback {
     private readonly maxLines: number
   ) {}
 
+  /** True once any output has been dropped from the head at any point. */
+  get truncated(): boolean {
+    return this.dropped;
+  }
+
+  /** Total display lines, matching `text.split('\n').length` (0 only for empty text). */
+  get totalLines(): number {
+    return this.lineCount === 0 && this.partial.length === 0 ? 0 : this.lineCount + 1;
+  }
+
+  /** Cursor at the current end of the buffer — a snapshot that survives later appends. */
+  endCursor(): ScrollCursor {
+    return {
+      seq: this.baseLineSeq + this.lineCount,
+      offset: this.partialDroppedChars + this.partial.length
+    };
+  }
+
   append(chunk: string): void {
-    this.text += chunk;
-    if (this.text.length > this.maxBytes) {
-      this.text = this.text.slice(this.text.length - this.maxBytes);
-      this.dropped = true;
+    if (chunk.length === 0) return;
+    // Concatenation adds bytes one-for-one; only the new chunk is measured. A byte count
+    // equal to the UTF-16 length is the cheap proof that the chunk is pure ASCII, which lets
+    // every line split out of it account for bytes without another Buffer call.
+    const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+    this.byteCount += chunkBytes;
+    const chunkAscii = chunkBytes === chunk.length;
+    const firstNewline = chunk.indexOf('\n');
+    if (firstNewline === -1) {
+      this.partial += chunk;
+      this.partialAscii = this.partialAscii && chunkAscii;
+    } else {
+      const parts = chunk.split('\n');
+      // The first segment completes the previous partial line (which may be empty).
+      this.pushLine(this.partial + parts[0], this.partialDroppedChars, this.partialAscii && chunkAscii);
+      this.partial = '';
+      this.partialAscii = true;
+      this.partialDroppedChars = 0;
+      this.partialTrimmed = false;
+      for (let index = 1; index < parts.length - 1; index += 1) {
+        this.pushLine(parts[index], 0, chunkAscii);
+      }
+      const tail = parts[parts.length - 1];
+      if (tail.length > 0) {
+        this.partial = tail;
+        this.partialAscii = chunkAscii;
+      }
     }
-    const lines = this.text.split('\n');
-    if (lines.length > this.maxLines) {
-      this.text = lines.slice(lines.length - this.maxLines).join('\n');
-      this.dropped = true;
+    this.trim();
+  }
+
+  /**
+   * Read from `seq` (optionally part-way through that line) to the current end.
+   *
+   * `nextSeq`/`nextOffset` point just past the returned text, so repeated calls append only
+   * what arrived since the previous one. `truncated` is true when the requested position was
+   * already evicted from the head.
+   */
+  sliceFrom(seq: number, offset = 0): ScrollSlice {
+    let truncated = false;
+    let startSeq = seq;
+    let startOffset = offset;
+    if (startSeq < this.baseLineSeq) {
+      truncated = true;
+      startSeq = this.baseLineSeq;
+      startOffset = 0;
+    }
+    const partialSeq = this.baseLineSeq + this.lineCount;
+    if (startSeq > partialSeq) {
+      return { text: '', nextSeq: startSeq, nextOffset: 0, truncated };
+    }
+
+    const parts: string[] = [];
+    if (startSeq === partialSeq) {
+      if (startOffset < this.partialDroppedChars) {
+        truncated = true;
+        startOffset = this.partialDroppedChars;
+      }
+      parts.push(this.partial.slice(Math.max(0, startOffset - this.partialDroppedChars)));
+    } else {
+      const firstIndex = startSeq - this.baseLineSeq;
+      for (let index = firstIndex; index < this.lineCount; index += 1) {
+        const line = this.lines[this.lineStart + index];
+        const droppedChars = this.lineDropped[this.lineStart + index];
+        let from = index === firstIndex ? startOffset : 0;
+        if (from < droppedChars) {
+          truncated = true;
+          from = droppedChars;
+        }
+        parts.push(line.slice(from - droppedChars));
+      }
+      // A trailing empty partial still contributes the final complete line's newline.
+      parts.push(this.partial);
+    }
+    return {
+      text: parts.join('\n'),
+      nextSeq: partialSeq,
+      nextOffset: this.partialDroppedChars + this.partial.length,
+      truncated
+    };
+  }
+
+  /** Join a newest-relative page of display lines, without rebuilding the whole scrollback. */
+  sliceLines(start: number, end: number): string {
+    const from = Math.max(0, start);
+    const to = Math.min(end, this.totalLines);
+    if (from >= to) return '';
+    const parts = new Array<string>(to - from);
+    for (let index = from; index < to; index += 1) {
+      parts[index - from] =
+        index < this.lineCount ? this.lines[this.lineStart + index] : this.partial;
+    }
+    return parts.join('\n');
+  }
+
+  /** The last `maxChars` characters of the retained text (used for prompt detection). */
+  tail(maxChars: number): string {
+    if (maxChars <= 0) return '';
+    if (this.partial.length >= maxChars) return this.partial.slice(this.partial.length - maxChars);
+    const parts: string[] = [this.partial];
+    let remaining = maxChars - this.partial.length;
+    for (let index = this.lineCount - 1; index >= 0 && remaining > 0; index -= 1) {
+      const line = this.lines[this.lineStart + index];
+      parts.unshift(line);
+      remaining -= line.length + 1;
+    }
+    const text = parts.join('\n');
+    return text.length <= maxChars ? text : text.slice(text.length - maxChars);
+  }
+
+  private pushLine(line: string, droppedChars: number, ascii: boolean): void {
+    this.lines.push(line);
+    this.lineBytes.push(ascii ? line.length : Buffer.byteLength(line, 'utf8'));
+    this.lineDropped.push(droppedChars);
+    this.lineCount += 1;
+  }
+
+  private trim(): void {
+    // While complete lines remain, whole-line eviction is enough (the partial line is never
+    // older than them). It also counts as one display line when deciding the line cap, which
+    // is exactly how `split('\n')` counted it in the old implementation.
+    while (this.lineCount > 0) {
+      if (this.byteCount <= this.maxBytes && this.lineCount + 1 <= this.maxLines) break;
+      this.evictOldestLine();
+    }
+    if (this.byteCount > this.maxBytes && this.partial.length > 0) {
+      this.trimPartial();
     }
   }
 
-  snapshot(): { text: string; truncated: boolean } {
-    return { text: this.text, truncated: this.dropped };
+  private evictOldestLine(): void {
+    const index = this.lineStart;
+    this.byteCount -= this.lineBytes[index] + 1;
+    // Release the string reference even before compaction; the head pointer already hides it.
+    this.lines[index] = '';
+    this.lineBytes[index] = 0;
+    this.lineDropped[index] = 0;
+    this.lineStart += 1;
+    this.lineCount -= 1;
+    this.baseLineSeq += 1;
+    this.dropped = true;
+    // Compact occasionally so an ever-growing output does not grow the backing arrays forever.
+    if (this.lineStart > 2048 && this.lineStart * 2 > this.lines.length) {
+      this.lines = this.lines.slice(this.lineStart);
+      this.lineBytes = this.lineBytes.slice(this.lineStart);
+      this.lineDropped = this.lineDropped.slice(this.lineStart);
+      this.lineStart = 0;
+    }
   }
 
-  /** Hand back everything accumulated since the previous drain, then reset the cursor. */
-  drain(): { text: string; truncated: boolean } {
-    const result = { text: this.text, truncated: this.dropped };
-    this.text = '';
-    this.dropped = false;
-    return result;
+  /**
+   * Trim a single over-long unterminated line from the head while keeping its newest bytes.
+   *
+   * The first trim keeps exactly `maxBytes`; later trims of the same growing line keep 75% of
+   * the cap so a 10MB stream of newline-free chunks is O(n), not O(n × maxBytes) copies.
+   */
+  private trimPartial(): void {
+    const oldLength = this.partial.length;
+    const target = this.partialTrimmed ? Math.max(1, Math.floor(this.maxBytes * 0.75)) : this.maxBytes;
+    const raw = Buffer.from(this.partial, 'utf8');
+    let start = Math.max(0, raw.length - target);
+    // Never begin in the middle of a UTF-8 code point: decoding that would turn a cut
+    // character into U+FFFD (three bytes), which can exceed the cap again.
+    while (start < raw.length && (raw[start]! & 0xc0) === 0x80) start += 1;
+    this.partial = raw.subarray(start).toString('utf8');
+    this.byteCount = Buffer.byteLength(this.partial, 'utf8');
+    this.partialAscii = this.partial.length === this.byteCount;
+    this.partialDroppedChars += oldLength - this.partial.length;
+    this.partialTrimmed = true;
+    this.dropped = true;
   }
+}
 
-  tail(bytes: number): string {
-    return this.text.length <= bytes ? this.text : this.text.slice(this.text.length - bytes);
+/**
+ * Apply the one-send viewport cap (48 KiB / 2000 lines) to text read from the scrollback,
+ * keeping the newest tail just as the old per-send `BoundedScrollback` did.
+ */
+function capViewport(text: string): { text: string; truncated: boolean } {
+  if (text.length === 0) return { text: '', truncated: false };
+  let truncated = false;
+  let result = text;
+  const lines = result.split('\n');
+  if (lines.length > SEND_VIEWPORT_LINES) {
+    result = lines.slice(lines.length - SEND_VIEWPORT_LINES).join('\n');
+    truncated = true;
   }
+  const bytes = tailBytes(result, SEND_VIEWPORT_BYTES);
+  return { text: bytes.text, truncated: truncated || bytes.truncated };
 }
 
 /** Keep the tail of a page, so a truncated read still ends at the newest output. */
 function tailBytes(text: string, maxBytes: number): { text: string; truncated: boolean } {
   if (Buffer.byteLength(text, 'utf8') <= maxBytes) return { text, truncated: false };
   const buffer = Buffer.from(text, 'utf8');
-  return { text: buffer.subarray(buffer.length - maxBytes).toString('utf8'), truncated: true };
+  let start = Math.max(0, buffer.length - maxBytes);
+  while (start < buffer.length && (buffer[start] & 0xc0) === 0x80) start += 1;
+  return { text: buffer.subarray(start).toString('utf8'), truncated: true };
 }
 
 /** The backend object the registry expects. */
@@ -574,6 +905,9 @@ export function createSshTerminalBackend(deps: SshBackendDeps): {
         ownerCounts.set(ownerId, live + 1);
       }
       let session: SshPtySession | undefined;
+      let connection: SshConnection | undefined;
+      const earlyOutput: string[] = [];
+      let earlyExit: { exitCode: number | null; signal: string | null } | undefined;
       try {
         // `name` is the server selector for this backend — see the header. The registry
         // requires a non-empty name when one is given, and hands it through untouched.
@@ -584,13 +918,22 @@ export function createSshTerminalBackend(deps: SshBackendDeps): {
               'this backend has no default target.'
           );
         }
-        const connection = await deps.open(serverId, {
-          output: (text) => session?.feed(text),
-          exit: (info) => session?.end(info)
+        connection = await deps.open(serverId, {
+          output: (text) => {
+            if (session !== undefined) session.feed(text);
+            else earlyOutput.push(text);
+          },
+          exit: (info) => {
+            if (session !== undefined) session.end(info);
+            else earlyExit = info;
+          }
         });
         spec.signal?.throwIfAborted();
         session = new SshPtySession(connection, resolved);
-        await session.start();
+        const starting = session.start();
+        for (const chunk of earlyOutput.splice(0)) session.feed(chunk);
+        if (earlyExit !== undefined) session.end(earlyExit);
+        await starting;
         // `terminal_open({ cwd })` must mean the same thing the local backend's cwd means:
         // the shell starts there. SSH has no cwd parameter at the channel layer, so make it
         // the first command — quoted as one POSIX word so a path with spaces/quotes survives.
@@ -610,6 +953,10 @@ export function createSshTerminalBackend(deps: SshBackendDeps): {
         // never publishes it, so nothing else would ever close it.
         if (session !== undefined) {
           await session.close('spawn failed').catch(() => undefined);
+        } else if (connection !== undefined) {
+          try {
+            connection.close();
+          } catch {}
         }
         if (ownerId !== undefined) releaseOwner(ownerId);
         throw error;

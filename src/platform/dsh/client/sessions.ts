@@ -159,6 +159,7 @@ export interface TerminalSession {
    */
   replaying: boolean;
   replayBacklog: Uint8Array[];
+  connectToken: number;
   readonly listeners: Set<() => void>;
   /**
    * Whether this tab's open-time target has already been turned into a connect attempt.
@@ -169,16 +170,6 @@ export interface TerminalSession {
    * what stops a late `params` write from retargeting a tab whose connect is already in flight.
    */
   autoConnected: boolean;
-  /**
-   * Whether the frame's open-tab inventory has ever listed this session's tab.
-   *
-   * The reaper only removes a session it has seen listed and now does not find, because the
-   * inventory starts from saved layouts and a momentarily empty snapshot must not be read as
-   * "every tab closed".
-   */
-  confirmedOpen: boolean;
-  /** The tab occurrence's abort signal, kept so a close is noticed even while unmounted. */
-  signal?: AbortSignal;
 }
 
 const sessions = new Map<string, TerminalSession>();
@@ -373,9 +364,9 @@ function createSession(key: string): TerminalSession {
     truncated: false,
     replaying: false,
     replayBacklog: [],
+    connectToken: 0,
     listeners: new Set(),
     autoConnected: false,
-    confirmedOpen: false,
     frames: createTerminalFrameHandler({
       requestOpen: () => {
         const size = engineSize(session);
@@ -384,7 +375,14 @@ function createSession(key: string): TerminalSession {
           id: TERMINAL_ID,
           serverId: session.serverId,
           rows: size.rows,
-          cols: size.cols
+          cols: size.cols,
+          /*
+           * PERF-10 capability negotiation. A Host that understands it answers `terminal.output`
+           * with raw 0x82 binary frames instead of JSON base64; an old Host ignores the unknown
+           * field and keeps sending JSON, which `frames.ts` still accepts. The flag is a request,
+           * not a demand — no version sniffing on either side.
+           */
+          binaryOutput: true
         });
       },
       onOpened: (terminalId: string) => {
@@ -442,6 +440,31 @@ function createSession(key: string): TerminalSession {
  */
 export function ensureSession(key: string): TerminalSession {
   return sessions.get(key) ?? createSession(key);
+}
+
+/** Read an existing session without creating a ghost entry. */
+export function peekSession(key: string): TerminalSession | undefined {
+  return key === '' ? undefined : sessions.get(key);
+}
+
+/** Subscribe to a session's hostTerminalId & connection kind without creating one if missing. */
+export function useSessionConnectionInfo(key: string): { hostTerminalId: string; connected: boolean } {
+  const [, bump] = React.useReducer((value: number) => value + 1, 0);
+  React.useEffect(() => {
+    const listener = (): void => bump();
+    badgeListeners.add(listener);
+    const existing = sessions.get(key);
+    existing?.listeners.add(listener);
+    return () => {
+      badgeListeners.delete(listener);
+      existing?.listeners.delete(listener);
+    };
+  }, [key]);
+  const existing = sessions.get(key);
+  return {
+    hostTerminalId: existing?.hostTerminalId ?? '',
+    connected: existing?.state.kind === 'connected'
+  };
 }
 
 /**
@@ -629,114 +652,19 @@ export function disposeAllSessions(why = 'unload'): void {
 }
 
 /**
- * The content ids the frame's open-tab inventory last listed.
+ * Keep only the sessions whose keys are in `keys`.
  *
- * Kept because one of the two things that can end a session is the occurrence signal, and that
- * signal on its own is not proof: it is read here purely as a **cross-check** (see
- * `retainSessionSignal`). Written by `retainSessions`, which `main.ts` subscribes to the inventory.
+ * The workspace store is the sole tab inventory for the main panel. It calls this after
+ * every mutation as a backstop: a session with no tab (a failed restore, a body that
+ * mounted before its store commit, a future embedder) must not keep an SSH connection
+ * alive with no UI to reach it. Explicit closes call `disposeSession` directly, so this
+ * normally finds nothing to reap.
  */
-const openKeys = new Set<string>();
-
-/**
- * Reconcile with the frame's open-tab inventory: mark what is open, reap what is gone.
- *
- * This is the official `webTerminals.retainTabs` shape, and holding is the half that matters — a
- * listed tab keeps its connection whether or not its body is mounted, which is what makes switching
- * tabs free. Reaping is deliberately narrow, because the two ways to get it wrong cost very
- * different things: a false positive kills an SSH session the user is using, a false negative leaves
- * one until `disposeAllSessions` sweeps it on unload.
- *
- * So a session is reaped only when the inventory has dropped its key **and** one of these holds:
- *
- * - its occurrence signal has already aborted — the tab's record left the layout, which is the
- *   frame's own account of the same event; or
- * - no signal was ever registered, so nothing else will ever speak for the session.
- *
- * The inventory alone is not enough. It is a **derived** view — assembled per session store, and a
- * store that is re-adopted publishes an empty membership for the moment before its layout lands —
- * and reading that moment as "every tab closed" is a plausible way for a background terminal to be
- * killed by the very subscription that is supposed to be holding it open. Requiring the signal to
- * agree makes the reaper act only on two witnesses.
- */
-export function retainSessions(tabs: ReadonlyArray<{ contentId?: unknown }>): void {
-  const open = new Set<string>();
-  for (const tab of tabs) {
-    const contentId = tab.contentId;
-    if (typeof contentId === 'string' && contentId !== '') open.add(contentId);
+export function retainSessionKeys(keys: Iterable<string>): void {
+  const keep = new Set(keys);
+  for (const key of [...sessions.keys()]) {
+    if (!keep.has(key)) disposeSession(key, true, 'workspace-reap');
   }
-  recordInventory(open);
-  for (const [key, session] of [...sessions]) {
-    if (open.has(key)) {
-      session.confirmedOpen = true;
-      continue;
-    }
-    if (!session.confirmedOpen) continue;
-    if (session.signal !== undefined && !session.signal.aborted) {
-      // Contradiction: the frame still holds this tab's occurrence, so it has not been closed —
-      // whatever emptied this snapshot was something else.
-      postDiagnostic(
-        'info',
-        `at-terminal inventory-drop-ignored key=${key} (occurrence not aborted)`,
-        'session',
-        null,
-        null
-      );
-      continue;
-    }
-    disposeSession(key, true, 'inventory-reap');
-  }
-}
-
-/** Replace the cached inventory and log the change — the one line that shows a held session losing its tab. */
-function recordInventory(open: ReadonlySet<string>): void {
-  const next = [...open].sort().join(' ');
-  const previous = [...openKeys].sort().join(' ');
-  openKeys.clear();
-  for (const key of open) openKeys.add(key);
-  if (next !== previous) {
-    postDiagnostic('info', `at-terminal inventory [${next}]`, 'session', null, null);
-  }
-}
-
-/**
- * Tie a session's life to its tab occurrence.
- *
- * `tab.signal` aborts when the tab's record leaves the layout — a real close, a docking away, an
- * unload — and **not** when the body merely stops being the visible one. Registering the
- * listener here rather than in the body's cleanup is the point: the body is unmounted exactly
- * when a close is most likely to arrive, so a listener that lives with the body would miss it.
- *
- * The abort is **cross-checked against the inventory** before it is believed, because a session that
- * dies while its tab is still open is the worse of the two failures and the harder one to notice.
- * A real removal is visible to both witnesses — `TabDomain.sync` aborts the signal from the same
- * layout commit that empties the inventory entry, and the inventory is published first — so an abort
- * that arrives while the frame still lists the tab did not mean "the tab is gone", and acting on it
- * would be acting on evidence the frame itself contradicts.
- */
-export function retainSessionSignal(session: TerminalSession, signal: AbortSignal | undefined): void {
-  if (signal === undefined) return;
-  if (session.signal === signal) {
-    if (signal.aborted) closeOnSignalAbort(session);
-    return;
-  }
-  session.signal = signal;
-  signal.addEventListener('abort', () => closeOnSignalAbort(session));
-  if (signal.aborted) closeOnSignalAbort(session);
-}
-
-/** The occurrence's abort arrived. Believe it only if the inventory agrees the tab is gone. */
-function closeOnSignalAbort(session: TerminalSession): void {
-  if (openKeys.has(session.key)) {
-    postDiagnostic(
-      'info',
-      `at-terminal occurrence-abort-ignored key=${session.key} (tab still listed)`,
-      'session',
-      null,
-      null
-    );
-    return;
-  }
-  disposeSession(session.key, false, 'occurrence-abort');
 }
 
 /**
@@ -926,6 +854,7 @@ export function consume(session: TerminalSession, bytes: Uint8Array): void {
  * bytes would otherwise be replayed into a terminal that never produced them.
  */
 function teardown(session: TerminalSession, notifyHost: boolean): void {
+  session.connectToken += 1;
   session.opened = false;
   // The host mints a new terminalId per session, so the old one is dead the moment this socket
   // goes. Leaving it would have the file tree address a session that no longer exists.
@@ -977,6 +906,7 @@ export async function connectSession(session: TerminalSession): Promise<void> {
   session.trusted = null;
   session.page = 'terminal';
   teardown(session, false);
+  const token = session.connectToken;
   // A new PTY is a new screen, and this is the **only** place the ring is emptied. Every other way
   // a connection ends keeps the screen on purpose (see `teardown`); a fresh shell, though, must not
   // open onto the output of the one that just died.
@@ -1009,7 +939,7 @@ export async function connectSession(session: TerminalSession): Promise<void> {
     notify(session);
     return;
   }
-  if (sessions.get(session.key) !== session) return;
+  if (sessions.get(session.key) !== session || session.connectToken !== token) return;
 
   const WebSocketImpl =
     typeof window !== 'undefined' && typeof window.WebSocket === 'function'
@@ -1032,7 +962,7 @@ export async function connectSession(session: TerminalSession): Promise<void> {
    * see any more; the host then minted a PTY whose only handle was this closure, so nothing ever
    * closed it.
    */
-  if (sessions.get(session.key) !== session) return;
+  if (sessions.get(session.key) !== session || session.connectToken !== token) return;
 
   session.flow = createFlowController({
     onPauseChange: (paused) => sendWs(session, { type: 'terminal.pause', id: TERMINAL_ID, paused })
@@ -1041,7 +971,7 @@ export async function connectSession(session: TerminalSession): Promise<void> {
   notify(session);
 
   // ...and once more after the flush: everything after this point acts on the socket.
-  if (sessions.get(session.key) !== session) {
+  if (sessions.get(session.key) !== session || session.connectToken !== token) {
     session.flow?.reset();
     session.flow = null;
     return;
@@ -1049,13 +979,25 @@ export async function connectSession(session: TerminalSession): Promise<void> {
 
   const socket = new WebSocketImpl(url);
   session.socket = socket;
-  socket.onopen = () =>
+  /*
+   * Binary frames must arrive as `ArrayBuffer`, not as the browser default `Blob`: the frame
+   * handler is synchronous and cannot await `Blob.arrayBuffer()`, so a Blob would be dropped.
+   * Setting this before the socket opens applies to every message event from the first one.
+   */
+  socket.binaryType = 'arraybuffer';
+  socket.onopen = () => {
+    if (session.socket !== socket) return;
     postDiagnostic('info', `at-terminal ws-open key=${session.key} url=${url}`, 'session', null, null);
-  socket.onmessage = (event: { data?: unknown }) => session.frames.handle(event?.data);
+  };
+  socket.onmessage = (event: { data?: unknown }) => {
+    if (session.socket !== socket) return;
+    session.frames.handle(event?.data);
+  };
   // The three socket events are logged because a session that dies while its tab is in the
   // background has no body left to render the state change: without these lines the only evidence
   // is that the terminal is dead when the user comes back, which says nothing about who closed it.
   socket.onerror = () => {
+    if (session.socket !== socket) return;
     postDiagnostic('error', `at-terminal ws-error key=${session.key} url=${url}`, 'session', null, null);
     session.opened = false;
     session.failure = { code: 'websocket-error', message: url, fingerprint: '' };
@@ -1124,49 +1066,47 @@ export function attachEngine(session: TerminalSession, engine: TerminalEngine): 
       engine.writeOutput(bytes, (byteLength) => session.flow?.rendered(byteLength));
     }
   };
-  if (truncated) {
-    engine.writeOutput(RESET_BYTES, () => undefined);
-  }
-  // Batch chunks up to 64KB per write to avoid tens of thousands of engine calls
-  const BATCH_LIMIT = 64 * 1024;
-  let batchBuffer: Uint8Array[] = [];
-  let batchBytes = 0;
-
-  const flushBatch = () => {
-    if (batchBuffer.length === 0) return;
-    if (batchBuffer.length === 1) {
-      const b = batchBuffer[0];
-      engine.writeOutput(b, (byteLength) => session.flow?.rendered(byteLength));
-    } else {
-      const merged = new Uint8Array(batchBytes);
-      let offset = 0;
-      for (const piece of batchBuffer) {
-        merged.set(piece, offset);
-        offset += piece.length;
-      }
-      engine.writeOutput(merged, (byteLength) => session.flow?.rendered(byteLength));
+  try {
+    if (truncated) {
+      engine.writeOutput(RESET_BYTES, () => undefined);
     }
-    batchBuffer = [];
-    batchBytes = 0;
-  };
+    // Batch chunks up to 64KB per write to avoid tens of thousands of engine calls
+    const BATCH_LIMIT = 64 * 1024;
+    let batchBuffer: Uint8Array[] = [];
+    let batchBytes = 0;
 
-  for (const bytes of retained) {
-    batchBuffer.push(bytes);
-    batchBytes += bytes.length;
-    if (batchBytes >= BATCH_LIMIT) flushBatch();
+    const flushBatch = () => {
+      if (batchBuffer.length === 0) return;
+      if (batchBuffer.length === 1) {
+        const b = batchBuffer[0];
+        engine.writeOutput(b, (byteLength) => session.flow?.rendered(byteLength));
+      } else {
+        const merged = new Uint8Array(batchBytes);
+        let offset = 0;
+        for (const piece of batchBuffer) {
+          merged.set(piece, offset);
+          offset += piece.length;
+        }
+        engine.writeOutput(merged, (byteLength) => session.flow?.rendered(byteLength));
+      }
+      batchBuffer = [];
+      batchBytes = 0;
+    };
+
+    for (const bytes of retained) {
+      batchBuffer.push(bytes);
+      batchBytes += bytes.length;
+      if (batchBytes >= BATCH_LIMIT) flushBatch();
+    }
+    flushBatch();
+  } finally {
+    /*
+     * The replay ends here — the loop above is synchronous, so this is the first moment a live chunk
+     * may be written. `writeOutput` appends to xterm's queue in call order, which is exactly the
+     * ordering the backlog needs: every retained byte is queued before any held live byte.
+     */
+    drainBacklog();
   }
-  flushBatch();
-  /*
-   * The replay ends here — the loop above is synchronous, so this is the first moment a live chunk
-   * may be written. `writeOutput` appends to xterm's queue in call order, which is exactly the
-   * ordering the backlog needs: every retained byte is queued before any held live byte.
-   *
-   * Draining synchronously (rather than on a microtask or the replay's last acknowledgement) is
-   * what keeps `consume` from silently swallowing frames that arrive after `attachEngine` returned
-   * — a later callback would make the backlog's lifetime depend on xterm's parse schedule, and a
-   * session detached in between would hold bytes nobody writes.
-   */
-  drainBacklog();
   postDiagnostic(
     'info',
     `at-terminal replay key=${session.key} chunks=${retained.length} bytes=${session.retainedBytes} truncated=${String(truncated)}`,

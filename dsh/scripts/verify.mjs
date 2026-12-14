@@ -58,6 +58,7 @@ import {
   createPingTool,
   createTools
 } from '../tools.js'
+import { RUNTIME_SKILLS } from '../skills.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
@@ -523,7 +524,10 @@ await check('patch', 'cordis.patch.yml inserts this bundle row', async () => {
   let parsed
   try {
     const yaml = await import('js-yaml')
-    parsed = yaml.load(source)
+    const jsTag = yaml.defineScalarTag('tag:yaml.org,2002:js', {
+      resolve: (data) => ({ $js: data })
+    })
+    parsed = yaml.load(source, { schema: yaml.CORE_SCHEMA.withTags(jsTag) })
   } catch (error) {
     throw new Error(
       `cannot parse YAML (${error.message}). Run \`npm install\` in the repository root so js-yaml resolves.`
@@ -540,7 +544,47 @@ await check('patch', 'cordis.patch.yml inserts this bundle row', async () => {
   assert.match(row.id, /^[a-z0-9][a-z0-9-]*$/, 'row id must be a slug')
   assert.equal(row.id, AT_TERMINAL_PLUGIN_ID, 'row id must match AT_TERMINAL_PLUGIN_ID')
 
-  return `row id=${row.id}`
+  const preset = rows.find((candidate) => candidate?.config?.id === 'at-ops')
+  assert.ok(preset, 'patch must declare the at-ops agent preset')
+  assert.equal(preset.name, '@deepseek-ai/dsh-agent-preset', 'at-ops preset is an agent-preset row')
+  const todo = preset.config?.plugins?.find((plugin) => plugin?.id === 'tool-todo')
+  assert.ok(todo, 'at-ops preset must mount tool-todo')
+  assert.equal(todo.config?.allowParallelInProgress, true, 'tool-todo requires allowParallelInProgress')
+
+  const persona = preset.config?.plugins?.find((plugin) => plugin?.id === 'persona')
+  assert.ok(persona, 'at-ops preset must mount persona')
+  assert.equal(persona.name, '@deepseek-ai/dsh-persona', 'at-ops persona must use @deepseek-ai/dsh-persona')
+  const prefix = persona.config?.prefix
+  assert.equal(typeof prefix, 'string', 'at-ops persona.config.prefix must be a string')
+  assert.ok(prefix.trim().length > 200, 'at-ops persona.config.prefix must not be empty or trivial')
+  assert.ok(
+    Buffer.byteLength(prefix, 'utf8') <= 4096,
+    `at-ops persona.config.prefix exceeds 4096 bytes (${Buffer.byteLength(prefix, 'utf8')})`
+  )
+  assert.ok(!/\{\{[^}]*\}\}/.test(prefix), 'at-ops persona.config.prefix must not reference {{...}} prompt variables')
+  assert.ok(
+    !prefix.includes('xwamt/at-series-mcp-hub/skills/super-ops'),
+    'at-ops persona.config.prefix must not cite unreachable external super-ops path'
+  )
+
+  const registeredSkillNames = new Set(RUNTIME_SKILLS.map((skill) => skill.name))
+  const referencedSkills = new Set(
+    Array.from(prefix.matchAll(/`(at-terminal-[a-z0-9-]+)`/g), (match) => match[1])
+  )
+  for (const name of referencedSkills) {
+    assert.ok(registeredSkillNames.has(name), `at-ops persona references unregistered runtime skill "${name}"`)
+  }
+  for (const name of registeredSkillNames) {
+    assert.ok(referencedSkills.has(name), `at-ops persona must route to registered runtime skill "${name}"`)
+  }
+
+  const rootPatchFile = path.resolve(BUNDLE_DIR, '..', 'cordis.patch.yml')
+  if (fs.existsSync(rootPatchFile)) {
+    const rootSource = fs.readFileSync(rootPatchFile, 'utf8')
+    assert.equal(rootSource, source, 'root cordis.patch.yml must stay in sync with dsh/cordis.patch.yml')
+  }
+
+  return `row id=${row.id}; preset at-ops`
 })
 
 /* ---------------------------------- 4. deps ----------------------------------- */
@@ -1040,6 +1084,10 @@ if (sandboxSkipReason !== null) {
     }
     const definitions = createTools({
       version: manifest.version,
+      // `at_terminal_sftp_apply_patch` is opt-in; the execution contract check runs it
+      // with the setting enabled, while the registration gate still proves it is hidden
+      // when `enableApplyPatch` is false.
+      config: { enableApplyPatch: { get: () => true } },
       resolveAgentService: () => mockService,
       resolveJobs: () => loopJobs
     })
@@ -1617,9 +1665,15 @@ await check('client', 'Client half satisfies the browser-bundle contract', async
   )
   assert.equal(typeof plugin.apply, 'function', 'the factory must return a plugin with apply()')
   assert.ok(Array.isArray(plugin.inject), 'the factory must return a plugin with an inject list')
-  for (const service of ['slots', 'sidebarRightTabs', 'locale']) {
+  for (const service of ['slots', 'locale', 'layout', 'shortcuts']) {
     assert.ok(plugin.inject.includes(service), `inject must list "${service}"`)
   }
+  assert.ok(source.includes('sidebar.panellist'), 'client must register a sidebar.panellist entry')
+  assert.ok(
+    source.includes('name: "main"') || source.includes("name: 'main'"),
+    'client must register a main panel'
+  )
+  assert.ok(!source.includes('sidebarRightTabs'), 'client must not register rightbar tab types')
 
   // 4. The terminal chunk, and the property that makes the split worth having.
   //

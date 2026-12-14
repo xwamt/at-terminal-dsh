@@ -97,15 +97,78 @@ export function isOwnTool(name) {
  */
 const decisions = new WeakMap()
 
-/** @param {object} exec @param {'auto-approved' | 'asked'} decision */
-export function recordDecision(exec, decision) {
-  if (exec !== null && typeof exec === 'object') decisions.set(exec, decision)
+/**
+ * Normalise `(serverId, command, cwd)` into the one string a hand-off can be matched on.
+ *
+ * The gate and the tool body must agree on this exact normalisation or a matching call
+ * would be treated as a different one and evaluated twice — the duplication PERF-04
+ * removes. `command` is trimmed because `pre-execute` trims it before deciding, and an
+ * empty `serverId`/`cwd` is absent, not a value.
+ *
+ * @param {{ serverId?: unknown, command?: unknown, cwd?: unknown }} input
+ * @returns {string}
+ */
+export function commandSignature(input = {}) {
+  const serverId = typeof input.serverId === 'string' && input.serverId !== '' ? input.serverId : ''
+  const command = typeof input.command === 'string' ? input.command.trim() : ''
+  const cwd = typeof input.cwd === 'string' && input.cwd !== '' ? input.cwd : ''
+  return JSON.stringify([serverId, command, cwd])
 }
 
-/** @param {object} exec @returns {'auto-approved' | 'asked' | undefined} */
-export function readPreExecuteDecision(exec) {
+/**
+ * @param {object} exec
+ * @param {'auto-approved' | 'asked'} decision
+ * @param {{ signature: string, result: unknown }} [context] the full verdict, when known
+ */
+export function recordDecision(exec, decision, context) {
+  if (exec === null || typeof exec !== 'object') return
+  if (context === undefined) {
+    // Kept for callers that only know the decision. `readPreExecuteDecision` still reads
+    // this shape; `readPreExecuteContext` deliberately refuses it, because a decision
+    // without a verdict cannot let the body skip its own authorization.
+    decisions.set(exec, { decision })
+    return
+  }
+  decisions.set(exec, { decision, signature: context.signature, result: context.result })
+}
+
+/** @param {object} exec @param {string} [expectedSignature] @returns {'auto-approved' | 'asked' | undefined} */
+export function readPreExecuteDecision(exec, expectedSignature) {
   if (exec === null || typeof exec !== 'object') return undefined
-  return decisions.get(exec)
+  const entry = decisions.get(exec)
+  if (entry === undefined) return undefined
+  if (typeof entry === 'string') return entry
+  if (
+    expectedSignature !== undefined &&
+    entry.signature !== undefined &&
+    entry.signature !== expectedSignature
+  ) {
+    return undefined
+  }
+  return entry.decision
+}
+
+/**
+ * Read the full pre-execute verdict for one execution, but only when it was produced for
+ * exactly these arguments.
+ *
+ * A signature mismatch is not a degraded hit — it is the proof that the arguments changed
+ * after the gate decided (middleware rewriting a call, or a bug passing another call's
+ * `exec`). The body must then evaluate again; returning the stale verdict would authorize
+ * a command nobody saw.
+ *
+ * @param {object} exec
+ * @param {string} expectedSignature
+ * @returns {{ decision: 'auto-approved' | 'asked', signature: string, result: unknown } | undefined}
+ */
+export function readPreExecuteContext(exec, expectedSignature) {
+  if (exec === null || typeof exec !== 'object') return undefined
+  if (typeof expectedSignature !== 'string') return undefined
+  const entry = decisions.get(exec)
+  if (entry === undefined || typeof entry === 'string') return undefined
+  if (entry.signature !== expectedSignature) return undefined
+  if (entry.result === undefined) return undefined
+  return { decision: entry.decision, signature: entry.signature, result: entry.result }
 }
 
 /**
@@ -201,32 +264,46 @@ export function createPreExecute({ authorize, formatApprovalCopy } = {}) {
     const command = typeof args.command === 'string' ? args.command.trim() : ''
     if (command === '') return next()
 
+    const input = {
+      serverId: typeof args.serverId === 'string' && args.serverId !== '' ? args.serverId : undefined,
+      command,
+      cwd: typeof args.cwd === 'string' && args.cwd !== '' ? args.cwd : undefined
+    }
+    const signature = commandSignature(input)
+
     let verdict
     try {
-      verdict = await authorize({
-        serverId: typeof args.serverId === 'string' && args.serverId !== '' ? args.serverId : undefined,
-        command,
-        cwd: typeof args.cwd === 'string' && args.cwd !== '' ? args.cwd : undefined
-      })
+      verdict = await authorize(input)
     } catch {
       return next()
     }
 
-    if (verdict?.autoApprove === true) {
-      recordDecision(exec, 'auto-approved')
+    // Two result shapes are supported on purpose: the real composition hands back
+    // `{ server, authorization, resolvedBy }` (what the body needs to skip its own check),
+    // while older/fake collaborators return the flattened approval fields. Reading both
+    // here keeps the gate honest against either, and the stored `result` is always the
+    // verdict object the body will re-use.
+    const autoApprove = verdict?.authorization?.autoApprove ?? verdict?.autoApprove === true
+    const serverLabel = verdict?.server?.label ?? verdict?.serverLabel ?? 'the selected server'
+    const host = verdict?.server?.host ?? verdict?.host ?? ''
+    const destructive = verdict?.authorization?.destructive ?? verdict?.destructive === true
+    const riskSummaries = verdict?.authorization?.riskSummaries ?? verdict?.riskSummaries
+
+    if (autoApprove === true) {
+      recordDecision(exec, 'auto-approved', { signature, result: verdict })
       return { kind: 'allow' }
     }
 
     const copy = formatApprovalCopy({
-      serverLabel: verdict?.serverLabel ?? 'the selected server',
-      host: verdict?.host ?? '',
+      serverLabel,
+      host,
       command,
-      destructive: verdict?.destructive === true,
-      riskSummaries: verdict?.riskSummaries
+      destructive,
+      riskSummaries
     })
     // Recorded *before* the prompt: dispatch only happens after `allowed-once`, so a marker
     // that survives to the body is proof the question was asked and answered.
-    recordDecision(exec, 'asked')
+    recordDecision(exec, 'asked', { signature, result: verdict })
     return { kind: 'ask', reason: copy.reason, displayReason: copy.displayReason }
   }
 }

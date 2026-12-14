@@ -898,6 +898,149 @@ describe('AgentToolService', () => {
     expect(mockConfirmation.confirmCommand).not.toHaveBeenCalled();
   });
 
+  it('reuses the pre-execute verdict and never evaluates the policy twice (PERF-04)', async () => {
+    const policy = { ...server('server-1'), backgroundConnectionAllowed: true, agentCommandTrust: 'policy' as const };
+    const evaluate = vi.fn(async () => ({ action: 'allow' as const, reasonCode: 'policy.allow', evidence: [] }));
+    const execute = vi.fn(async () => ({
+      serverId: 'server-1',
+      serverLabel: 'Production',
+      host: 'server-1.example.com',
+      command: 'uptime',
+      exitCode: 0,
+      stdout: 'ok',
+      stderr: '',
+      durationMs: 1,
+      timedOut: false,
+      truncated: false
+    }));
+    const service = createService({
+      configManager: { getServer: async () => policy, listServers: async () => [policy] } as never,
+      terminalContext: new TerminalContextRegistry(),
+      executor: { execute } as unknown as RemoteCommandExecutor,
+      policyEvaluator: { evaluate }
+    });
+
+    await service.runRemoteCommand({
+      serverId: 'server-1',
+      command: 'uptime',
+      preAuthorized: 'auto-approved',
+      preAuthorizedContext: {
+        decision: 'auto-approved',
+        signature: JSON.stringify(['server-1', 'uptime', '']),
+        result: {
+          server: policy,
+          authorization: { autoApprove: true, destructive: false, riskSummaries: [] },
+          resolvedBy: 'explicit'
+        }
+      }
+    });
+
+    expect(evaluate).not.toHaveBeenCalled();
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-evaluates when the pre-execute context belongs to different arguments (PERF-04)', async () => {
+    const policy = { ...server('server-1'), backgroundConnectionAllowed: true, agentCommandTrust: 'policy' as const };
+    const evaluate = vi.fn(async () => ({ action: 'allow' as const, reasonCode: 'policy.allow', evidence: [] }));
+    const service = createService({
+      configManager: { getServer: async () => policy, listServers: async () => [policy] } as never,
+      terminalContext: new TerminalContextRegistry(),
+      executor: { execute: vi.fn() } as unknown as RemoteCommandExecutor,
+      policyEvaluator: { evaluate }
+    });
+
+    await service.runRemoteCommand({
+      serverId: 'server-1',
+      command: 'rm -rf /tmp/x',
+      preAuthorized: 'auto-approved',
+      preAuthorizedContext: {
+        decision: 'auto-approved',
+        // The gate's verdict was for `uptime`, not this command.
+        signature: JSON.stringify(['server-1', 'uptime', '']),
+        result: {
+          server: policy,
+          authorization: { autoApprove: true, destructive: false, riskSummaries: [] },
+          resolvedBy: 'explicit'
+        }
+      }
+    });
+
+    expect(evaluate).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a stale preAuthorized "asked" verdict when preAuthorizedContext signature mismatches', async () => {
+    const restricted = { ...server('server-1'), backgroundConnectionAllowed: true, agentCommandTrust: 'none' as const };
+    const confirmCommand = vi.fn(async () => false);
+    const execute = vi.fn();
+    const service = createService({
+      configManager: { getServer: async () => restricted, listServers: async () => [restricted] } as never,
+      terminalContext: new TerminalContextRegistry(),
+      executor: { execute } as unknown as RemoteCommandExecutor,
+      confirmation: { confirmCommand } as never
+    });
+
+    await expect(
+      service.runRemoteCommand({
+        serverId: 'server-1',
+        command: 'rm -rf /tmp/x',
+        preAuthorized: 'asked',
+        preAuthorizedContext: {
+          decision: 'asked',
+          signature: JSON.stringify(['server-1', 'echo ok', '']),
+          result: {
+            server: restricted,
+            authorization: { autoApprove: false, destructive: false, riskSummaries: [] },
+            resolvedBy: 'explicit'
+          }
+        }
+      })
+    ).rejects.toThrow();
+
+    expect(confirmCommand).toHaveBeenCalledTimes(1);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('reuses preAuthorizedContext when serverId is "active" and signature matches', async () => {
+    const policy = { ...server('server-1'), backgroundConnectionAllowed: true, agentCommandTrust: 'policy' as const };
+    const evaluate = vi.fn();
+    const execute = vi.fn(async () => ({
+      serverId: 'server-1',
+      serverLabel: 'Production',
+      host: 'server-1.example.com',
+      command: 'uptime',
+      exitCode: 0,
+      stdout: 'ok',
+      stderr: '',
+      durationMs: 1,
+      timedOut: false,
+      truncated: false
+    }));
+    const service = createService({
+      configManager: { getServer: async () => policy, listServers: async () => [policy] } as never,
+      terminalContext: new TerminalContextRegistry(),
+      executor: { execute } as unknown as RemoteCommandExecutor,
+      policyEvaluator: { evaluate }
+    });
+
+    await service.runRemoteCommand({
+      serverId: 'active',
+      command: 'uptime',
+      preAuthorized: 'auto-approved',
+      preAuthorizedContext: {
+        decision: 'auto-approved',
+        signature: JSON.stringify(['active', 'uptime', '']),
+        result: {
+          server: policy,
+          authorization: { autoApprove: true, destructive: false, riskSummaries: [] },
+          resolvedBy: 'explicit'
+        }
+      }
+    });
+
+    expect(evaluate).not.toHaveBeenCalled();
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
   it('answers open_monitor with no-client when nobody is listening, and does not broadcast', async () => {
     // The old answer was `opened: true` unconditionally, so a model could tell the user "the
     // monitor is open" while the broadcast went into an empty set. The presence seam is the

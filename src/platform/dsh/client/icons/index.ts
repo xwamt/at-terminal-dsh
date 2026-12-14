@@ -43,7 +43,16 @@ export { boltMedium, boltRegular, symlinkMedium, symlinkRegular } from './bolt';
 export { guideTerminalArtwork } from './artwork';
 
 /* ---- UI2-07: the toolbar buttons that were text, and the row's visible menu ---- */
-export { exportMedium, exportRegular, importMedium, importRegular } from './transfer';
+export { exportMedium, exportRegular, importMedium, importRegular, uploadMedium, uploadRegular } from './transfer';
 export { overflowMedium, overflowRegular } from './overflow';
+export {
+  brandMarkRegular,
+  editMedium,
+  editRegular,
+  panelLeftRegular,
+  panelRightRegular,
+  plusRegular,
+  searchRegular
+} from './workbench';
 
 export { MEDIUM_STROKE, REGULAR_STROKE, type IconOptions } from './frame';

@@ -625,26 +625,53 @@ describe('dsh Host channel — terminal over the websocket', () => {
     return Buffer.concat([header, mask, masked]);
   }
 
-  /** Parse every complete unmasked text frame the server wrote. */
-  function serverMessages(chunks: Buffer[]): unknown[] {
+  interface ServerFrame {
+    opcode: number;
+    payload: Buffer;
+  }
+
+  /** Parse every complete unmasked frame the server wrote, binary included. */
+  function serverFrames(chunks: Buffer[]): ServerFrame[] {
     const buffer = Buffer.concat(chunks);
-    const out: unknown[] = [];
+    const out: ServerFrame[] = [];
     let offset = 0;
     while (offset + 2 <= buffer.length) {
-      const length = buffer[offset + 1] & 0x7f;
+      const opcode = buffer[offset] & 0x0f;
+      const masked = (buffer[offset + 1] & 0x80) !== 0;
+      let length = buffer[offset + 1] & 0x7f;
       let headerBytes = 2;
-      let payloadLength = length;
       if (length === 126) {
-        payloadLength = buffer.readUInt16BE(offset + 2);
+        if (offset + 4 > buffer.length) break;
+        length = buffer.readUInt16BE(offset + 2);
         headerBytes = 4;
+      } else if (length === 127) {
+        if (offset + 10 > buffer.length) break;
+        length = Number(buffer.readBigUInt64BE(offset + 2));
+        headerBytes = 10;
       }
-      const start = offset + headerBytes;
-      if (start + payloadLength > buffer.length) break;
-      const payload = buffer.subarray(start, start + payloadLength).toString('utf8');
-      if ((buffer[offset] & 0x0f) === 1) out.push(JSON.parse(payload));
-      offset = start + payloadLength;
+      const start = offset + headerBytes + (masked ? 4 : 0);
+      if (start + length > buffer.length) break;
+      out.push({ opcode, payload: buffer.subarray(start, start + length) });
+      offset = start + length;
     }
     return out;
+  }
+
+  /** Parse every complete unmasked text frame the server wrote. */
+  function serverMessages(chunks: Buffer[]): unknown[] {
+    return serverFrames(chunks)
+      .filter((frame) => frame.opcode === 1)
+      .map((frame) => JSON.parse(frame.payload.toString('utf8')) as unknown);
+  }
+
+  /** Decode one `[0x01][idLen][UTF-8 id][raw bytes]` terminal output frame. */
+  function decodeOutputFrame(payload: Buffer): { id: string; bytes: Buffer } {
+    expect(payload[0]).toBe(0x01);
+    const idLength = payload[1];
+    return {
+      id: payload.subarray(2, 2 + idLength).toString('utf8'),
+      bytes: payload.subarray(2 + idLength)
+    };
   }
 
   function openSocket(harness: Harness) {
@@ -688,10 +715,20 @@ describe('dsh Host channel — terminal over the websocket', () => {
   function terminalFace() {
     const calls: Array<[string, unknown]> = [];
     let emit: ((event: unknown) => void) | undefined;
+    let outputRaw: ((data: Buffer) => void) | undefined;
+    let openOptions: Record<string, unknown> | undefined;
     const api = {
-      open(options: { emit: (event: unknown) => void }) {
+      open(options: { emit: (event: unknown) => void; outputRaw?: (data: Buffer) => void }) {
         emit = options.emit;
-        calls.push(['open', { serverId: (options as { serverId?: string }).serverId }]);
+        outputRaw = options.outputRaw;
+        openOptions = options as unknown as Record<string, unknown>;
+        calls.push([
+          'open',
+          {
+            serverId: (options as { serverId?: string }).serverId,
+            ...(typeof options.outputRaw === 'function' ? { outputRaw: 'function' } : {})
+          }
+        ]);
         return Promise.resolve({
           write: (data: string) => void calls.push(['write', data]),
           resize: (rows: number, cols: number) => void calls.push(['resize', [rows, cols]]),
@@ -704,7 +741,13 @@ describe('dsh Host channel — terminal over the websocket', () => {
         return { trusted: true, host: 'h', port: 22 };
       }
     };
-    return { api, calls, emit: (event: unknown) => emit?.(event) };
+    return {
+      api,
+      calls,
+      emit: (event: unknown) => emit?.(event),
+      rawOutput: (data: Buffer) => outputRaw?.(data),
+      openOptions: () => openOptions
+    };
   }
 
   const flushTicks = async () => {
@@ -762,6 +805,97 @@ describe('dsh Host channel — terminal over the websocket', () => {
     expect(frames).toContainEqual(
       expect.objectContaining({ type: 'terminal.error', id: 'a', code: 'host-key-unknown', fingerprint: 'SHA256:abc' })
     );
+    harness.dispose();
+  });
+
+  it('sends terminal.output as a 0x82 binary frame when binaryOutput was negotiated', async () => {
+    const face = terminalFace();
+    const harness = createHarness(undefined, undefined, () => face.api);
+    const ws = openSocket(harness);
+
+    // A non-ASCII id also proves `idLen` is a UTF-8 byte count, not a character count.
+    const id = '终端-a';
+    ws.send({ type: 'terminal.open', id, serverId: 'srv-1', rows: 24, cols: 80, binaryOutput: true });
+    await flushTicks();
+    const before = ws.written.length;
+
+    // PERF-10/3: a binary client gets the zero-copy tap, not a base64 round trip. The fake
+    // service honours `outputRaw` exactly as `services.ts` does.
+    expect(face.openOptions()?.outputRaw).toBeTypeOf('function');
+    const raw = Buffer.concat([Buffer.from('héllo', 'utf8'), Buffer.alloc(300, 0x21)]);
+    face.rawOutput(raw);
+
+    const frames = serverFrames(ws.written.slice(before));
+    expect(frames).toHaveLength(1);
+    expect(frames[0].opcode).toBe(0x2);
+    const decoded = decodeOutputFrame(frames[0].payload);
+    expect(decoded.id).toBe(id);
+    // Four characters, eight UTF-8 bytes: the length field is bytes, as the wire format says.
+    expect(frames[0].payload[1]).toBe(Buffer.byteLength(id, 'utf8'));
+    expect(decoded.bytes).toEqual(raw);
+    // Nothing was sent down the legacy path as well: exactly one frame for one output event.
+    expect(serverMessages(ws.written.slice(before))).toEqual([]);
+    harness.dispose();
+  });
+
+  it('keeps JSON base64 output for a client that did not negotiate binaryOutput', async () => {
+    const face = terminalFace();
+    const harness = createHarness(undefined, undefined, () => face.api);
+    const ws = openSocket(harness);
+    ws.send({ type: 'terminal.open', id: 'old-client', serverId: 'srv-1', rows: 24, cols: 80 });
+    await flushTicks();
+    const before = ws.written.length;
+
+    const raw = Buffer.from('legacy bytes', 'utf8');
+    face.emit({ type: 'output', data: raw.toString('base64') });
+
+    const frames = serverFrames(ws.written.slice(before));
+    expect(frames).toHaveLength(1);
+    expect(frames[0].opcode).toBe(0x1);
+    const message = JSON.parse(frames[0].payload.toString('utf8')) as { type: string; data: string };
+    expect(message.type).toBe('terminal.output');
+    expect(Buffer.from(message.data, 'base64')).toEqual(raw);
+    harness.dispose();
+  });
+
+  it('preserves strict emission order when binary output and JSON status frames interleave', async () => {
+    const face = terminalFace();
+    const harness = createHarness(undefined, undefined, () => face.api);
+    const ws = openSocket(harness);
+    ws.send({ type: 'terminal.open', id: 'a', serverId: 'srv-1', rows: 24, cols: 80, binaryOutput: true });
+    await flushTicks();
+    const before = ws.written.length;
+
+    face.emit({ type: 'output', data: Buffer.from('A').toString('base64') });
+    face.emit({ type: 'status', state: 'connected', text: 'ok' });
+    face.emit({ type: 'output', data: Buffer.from('B').toString('base64') });
+
+    const frames = serverFrames(ws.written.slice(before));
+    expect(frames.map((frame) => frame.opcode)).toEqual([0x2, 0x1, 0x2]);
+    expect(decodeOutputFrame(frames[0].payload).bytes.toString('utf8')).toBe('A');
+    expect((JSON.parse(frames[1].payload.toString('utf8')) as { type: string }).type).toBe('terminal.status');
+    expect(decodeOutputFrame(frames[2].payload).bytes.toString('utf8')).toBe('B');
+    harness.dispose();
+  });
+
+  it('falls back to the JSON frame when a terminal id cannot fit the binary layout', async () => {
+    const face = terminalFace();
+    const harness = createHarness(undefined, undefined, () => face.api);
+    const ws = openSocket(harness);
+    const id = 'x'.repeat(256);
+    ws.send({ type: 'terminal.open', id, serverId: 'srv-1', rows: 24, cols: 80, binaryOutput: true });
+    await flushTicks();
+    const before = ws.written.length;
+
+    // A 256-byte UTF-8 id cannot fit the one-byte length field, so no raw tap is installed;
+    // the legacy emit path still sees the output and falls back to JSON as before.
+    expect(face.openOptions()?.outputRaw).toBeUndefined();
+    face.emit({ type: 'output', data: Buffer.from('long id').toString('base64') });
+
+    const frames = serverFrames(ws.written.slice(before));
+    expect(frames).toHaveLength(1);
+    expect(frames[0].opcode).toBe(0x1);
+    expect(JSON.parse(frames[0].payload.toString('utf8'))).toMatchObject({ type: 'terminal.output', id });
     harness.dispose();
   });
 
@@ -958,6 +1092,22 @@ describe('dsh Host channel — terminal over the websocket', () => {
     face.release();
     await flushTicks();
     expect(ws.frames()).toContainEqual(expect.objectContaining({ type: 'terminal.opened', id: 'a' }));
+    harness.dispose();
+  });
+
+  it('responds to a WebSocket close frame with a 2-byte big-endian 1000 status payload', async () => {
+    const harness = createHarness();
+    const ws = openSocket(harness);
+    ws.written.length = 0;
+
+    // Masked client close frame (opcode 0x8, length 2)
+    const mask = Buffer.from([0x12, 0x34, 0x56, 0x78]);
+    const body = Buffer.from([0x03 ^ mask[0], 0xe8 ^ mask[1]]);
+    ws.socket.emit('data', Buffer.concat([Buffer.from([0x88, 0x82]), mask, body]));
+
+    const closeFrame = ws.written.find((chunk: Buffer) => (chunk[0] & 0x0f) === 0x8);
+    expect(closeFrame).toBeDefined();
+    expect(closeFrame!.subarray(0, 4)).toEqual(Buffer.from([0x88, 0x02, 0x03, 0xe8]));
     harness.dispose();
   });
 });

@@ -21,8 +21,11 @@
 /** Section name. A `tool:` prefix keeps it next to the other tool sections. */
 export const PROMPT_SECTION_NAME = 'tool:at-terminal';
 
-/** The one dynamic fact in the section. Must match `/^[a-z][a-z0-9_]*$/`. */
+/** The dynamic trust-tier fact in the section. Must match `/^[a-z][a-z0-9_]*$/`. */
 export const TRUST_VARIABLE = 'at_terminal_trust';
+
+/** The dynamic active-terminal fact in the section. Must match `/^[a-z][a-z0-9_]*$/`. */
+export const ACTIVE_TARGET_VARIABLE = 'at_terminal_active_target';
 
 /** How many servers the fact names before it stops listing them. */
 const TRUST_LIMIT = 5;
@@ -35,7 +38,10 @@ const TRUST_LIMIT = 5;
  */
 const TRUST_UNREAD = 'not read yet (call at_terminal_list_ssh_servers)';
 
+const ACTIVE_TARGET_NONE = 'none connected';
+
 let cachedTrust = TRUST_UNREAD;
+let cachedActiveTarget = ACTIVE_TARGET_NONE;
 
 /**
  * Tools whose usefulness depends on a configured SSH server.
@@ -80,7 +86,8 @@ A result larger than the inline budget is written to a file and its spillPath is
 
 When several servers are connected, name serverId on every write or execute call (sftp_write_file, sftp_create_file, sftp_create_directory, sftp_rename, sftp_delete, run_remote_command). Those calls refuse to guess rather than act on the wrong host. Read calls and open_monitor may omit it: they use the active terminal and report resolvedBy as "implicit" with the candidate list, or "single-connected" when only one server was connected.
 
-Servers and trust right now: {{${TRUST_VARIABLE}}}`
+Servers and trust right now: {{${TRUST_VARIABLE}}}
+Active terminal right now: {{${ACTIVE_TARGET_VARIABLE}}}`
 }
 
 /** The standard-preset text: the host owns `job_output` / `job_kill`. */
@@ -99,10 +106,20 @@ export const PROMPT_SECTION_TEXT_FALLBACK = buildSectionText({
  *
  * @param {{ view?: (scope: unknown) => Map<string, unknown> } | Iterable<string> | undefined} toolSet
  * @param {unknown} [scope]
+ * @param {(scope: unknown) => Iterable<string> | undefined} [fallback]
  * @returns {string[] | undefined}
  */
-function visibleToolNames(toolSet, scope) {
-  if (toolSet === undefined || toolSet === null) return undefined
+function visibleToolNames(toolSet, scope, fallback) {
+  if (toolSet === undefined || toolSet === null) {
+    if (typeof fallback !== 'function') return undefined
+    try {
+      const names = fallback(scope)
+      if (names === undefined || names === null || typeof names === 'string') return undefined
+      return Array.isArray(names) ? names : [...names]
+    } catch {
+      return undefined
+    }
+  }
   try {
     const view = typeof toolSet.view === 'function' ? toolSet.view(scope) : toolSet
     if (view === undefined || view === null) return undefined
@@ -128,15 +145,15 @@ function visibleToolNames(toolSet, scope) {
  * @param {unknown} toolSet
  * @param {unknown} [scope]
  */
-export function hasVisibleAtTerminalTool(toolSet, scope) {
-  const names = visibleToolNames(toolSet, scope)
+export function hasVisibleAtTerminalTool(toolSet, scope, fallback) {
+  const names = visibleToolNames(toolSet, scope, fallback)
   if (names === undefined) return true
   return SERVER_TOOL_NAMES.some((name) => names.includes(name))
 }
 
 /** The job pair visible to this step; the host pair is the default because it is the standard preset. */
-function visibleJobToolNames(toolSet, scope) {
-  const names = visibleToolNames(toolSet, scope)
+function visibleJobToolNames(toolSet, scope, fallback) {
+  const names = visibleToolNames(toolSet, scope, fallback)
   if (names !== undefined && names.includes('at_terminal_job_output')) {
     return { output: 'at_terminal_job_output', kill: 'at_terminal_job_kill' }
   }
@@ -179,6 +196,54 @@ export function trustFact() {
   return cachedTrust;
 }
 
+function formatTerminalSummary(terminal) {
+  const name = terminal?.label ?? terminal?.serverId ?? 'unnamed';
+  const serverId = terminal?.serverId ?? 'unknown';
+  return `${name} (serverId=${serverId}, connected=${Boolean(terminal?.connected)})`;
+}
+
+/** One bounded ASCII line describing the currently focused / default connected terminal. */
+function describeActiveTarget(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') {
+    return ACTIVE_TARGET_NONE;
+  }
+  const focused = snapshot.focusedTerminal;
+  const def = snapshot.defaultConnectedTerminal;
+  const connected = Array.isArray(snapshot.connectedTerminals) ? snapshot.connectedTerminals : [];
+
+  if (focused && focused.connected) {
+    const otherCount = connected.filter((c) => c?.terminalId !== focused.terminalId).length;
+    return `${formatTerminalSummary(focused)}${otherCount > 0 ? `, +${otherCount} other connected` : ''}`;
+  }
+  if (focused) {
+    if (def && def.connected && def.terminalId !== focused.terminalId) {
+      const otherCount = connected.filter((c) => c?.terminalId !== def.terminalId).length;
+      const defName = def.label ?? def.serverId ?? 'unnamed';
+      const defId = def.serverId ?? 'unknown';
+      return `${formatTerminalSummary(focused)}; default connected: ${defName} (serverId=${defId})${otherCount > 0 ? `, +${otherCount} more` : ''}`;
+    }
+    return formatTerminalSummary(focused);
+  }
+  if (def && def.connected) {
+    const otherCount = connected.filter((c) => c?.terminalId !== def.terminalId).length;
+    const defName = def.label ?? def.serverId ?? 'unnamed';
+    const defId = def.serverId ?? 'unknown';
+    return `none focused; default connected: ${defName} (serverId=${defId})${otherCount > 0 ? `, +${otherCount} more` : ''}`;
+  }
+  return ACTIVE_TARGET_NONE;
+}
+
+/** Refresh the active terminal fact from a `TerminalContextRegistry` snapshot. */
+export function updateActiveTargetFact(snapshot) {
+  cachedActiveTarget = describeActiveTarget(snapshot);
+  return cachedActiveTarget;
+}
+
+/** The current active terminal fact. Synchronous by contract with `assemble()`. */
+export function activeTargetFact() {
+  return cachedActiveTarget;
+}
+
 /**
  * Whether the section actually reached the host's registry, as one line.
  *
@@ -213,9 +278,9 @@ export function sectionStatusText() {
  * and `dsh-system-prompt` drops it, so a no-server session pays neither schemas nor guidance.
  * With no `toolSet` (registration-time inspection, older host) it stays visible — fail-open.
  *
- * @param {{ order: number }} options
+ * @param {{ order: number, visibleTools?: (scope: unknown) => Iterable<string> | undefined }} options
  */
-export function promptSection({ order }) {
+export function promptSection({ order, visibleTools } = {}) {
   if (!Number.isFinite(order)) {
     throw new TypeError(
       'at-terminal: the prompt section needs a finite order; ctx.systemPrompt.getSectionOrder("TOOL_BASH") returned nothing'
@@ -225,8 +290,8 @@ export function promptSection({ order }) {
     name: PROMPT_SECTION_NAME,
     order,
     text: ({ scope, toolSet } = {}) => {
-      if (!hasVisibleAtTerminalTool(toolSet, scope)) return ''
-      const jobs = visibleJobToolNames(toolSet, scope)
+      if (!hasVisibleAtTerminalTool(toolSet, scope, visibleTools)) return ''
+      const jobs = visibleJobToolNames(toolSet, scope, visibleTools)
       return jobs.output === 'at_terminal_job_output' ? PROMPT_SECTION_TEXT_FALLBACK : PROMPT_SECTION_TEXT
     }
   };

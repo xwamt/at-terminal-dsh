@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error plain-JS host module
-import { PROMPT_SECTION_NAME, PROMPT_SECTION_TEXT, PROMPT_SECTION_TEXT_FALLBACK, TRUST_VARIABLE, hasVisibleAtTerminalTool, promptSection, trustFact, updateTrustFact } from '../../dsh/prompt.js';
+import { ACTIVE_TARGET_VARIABLE, PROMPT_SECTION_NAME, PROMPT_SECTION_TEXT, PROMPT_SECTION_TEXT_FALLBACK, TRUST_VARIABLE, activeTargetFact, hasVisibleAtTerminalTool, promptSection, trustFact, updateActiveTargetFact, updateTrustFact } from '../../dsh/prompt.js';
 
 /**
  * The prompt section.
@@ -19,13 +19,14 @@ describe('the prompt section', () => {
     expect(section.name.startsWith('tool:')).toBe(true);
   });
 
-  it('names exactly one variable, and it is the one this bundle registers', () => {
+  it('names the registered prompt variables, and both match the host grammar', () => {
     const references = PROMPT_SECTION_TEXT.match(/\{\{[^}]*\}\}/g) ?? [];
 
-    expect(references).toEqual([`{{${TRUST_VARIABLE}}}`]);
+    expect(references).toEqual([`{{${TRUST_VARIABLE}}}`, `{{${ACTIVE_TARGET_VARIABLE}}}`]);
     // The host's own rule: /^[a-z][a-z0-9_]*$/ in dsh-system-prompt. An invalid name throws
     // at `variable()` registration, before any of this is reachable.
     expect(TRUST_VARIABLE).toMatch(/^[a-z][a-z0-9_]*$/);
+    expect(ACTIVE_TARGET_VARIABLE).toMatch(/^[a-z][a-z0-9_]*$/);
   });
 
   it('states the rules the tool descriptions no longer repeat', () => {
@@ -93,6 +94,20 @@ describe('the prompt section', () => {
     expect(hasVisibleAtTerminalTool(['at_terminal_ping', 'at_terminal_run_remote_command'])).toBe(true);
   });
 
+  it('can read visibility from a registry callback when the host omits toolSet', () => {
+    const residentOnly = promptSection({
+      order: 1000,
+      visibleTools: () => ['at_terminal_ping', 'at_terminal_get_agent_execution_status']
+    });
+    expect(residentOnly.text({})).toBe('');
+
+    const withServerTool = promptSection({
+      order: 1000,
+      visibleTools: () => ['at_terminal_ping', 'at_terminal_run_remote_command']
+    });
+    expect(withServerTool.text({})).toContain('AT Terminal acts');
+  });
+
   it('sends a local file through localPath, and says an upload asks even at full trust', () => {
     // The door itself. A model that never learns `localPath` exists is back to inlining: a
     // 7.3 MB binary is ~10 MB of base64 in one call, which no context survives.
@@ -147,5 +162,57 @@ describe('the trust fact', () => {
 
   it('falls back to the id when a server has no label', () => {
     expect(updateTrustFact([{ id: 'srv-9', agentCommandTrust: 'none' }])).toBe('srv-9 (none)');
+  });
+});
+
+describe('the active target fact', () => {
+  it('defaults to none connected for missing or empty snapshots', () => {
+    expect(updateActiveTargetFact(undefined)).toBe('none connected');
+    expect(activeTargetFact()).toBe('none connected');
+    expect(updateActiveTargetFact({ connectedTerminals: [], knownTerminals: [] })).toBe('none connected');
+  });
+
+  it('describes a single focused connected terminal', () => {
+    const fact = updateActiveTargetFact({
+      focusedTerminal: { terminalId: 't-1', serverId: 'srv-1', label: 'prod-01', connected: true },
+      defaultConnectedTerminal: { terminalId: 't-1', serverId: 'srv-1', label: 'prod-01', connected: true },
+      connectedTerminals: [{ terminalId: 't-1', serverId: 'srv-1', label: 'prod-01', connected: true }]
+    });
+
+    expect(fact).toBe('prod-01 (serverId=srv-1, connected=true)');
+    expect(activeTargetFact()).toBe(fact);
+  });
+
+  it('notes additional connected terminals alongside the focused one', () => {
+    const fact = updateActiveTargetFact({
+      focusedTerminal: { terminalId: 't-1', serverId: 'srv-1', label: 'prod-01', connected: true },
+      connectedTerminals: [
+        { terminalId: 't-1', serverId: 'srv-1', label: 'prod-01', connected: true },
+        { terminalId: 't-2', serverId: 'srv-2', label: 'staging-01', connected: true },
+        { terminalId: 't-3', serverId: 'srv-3', label: 'db-01', connected: true }
+      ]
+    });
+
+    expect(fact).toBe('prod-01 (serverId=srv-1, connected=true), +2 other connected');
+  });
+
+  it('shows the default connected server when the focused terminal is disconnected or absent', () => {
+    expect(
+      updateActiveTargetFact({
+        focusedTerminal: { terminalId: 't-1', serverId: 'srv-1', label: 'prod-01', connected: false },
+        defaultConnectedTerminal: { terminalId: 't-2', serverId: 'srv-2', label: 'staging-01', connected: true },
+        connectedTerminals: [{ terminalId: 't-2', serverId: 'srv-2', label: 'staging-01', connected: true }]
+      })
+    ).toBe('prod-01 (serverId=srv-1, connected=false); default connected: staging-01 (serverId=srv-2)');
+
+    expect(
+      updateActiveTargetFact({
+        defaultConnectedTerminal: { terminalId: 't-2', serverId: 'srv-2', label: 'staging-01', connected: true },
+        connectedTerminals: [
+          { terminalId: 't-2', serverId: 'srv-2', label: 'staging-01', connected: true },
+          { terminalId: 't-3', serverId: 'srv-3', label: 'db-01', connected: true }
+        ]
+      })
+    ).toBe('none focused; default connected: staging-01 (serverId=srv-2), +1 more');
   });
 });

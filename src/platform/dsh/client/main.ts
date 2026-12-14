@@ -1,5 +1,5 @@
 /**
- * AT Terminal — dsh Client half entry (DSH-19/20, M3/M4).
+ * AT Terminal — dsh Client half entry.
  *
  * Compiled by `node dsh/esbuild.dsh.mjs` into `dsh/client.js`, a single lazy
  * ModuleLoader factory: the build wraps this module's exports in
@@ -8,34 +8,23 @@
  * reused `webview/terminal` building blocks and the three stylesheets — bundled
  * in, because the runtime module table guarantees nothing beyond the baseline.
  *
- * Registration mirrors the committed contract, verified against the installed
- * Harness (docs/research/2026-09-29-dsh-sidebar-right-contract.md):
+ * The 0.4.0 shape is the global-panel pair DSH specifies:
  *
- * - **two** right-sidebar tab types via `ctx.sidebarRightTabs.register`, both under
- *   our own kinds, leaving the official `terminal` kind untouched — 资产 (the
- *   manager, the column's default page) and 终端 (one connection, `multiple: true`);
- * - a pane **body** and a chip **title** for each, through the two-stage
- *   `ctx.slots.inject → ctx.slots.register` path, keyed by each definition's `id`;
- * - the session lifetime: `ctx.sidebarRight.registerCloseHandler` for the frame's own
- *   removal path, `ctx.sidebarRight.openTabs` as the authoritative open-tab inventory
- *   that holds a background connection alive and reaps what is closed, and
- *   `sessions.ts` for the state itself;
- * - the page switches and the two connection commands on the official `shortcuts`
- *   registry, which the reference panel derives its list from — this plugin keeps no
- *   second copy of the bindings;
- * - the stylesheet injected once per page, guarded by element id so
- *   enable/disable cycles cannot stack copies.
+ * - a `sidebar.panellist` row (`id='at-terminal'`, `order=5`) supplies the left
+ *   sidebar entry and its icon component;
+ * - a `main` keyed panel under the same id is the workspace: its own tab strip
+ *   over the asset manager, live terminal/SFTP sessions and the monitor page;
+ * - `workspace.ts` holds tab identities and selection outside React, because
+ *   `main` unmounts its selected key whenever another panel is selected;
+ * - the page switches and the new-terminal command stay on the official
+ *   `shortcuts` registry;
+ * - the stylesheet remains a lazy chunk, injected by the first surface that
+ *   renders, guarded by element id so enable/disable cycles cannot stack copies.
  */
 
 import React, { useEffect, useRef, useState } from 'react';
 import {
   announceToHost,
-  ID,
-  ID_SESSION,
-  ID_MONITOR,
-  KIND,
-  KIND_SESSION,
-  KIND_MONITOR,
   installDiagnostics,
   postDiagnostic,
   listenMonitorEvents,
@@ -43,7 +32,8 @@ import {
   getAgentExecutionStatusRpc
 } from './channel';
 import { NS, en, zh } from './i18n';
-import { AtTerminalBody, AtTerminalTitle, wrapWithLocale, type FileActionsService } from './body';
+import { AtTerminalBody, wrapWithLocale, type FileActionsService } from './body';
+import { AtTerminalSessionBody } from './body-session';
 import {
   resolveServerMenuActions,
   resolveSftpMenuActions,
@@ -52,14 +42,14 @@ import {
   SFTP_ENTRY_MENU_TARGET,
   type ContextMenuService
 } from './menuFocus';
-import { AtTerminalSessionBody, forgetRememberedSftpFile } from './body-session';
-import { AtTerminalMonitorBody, AtTerminalMonitorTitle } from './views/monitorPane';
+import { forgetRememberedSftpFile } from './body-session';
 import { AtTerminalCommandRow, TOOL_RUN_REMOTE_COMMAND } from './views/toolCall';
 import { MonitorHudWidget } from './views/monitorHud';
+import { startVisibilityAwarePolling } from './views/monitorPane';
 import {
   disposeAllSessions,
   disposeSession,
-  retainSessions,
+  retainSessionKeys,
   stashSessionSeed,
   subscribeActiveTerminal,
   getActiveTerminalState,
@@ -68,11 +58,18 @@ import {
 import { clearAllTabState, clearTabState } from './tabState';
 import { disposeStyles, withStyles } from './stylesGate';
 import { setFormatLocale } from './localeFormat';
-import { gaugeRegular, guideTerminalArtwork } from './icons';
+import { gaugeRegular } from './icons';
 import type { AgentAuditSummary, AgentExecutionSnapshot, HardwareMetrics, Translate } from './models';
 import type { PanelMode } from './views/shared';
 import { h } from './views/shared';
 import { AtTerminalSettingsTab } from './views/settingsTab';
+import { createWorkspaceStore } from './workspace';
+import { createChatSessionController, type ChatSessionsService, type ChatWorkspacesService, type ChatUiWorkspaceService } from './chatSession';
+import { AtTerminalWorkspace } from './views/workspace';
+import { AtTerminalPanelIcon } from './views/panelIcon';
+import { AtTerminalChatSlot } from './views/chatPanel';
+import { closeLegacyTabs, type LegacySidebarRight } from './legacyTabs';
+import { PANEL_ID } from './panel';
 
 /** The narrow slice of the client context this plugin touches. */
 export interface ClientContext {
@@ -81,24 +78,16 @@ export interface ClientContext {
     bind(ns: string): Translate;
     register(ns: string, dicts: { zh: Record<string, string>; en: Record<string, string> }): () => void;
     /** Optional in the host's service directory — probed, never assumed. See `apply`. */
-    getLocale?: () => string;
+    getLocale?: () => string | { active?: string };
   };
   shortcuts: {
     register(command: ShortcutCommand): () => void;
   };
-  sidebarRightTabs: {
-    register(definition: Record<string, unknown>): () => void;
-  };
-  sidebarRight: {
-    openTab(kind: string, options?: Record<string, unknown>): unknown;
-    openTabFromTarget(kind: string, target: unknown): void;
-    float?(tabId: string, rect?: { width?: number; height?: number; x?: number; y?: number }): void;
-    registerCloseHandler(
-      kind: string,
-      handler: (sessionId: string, tab: { id: string; contentId?: unknown }) => void
-    ): () => void;
-    openTabs: {
-      getSnapshot(): ReadonlyArray<{ sessionId?: unknown; tabId?: unknown; kind?: unknown; contentId?: unknown }>;
+  /** Layout service: selection of the centre `main` panel and its observable state. */
+  layout: {
+    selectPanel(panelId: string | null): void;
+    panelInfo: {
+      getSnapshot(): { activePanelId: string | null };
       subscribe(listener: () => void): () => void;
     };
   };
@@ -115,6 +104,8 @@ export interface ClientContext {
   get?(name: string): unknown;
   /** Optional-dependency form: the callback runs only if/when every named service exists. */
   inject?(deps: string[], callback: (scoped: ClientContext) => unknown): unknown;
+  /** Cordis service lifecycle event; used to attach late-published workspace services. */
+  on?(event: string, listener: (name: string, value: unknown) => void): () => void;
   contextMenus?: ContextMenuService;
   fileActions?: FileActionsService;
 }
@@ -126,7 +117,7 @@ export interface ClientContext {
  * for a Context implementation that only exposes services as properties. `undefined` is the
  * answer in both failure cases, which is what every caller treats as "use the old path".
  */
-function optionalService<T>(ctx: ClientContext, name: 'contextMenus' | 'fileActions'): T | undefined {
+function optionalService<T>(ctx: ClientContext, name: string): T | undefined {
   if (typeof ctx.get === 'function') {
     // `ctx.get` is authoritative when present: reading `ctx.contextMenus` directly on a
     // Cordis context throws for an undeclared/unprovided service ("cannot get property
@@ -135,8 +126,7 @@ function optionalService<T>(ctx: ClientContext, name: 'contextMenus' | 'fileActi
   }
   // Context doubles without a `get` (older fakes, non-Cordis harnesses) expose the service
   // as a plain object property.
-  const direct = name === 'contextMenus' ? ctx.contextMenus : ctx.fileActions;
-  return direct as T | undefined;
+  return (ctx as unknown as Record<string, unknown>)[name] as T | undefined;
 }
 
 /**
@@ -302,10 +292,14 @@ function panelBodies(): HTMLElement[] {
  * returning `null` then leaves the gesture alone rather than guessing which pane to move.
  */
 function activeBody(target: Element | null): HTMLElement | null {
-  const fromTarget = target?.closest<HTMLElement>('[data-at-terminal-body]') ?? null;
+  const fromTarget = target?.closest<HTMLElement>('[data-at-terminal-body], [data-at-terminal-workspace]') ?? null;
   if (fromTarget !== null) return fromTarget;
   const bodies = panelBodies();
-  return bodies.length === 1 ? (bodies[0] as HTMLElement) : null;
+  if (bodies.length === 1) return bodies[0] as HTMLElement;
+  if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    return document.querySelector<HTMLElement>('[data-at-terminal-workspace]');
+  }
+  return null;
 }
 
 /**
@@ -338,9 +332,14 @@ function focusedServerId(body: HTMLElement): string {
     const row = body.querySelector<HTMLElement>('[data-at-terminal-row][aria-selected="true"]');
     return row?.getAttribute('data-at-terminal-row') ?? '';
   }
-  if (page !== 'terminal' && page !== 'sftp') return '';
-  const select = body.querySelector<HTMLSelectElement>('[data-at-terminal-action="term-select"]');
-  return typeof select?.value === 'string' ? select.value : '';
+  if (page === 'terminal' || page === 'sftp') {
+    const select = body.querySelector<HTMLSelectElement>('[data-at-terminal-action="term-select"]');
+    return typeof select?.value === 'string' ? select.value : '';
+  }
+  const railRow = body.querySelector<HTMLElement>('[data-at-terminal-rail-row][aria-selected="true"]');
+  if (railRow !== null) return railRow.getAttribute('data-at-terminal-rail-row') ?? '';
+  const termSelect = body.querySelector<HTMLSelectElement>('[data-at-terminal-action="term-select"]');
+  return typeof termSelect?.value === 'string' ? termSelect.value : '';
 }
 
 /**
@@ -383,14 +382,12 @@ function modeCommand(t: Translate, mode: PanelMode, digit: string): ShortcutComm
 }
 
 /**
- * 「资产」 — reveal the server manager's tab.
+ * 「资产」 — select the workspace and reveal its fixed home tab.
  *
- * Not a page switch: 资产 is its own tab kind, and `openTab(KIND)` on a `multiple: false` type lands
- * on the already-open tab rather than minting a second one (`placeTab` gives every open the same
- * fixed content address, and the frame's own `findContentTab` resolves it). So this command is
- * `handled` with a `run` that cannot fail in a way the user needs to hear about — the frame only
- * throws when there is no surface to place a tab into, and the tab is already there in that case
- * only if it is open, which means there is one.
+ * There is no frame tab to reveal any more: the workspace store owns the page
+ * selection, and `ensureAssets` is idempotent (it keeps the assets tab first).
+ * Failure to select the main panel is already swallowed by `showWorkspace`, so
+ * this command always answers `handled` rather than leaving a dead keystroke.
  */
 function assetsCommand(t: Translate, revealAssets: () => void): ShortcutCommand {
   return {
@@ -403,102 +400,6 @@ function assetsCommand(t: Translate, revealAssets: () => void): ShortcutCommand 
     regions: ['page', 'editable', 'terminal'],
     modals: [],
     resolve: () => ({ status: 'handled', run: revealAssets })
-  };
-}
-
-/* --------------------------------- the types --------------------------------- */
-
-/**
- * The 资产 tab type's registry definition.
- *
- * No `priority`: the default band is `extension`, which pairs with (rather than replaces) a
- * `builtin` holding the same kind — and we hold our own kind anyway. No `patterns`: this tab claims
- * no resource address, so it is reached from the guide rather than by opening a
- * `dsh-resource://` address. `guide[].order` and `guide[].title` are required by the registry;
- * `description` and `icon` are not, and we omit the icon rather than borrow an official component
- * from outside the frozen module baseline.
- *
- * ## Why `multiple: false`, and why this is the only guide entry
- *
- * Two reasons that turn out to be the same one. The asset list is a **manager**: two copies of the
- * same list in one pane is a defect a user can see, and a fixed content address is what makes
- * re-opening it *reveal* the tab instead of duplicating it. And the frame picks the right column's
- * default page from the registered guide entries — `defaultSeed` uses the sole entry's kind when
- * there is exactly one, and the guide otherwise — so keeping exactly one entry here is what makes
- * 资产 the page the column opens with, while the 终端 kind (see `sessionDefinition`) contributes
- * none and stays reachable only by the gesture that names a server.
- */
-export function definition(t: Translate): Record<string, unknown> {
-  return {
-    id: ID,
-    kind: KIND,
-    multiple: false,
-    title: () => t('type.label'),
-    guide: [
-      {
-        id: 'at-terminal',
-        order: 50,
-        title: () => t('guide.title'),
-        description: () => t('guide.description'),
-        /*
-         * The two fields that make the standard guide card look finished (UI2-06).
-         *
-         * Without `icon` the card renders the registry's placeholder square — the one card in the
-         * column that looks unfinished. Without `commandId` it renders no shortcut, even though
-         * this panel has one. Both fields are what the host's own `sidebar-files` entry supplies,
-         * which is how the shape was confirmed rather than guessed.
-         *
-         * The artwork is 26px and drawn at 1.5px on its own artboard; see `icons/artwork.ts` for
-         * why the 16px glyph is not scaled up into this slot.
-         */
-        icon: guideTerminalArtwork,
-        commandId: 'atTerminal.mode.assets'
-      }
-    ]
-  };
-}
-
-/**
- * The 终端 tab type: one live connection, one `multiple` instance per open.
- *
- * `multiple: true` is what makes a second terminal possible at all — the registry's own words:
- * *"A tab type can declare `multiple: true` for independent instances such as terminals. Each open
- * receives a distinct content address, so placement and docking preserve those instances; ordinary
- * pages retain per-pane uniqueness."* The implementation is one line —
- * `definition.multiple === true ? \`${pageAddress(kind)}/${randomUUID()}\` : pageAddress(kind)` — so
- * without it every open lands on **one** fixed address and the sidebar treats them as the same page.
- *
- * **No guide entry, deliberately.** Every entry on that list becomes a door in the column's guide
- * *and* a candidate for the default page; this kind needs a server to be worth opening, and an
- * entry here would offer a nameless door onto an empty terminal. It is opened by the gesture that
- * names one — a row double-click on 资产, or `atTerminal.newTab`.
- *
- * `keepMounted` is deliberately **not** set either. It was tried first, on the reasoning that a
- * background tab's body must survive being hidden. In the app that made the panel flash once and go
- * blank: the frame retains a visited body by moving it into a hidden background subtree, and one
- * React component per tab had no registry to keep its socket alive. The right answer is the one the
- * official `terminal` type uses — keep the *connection* outside React (`sessions.ts`) and let the
- * body come and go — which is what this now does.
- */
-export function sessionDefinition(t: Translate): Record<string, unknown> {
-  return {
-    id: ID_SESSION,
-    kind: KIND_SESSION,
-    multiple: true,
-    title: () => t('session.label')
-  };
-}
-
-/**
- * The 监控 tab type: hardware metrics & agent execution monitor.
- * Single instance, reveals or floats independently.
- */
-export function monitorDefinition(t: Translate): Record<string, unknown> {
-  return {
-    id: ID_MONITOR,
-    kind: KIND_MONITOR,
-    multiple: false,
-    title: () => t('monitor.title')
   };
 }
 
@@ -845,11 +746,17 @@ function MonitorHudContainer(props: {
         }
       });
     };
-    fetchLatest();
-    const interval = setInterval(fetchLatest, 4000);
+    /*
+     * `visible` only says the HUD window is on screen; it says nothing about the browser tab.
+     * A minimised window or a background tab still had this interval probing the host every
+     * four seconds for pixels nobody could see. The visibility-aware scheduler adds that second
+     * gate without weakening the first: this effect still only runs while the HUD is visible,
+     * and it re-runs (fetching immediately) when the HUD is switched back on.
+     */
+    const stopPolling = startVisibilityAwarePolling(fetchLatest, 4000);
     return () => {
       unmounted = true;
-      clearInterval(interval);
+      stopPolling();
     };
   }, [activeServerId, visible]);
 
@@ -879,17 +786,35 @@ function MonitorHudContainer(props: {
 /* ---------------------------------- apply ------------------------------------ */
 
 /**
- * Required browser services. `sidebarRightTabs` is the tab-type registry, `slots` the seat registry,
- * `locale` the dictionaries above and `shortcuts` the command registry the page switches and the
- * two connection commands are registered into, and `sidebarRight` the frame's navigation face —
- * needed because opening another instance of our own tab types is a frame operation, not a registry
- * one, and because the open-tab inventory it publishes is what decides whether a background
- * connection lives.
+ * Required browser services. `slots` is the seat registry, `locale` the dictionaries,
+ * `shortcuts` the command registry, and `layout` the main-panel selection service.
  *
- * `shortcuts` and `sidebarRight` come last because they are the only two this plugin merely *calls
- * into*; the others are read while rendering, so they must resolve first.
+ * The workspace itself is page-scoped state, not a host service: it is created below
+ * and handed to the `main` registration through `inject.hooks.workspace`.
  */
-export const inject = ['slots', 'sidebarRightTabs', 'locale', 'shortcuts', 'sidebarRight'];
+export const inject = ['slots', 'locale', 'shortcuts', 'layout'];
+
+/**
+ * Test seam for the full asset manager body.
+ *
+ * The final layout keeps the asset manager as an overlay opened from the persistent rail;
+ * the bundle suite still drives that body directly so the create/edit/import/export
+ * workflows stay covered. Production never calls this export.
+ */
+export function createAssetManagerBody(
+  t: Translate,
+  extras: Record<string, unknown> = {}
+): (props: Record<string, unknown>) => unknown {
+  return wrapWithLocale(withStyles(AtTerminalBody), t, extras as never);
+}
+
+/** Test seam for the terminal/SFTP body; production renders it through the workspace. */
+export function createSessionBodyForTests(
+  t: Translate,
+  extras: Record<string, unknown> = {}
+): (props: Record<string, unknown>) => unknown {
+  return wrapWithLocale(withStyles(AtTerminalSessionBody), t, extras as never);
+}
 
 /** Client plugin body. Every registration is owned by an effect, so unloading removes it. */
 export function apply(ctx: ClientContext): void {
@@ -906,7 +831,8 @@ export function apply(ctx: ClientContext): void {
    */
   if (typeof ctx.locale.getLocale === 'function') {
     try {
-      setFormatLocale(ctx.locale.getLocale());
+      const locale = ctx.locale.getLocale();
+      setFormatLocale(typeof locale === 'string' ? locale : locale?.active);
     } catch {
       // A locale service that throws on read is not worth failing activation over.
     }
@@ -993,60 +919,93 @@ export function apply(ctx: ClientContext): void {
    * treats a missing result as "use `saveBytes`", which is the 0.2.1 behaviour exactly.
    */
   const fileActions = (): FileActionsService | undefined => optionalService(ctx, 'fileActions');
-  ctx.effect(() => ctx.sidebarRightTabs.register(definition(t)), 'at-terminal: assets tab type');
-  ctx.effect(
-    () => ctx.sidebarRightTabs.register(sessionDefinition(t)),
-    'at-terminal: session tab type'
-  );
-  ctx.effect(
-    () => ctx.sidebarRightTabs.register(monitorDefinition(t)),
-    'at-terminal: monitor tab type'
-  );
 
-  /* ------------------------------- the commands ------------------------------ */
-
-  // Registered before the seats so the reference panel lists them from the first activation; each
-  // disposer is the registry's own, so unloading removes the rows.
-  for (const { mode, digit } of MODE_COMMANDS) {
-    ctx.effect(
-      () => ctx.shortcuts.register(modeCommand(t, mode, digit)),
-      `at-terminal: ${mode} shortcut`
-    );
+  /*
+   * One-time upgrade cleanup: AT Terminal 0.3.x created right-sidebar tabs through
+   * `ctx.sidebarRightTabs`. Those tab types are gone in 0.4.0, but the right
+   * sidebar persists their layout records. Close the ones the public face can reach
+   * (the on-screen Session); the release note covers dormant Sessions, which no
+   * public cross-session close API can address.
+   */
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['sidebarRight'], (scoped) => {
+      const service = (scoped as ClientContext & { sidebarRight?: LegacySidebarRight }).sidebarRight;
+      if (service === undefined) return;
+      const closed = closeLegacyTabs(service, (message) =>
+        postDiagnostic('warn', message, 'legacy-tabs', null, null)
+      );
+      postDiagnostic('info', `legacy rightbar tabs closed=${closed}`, 'legacy-tabs', null, null);
+    });
   }
+  /**
+   * The workspace store: tab identities and selection for the main panel. It lives
+   * entirely outside React because `main` unmounts its selected key whenever another
+   * panel is selected.
+   */
+  const workspace = createWorkspaceStore({
+    disposeSessionTab: (tab) => {
+      if (tab.kind === 'session') {
+        disposeSession(tab.id, true, 'workspace-close');
+        forgetRememberedSftpFile(tab.id);
+      }
+      clearTabState(tab.id);
+    }
+  });
 
   /**
-   * Open another instance of the 终端 type, for one named server.
-   *
-   * `openTab` rather than something of our own because the *address* is the frame's business: for a
-   * `multiple` type it mints `${pageAddress(kind)}/${randomUUID()}`, and the new tab therefore keeps
-   * its own identity through docking, splitting and reload. All this plugin owns is deciding *when*
-   * to ask, and *what for*.
-   *
-   * **`params` is why this takes a server id.** `openTab` can create a tab but cannot put anything
-   * in it; `options.params` is the only channel that reaches the new body, which reads it back from
-   * `useTabInfo().tab.navigation` and connects. Without it the tab is empty and the user is back on
-   * the asset list choosing a connection again — which is exactly the report that 「新建终端」 "did
-   * nothing". `params` also survives docking and a reload, because the frame persists it with the
-   * tab's navigation rather than holding it in this closure.
-   *
-   * The **seed** is stashed alongside as a fallback, and it is not a second copy of the tab's state:
-   * the frame records `params` from its own `onCommitted` callback, so a body whose first render
-   * lands before that write reads nothing (see `readTabParams`), and this keeps the gesture landing
-   * in that window too. It is single-use and expires (`takeSessionSeed`), and the body prefers
-   * `params` whenever they are readable.
-   *
-   * Returns whether the frame took the request, so the caller can say so instead of leaving a
-   * double-click with no effect. The frame throws when it has no mounted session to place the tab
-   * into — a real state (the sidebar can be collapsed with nothing in it), and one the user *can*
-   * act on, so the refusal becomes copy at the call site.
+   * The right Agent rail follows the main view's selected Session. The controller retains
+   * one SessionReference and releases it when the selection or the plugin goes away.
    */
-  const openSessionTab = (serverId: string): boolean => {
-    stashSessionSeed(serverId);
+  const chatSession = createChatSessionController(null, null, null);
+  const attachChatSessionServices = (scope: ClientContext): void => {
+    const sessions = optionalService<ChatSessionsService>(scope, 'sessions') ?? null;
+    const workspaces = optionalService<ChatWorkspacesService>(scope, 'workspaces') ?? null;
+    const uiWorkspace = optionalService<ChatUiWorkspaceService>(scope, 'uiWorkspace') ?? null;
+    if (sessions !== null && workspaces !== null && uiWorkspace !== null) {
+      chatSession.connect(sessions, workspaces, uiWorkspace);
+    }
+  };
+  /*
+   * These services are published by other client plugins and can appear after this dynamic
+   * plugin is applied. Probe immediately for hosts that already have them, then wait through
+   * `ctx.inject` for the rest; a one-shot `ctx.get` at apply time latches the rail into
+   * `unavailable` even though the host is about to mount the workspace/session services.
+   */
+  attachChatSessionServices(ctx);
+  if (typeof ctx.on === 'function') {
+    /*
+     * Dynamic client packages do not expose `ctx.inject`; the only observable seam is Cordis's
+     * `internal/service` event. Listen for the three workspace services and attach as soon as
+     * each provider is active — this is what lets the rail leave its initial `unavailable`
+     * snapshot without recreating the slot-held source object.
+     */
+    ctx.effect(
+      () =>
+        ctx.on?.('internal/service', (name: string) => {
+          if (name === 'sessions' || name === 'workspaces' || name === 'uiWorkspace') {
+            attachChatSessionServices(ctx);
+          }
+        }),
+      'at-terminal: chat session services'
+    );
+  } else if (typeof ctx.inject === 'function') {
+    ctx.inject(['sessions', 'workspaces', 'uiWorkspace'], (scoped) => {
+      attachChatSessionServices(scoped as ClientContext);
+    });
+  }
+  ctx.effect(() => () => chatSession.dispose(), 'at-terminal: chat session reference');
+
+  /**
+   * Select the main panel. `selectPanel` throws when the `main` key is not registered
+   * (a host without our entry, or an activation order window); that is a refusal the
+   * caller turns into a visible no-op rather than a crashed click.
+   */
+  const showWorkspace = (): boolean => {
     try {
-      ctx.sidebarRight.openTab(KIND_SESSION, { params: { serverId } });
+      ctx.layout.selectPanel(PANEL_ID);
       return true;
     } catch (error) {
-      console.warn('at-terminal: could not open a terminal tab', error);
+      console.warn('at-terminal: main panel is not registered', error);
       return false;
     }
   };
@@ -1054,17 +1013,25 @@ export function apply(ctx: ClientContext): void {
   let hudController: HudController | null = null;
 
   /**
-   * Open the monitor: floating HUD by default, right-sidebar pane when asked for `tab`.
+   * Open a terminal for one named server in the workspace.
    *
-   * The pane and the HUD read the target from different places — the pane from its tab's
-   * `navigation.params`, the HUD from its controller — so both are passed explicitly. The
-   * `mode` argument used to be accepted and ignored, which made `open_monitor`'s `mode` a
-   * promise the client broke without saying so.
+   * The seed remains a fallback for a first render that happens before the workspace
+   * store's tab is visible (tests and harnesses mostly); real opens always carry the
+   * `serverId` on the tab itself.
+   */
+  const openSessionTab = (serverId: string): boolean => {
+    if (!showWorkspace()) return false;
+    stashSessionSeed(serverId);
+    workspace.openSession(serverId);
+    return true;
+  };
+
+  /**
+   * Open the monitor: floating HUD by default, the workspace's monitor tab for `tab`.
    *
-   * `expanded` is the HUD's **form**, and it defaults to the capsule here rather than in the
-   * controller, so every call site says what it means: a button that merely reveals the monitor
-   * omits it, and `open_monitor` asks for `expanded: true` because the model is opening the
-   * window to read a number out of it.
+   * `expanded` is the HUD's form, decided by the caller: a toolbar button that merely
+   * reveals the monitor omits it, and `open_monitor` asks for `expanded: true` because
+   * the model is opening the window to read a number out of it.
    */
   const openMonitorTab = (options?: {
     target?: 'hardware' | 'agent_execution';
@@ -1074,20 +1041,9 @@ export function apply(ctx: ClientContext): void {
   }): boolean => {
     const target = options?.target ?? 'hardware';
     if (options?.mode === 'tab') {
-      try {
-        // `multiple: false`, so this focuses the existing pane instead of stacking duplicates.
-        ctx.sidebarRight.openTab(KIND_MONITOR, {
-          params: { target, serverId: options.serverId }
-        });
-        return true;
-      } catch (error) {
-        // The frame throws when there is no mounted session to place the tab into — the sidebar
-        // can be collapsed with nothing in it. Said out loud rather than falling back to the
-        // HUD, because silently rendering somewhere else is the confusion this whole card is
-        // about.
-        console.warn('at-terminal: could not open the monitor tab', error);
-        return false;
-      }
+      if (!showWorkspace()) return false;
+      workspace.openMonitor({ target, serverId: options.serverId });
+      return true;
     }
     try {
       if (hudController) {
@@ -1101,14 +1057,99 @@ export function apply(ctx: ClientContext): void {
     }
   };
 
-  /** Reveal the 资产 tab. A `multiple: false` kind, so this focuses it rather than duplicating it. */
+  /** Reveal the assets page inside the workspace. */
   const revealAssets = (): void => {
-    try {
-      ctx.sidebarRight.openTab(KIND);
-    } catch (error) {
-      console.warn('at-terminal: could not reveal the assets tab', error);
-    }
+    if (!showWorkspace()) return;
+    workspace.ensureAssets();
   };
+
+  /* ------------------------------- the workspace seat ------------------------ */
+
+  /**
+   * The main panel and the sidebar row are one registration pair: `sidebar.panellist`
+   * resolves the row's id and asks the layout to select the `main` key with the same id.
+   * Registering both inside `ctx.slots.inject` ties their lifetimes to the layout/sidebar
+   * declarations and removes them when the plugin unloads.
+   */
+  ctx.effect(
+    () =>
+      ctx.slots.inject('main', () =>
+        ctx.slots.register(
+          {
+            name: 'main',
+            key: PANEL_ID,
+            locale: NS,
+            children: { 'at-terminal.chat': { kind: 'single', scope: 'session-maybe' } },
+            inject: () => ({
+              hooks: { workspace, chatSession: chatSession.source },
+              chatSessionActions: {
+                createSession: () => chatSession.createSession(),
+                selectSession: (sessionId: string) => chatSession.selectSession(sessionId)
+              },
+              openSessionTab,
+              openFileTab: (input: Parameters<typeof workspace.openFile>[0]) => workspace.openFile(input),
+              openAssetFormTab: (input?: Parameters<typeof workspace.openAssetForm>[0]) => workspace.openAssetForm(input),
+              updateFileTab: (id: string, patch: Parameters<typeof workspace.updateFileTab>[1]) =>
+                workspace.updateFileTab(id, patch),
+              closeTabsForAsset: (serverId: string) => workspace.closeTabsForAsset(serverId),
+              openMonitorTab,
+              selectTab: (id: string) => workspace.selectTab(id),
+              closeTab: (id: string) => workspace.closeTab(id),
+              selectServer: (id: string) => workspace.selectServer(id),
+              contextMenus: () => optionalService<ContextMenuService>(ctx, 'contextMenus'),
+              fileActions,
+              // Read at render time: the HUD controller is registered by the overlay's
+              // own effect, which can run after this seat is declared.
+              hud: {
+                isVisible: () => hudController?.isVisible() ?? false,
+                subscribe: (listener: (visible: boolean) => void) =>
+                  hudController?.subscribe(listener) ?? (() => {}),
+                toggle: () => hudController?.toggle()
+              }
+            })
+          },
+          wrapWithLocale(withStyles(AtTerminalWorkspace), t)
+        )
+      ),
+    'at-terminal: main panel'
+  );
+
+  ctx.effect(
+    () =>
+      ctx.slots.inject('at-terminal.chat', () =>
+        ctx.slots.register(
+          { name: 'at-terminal.chat', locale: NS },
+          wrapWithLocale(AtTerminalChatSlot, t)
+        )
+      ),
+    'at-terminal: embedded agent chat'
+  );
+
+  ctx.effect(
+    () =>
+      ctx.slots.inject('sidebar.panellist', () =>
+        ctx.slots.register(
+          {
+            name: 'sidebar.panellist',
+            id: PANEL_ID,
+            order: 5,
+            locale: NS,
+            label: () => t('panel.label')
+          },
+          AtTerminalPanelIcon
+        )
+      ),
+    'at-terminal: sidebar entry'
+  );
+
+  // The page switches are registered before the workspace seat so the shortcut
+  // reference lists them from the first activation.
+  for (const { mode, digit } of MODE_COMMANDS) {
+    ctx.effect(
+      () => ctx.shortcuts.register(modeCommand(t, mode, digit)),
+      `at-terminal: ${mode} shortcut`
+    );
+  }
 
   ctx.effect(() => ctx.shortcuts.register(newTabCommand(t, openSessionTab)), 'at-terminal: new tab shortcut');
   ctx.effect(() => ctx.shortcuts.register(assetsCommand(t, revealAssets)), 'at-terminal: assets shortcut');
@@ -1150,66 +1191,22 @@ export function apply(ctx: ClientContext): void {
   /* --------------------------- the session lifetime -------------------------- */
 
   /**
-   * Close a session when the frame closes its tab.
+   * The workspace store is the only session inventory now.
    *
-   * The frame calls this *before* removing the tab record ("Failure preserves the tab"), which is
-   * the only moment at which the content id is still resolvable — after the removal there is nothing
-   * left to name. `contentId` is what the session is keyed by, with `tab.id` as the fallback for a
-   * body that could not read one.
-   */
-  ctx.effect(
-    () =>
-      ctx.sidebarRight.registerCloseHandler(KIND_SESSION, (_sessionId, tab) => {
-        const contentId = tab?.contentId;
-        const key = typeof contentId === 'string' && contentId !== '' ? contentId : String(tab?.id ?? '');
-        if (key === '') return;
-        disposeSession(key, true, 'close-handler');
-        // The tab is gone for good, so its UI bucket and remembered file are too: an
-        // expansion list, a scroll offset and a file path for a tab nobody can reopen are
-        // the only unbounded parts of this state.
-        clearTabState(key);
-        forgetRememberedSftpFile(key);
-      }),
-    'at-terminal: session close'
-  );
-
-  /**
-   * The same for the 资产 tab, which has UI state but no session.
-   *
-   * Both kinds are registered rather than one: `registerCloseHandler` is per kind, and the
-   * assets tab's draft form is exactly the state a user would be most upset to have survive a
-   * close and reappear in a *new* tab (a new tab gets a new `contentId`, so it would not — but
-   * the bucket would sit in memory labelling a tab that no longer exists).
-   */
-  ctx.effect(
-    () =>
-      ctx.sidebarRight.registerCloseHandler(KIND, (_sessionId, tab) => {
-        const contentId = tab?.contentId;
-        const key = typeof contentId === 'string' && contentId !== '' ? contentId : String(tab?.id ?? '');
-        clearTabState(key);
-      }),
-    'at-terminal: assets tab state'
-  );
-
-  /**
-   * Hold a connection open for as long as its tab is open — **visible or not**.
-   *
-   * This is the half that makes switching tabs free. The frame unmounts a background tab's body, so
-   * nothing inside React can be the authority on whether a session should live; the frame's own
-   * inventory can, and this subscribes to it: every entry of our session kind keeps its connection,
-   * and anything the inventory no longer lists is reaped **if the tab's occurrence agrees it is
-   * gone** — see `retainSessions`, which explains why the inventory alone is not sufficient evidence.
-   *
-   * `retainSessions` only ever reaps a session it has previously seen listed, because the inventory
-   * is built from saved layouts and a snapshot taken before this window's layout is adopted would
-   * otherwise read as "every tab is closed" and kill a connection the user just made.
+   * The old right sidebar's `openTabs` published a frame-owned list of open tabs and its
+   * close handlers spoke for a close. A main panel has no such frame: this plugin owns
+   * both the tab list and the connection, so `workspace.closeTab` disposes a session
+   * directly and `retainSessionKeys` is the reconciliation backstop for a store/session
+   * map that ever drifts (restore, a failed body mount, a future embedder).
    */
   ctx.effect(() => {
-    const sync = (): void =>
-      retainSessions(
-        ctx.sidebarRight.openTabs.getSnapshot().filter((tab) => tab.kind === KIND_SESSION)
+    const sync = (): void => {
+      const snapshot = workspace.getSnapshot();
+      retainSessionKeys(
+        snapshot.tabs.filter((tab) => tab.kind === 'session').map((tab) => tab.id)
       );
-    const unsubscribe = ctx.sidebarRight.openTabs.subscribe(sync);
+    };
+    const unsubscribe = workspace.subscribe(sync);
     sync();
     return () => {
       unsubscribe();
@@ -1240,115 +1237,33 @@ export function apply(ctx: ClientContext): void {
   installDiagnostics();
   postDiagnostic('info', 'at-terminal client half activating', 'apply', null, null);
 
-  /* --------------------------------- the seats ------------------------------- */
-
-  ctx.effect(
-    () =>
-      ctx.slots.inject('sidebar.right.pane.tab', () =>
-        // The key is the *definition id*, not the kind: `entryKey: definition?.id ?? tab.kind`. Two
-        // types therefore need two ids as well as two kinds, or both bodies would resolve to
-        // whichever registered last.
-        ctx.slots.register(
-          { name: 'sidebar.right.pane.tab', key: ID, locale: NS },
-          wrapWithLocale(withStyles(AtTerminalBody), t, {
-            openSessionTab,
-            openMonitorTab,
-            contextMenus: () => optionalService<ContextMenuService>(ctx, 'contextMenus'),
-            fileActions
-          })
-        )
-      ),
-    'at-terminal: assets pane body'
-  );
-
-  ctx.effect(
-    () =>
-      ctx.slots.inject('sidebar.right.pane.tab', () =>
-        ctx.slots.register(
-          { name: 'sidebar.right.pane.tab', key: ID_SESSION, locale: NS },
-          wrapWithLocale(withStyles(AtTerminalSessionBody), t, {
-            openMonitorTab,
-            contextMenus: () => optionalService<ContextMenuService>(ctx, 'contextMenus'),
-            fileActions
-          })
-        )
-      ),
-    'at-terminal: terminal pane body'
-  );
-
-  ctx.effect(
-    () =>
-      ctx.slots.inject('sidebar.right.pane.tab', () =>
-        ctx.slots.register(
-          { name: 'sidebar.right.pane.tab', key: ID_MONITOR, locale: NS },
-          wrapWithLocale(withStyles(AtTerminalMonitorBody), t, {
-            /**
-             * The pane's HUD switch, resolved per call: `hudController` is assigned when the
-             * overlay mounts, which happens after this registration, so capturing its value here
-             * would hand the pane `null` forever.
-             */
-            hud: {
-              isVisible: () => hudController?.isVisible() ?? false,
-              subscribe: (listener: (visible: boolean) => void) =>
-                hudController?.subscribe(listener) ?? (() => {}),
-              toggle: () => hudController?.toggle()
-            }
-          })
-        )
-      ),
-    'at-terminal: monitor pane body'
-  );
-
-  // Chip titles: reads the badge for its own tab key and picks its
-  // fallback label from the tab's kind, so the chips cannot drift apart in what they say.
-  ctx.effect(
-    () =>
-      ctx.slots.inject('sidebar.right.pane.tab.title', () => {
-        const disposeAssets = ctx.slots.register({ name: 'sidebar.right.pane.tab.title', key: ID }, wrapWithLocale(AtTerminalTitle, t));
-        const disposeSession = ctx.slots.register(
-          { name: 'sidebar.right.pane.tab.title', key: ID_SESSION },
-          wrapWithLocale(AtTerminalTitle, t)
-        );
-        const disposeMonitor = ctx.slots.register(
-          { name: 'sidebar.right.pane.tab.title', key: ID_MONITOR },
-          wrapWithLocale(AtTerminalMonitorTitle, t)
-        );
-        return () => {
-          disposeMonitor();
-          disposeSession();
-          disposeAssets();
-        };
-      }),
-    'at-terminal: chip titles'
-  );
-
   /**
-   * Settings → 插件 → AT Terminal.
+   * Settings → AT Terminal (and the bundle row on the Plugins page).
    *
-   * `settings.plugins.tab` is a **list** slot owned by `ui-settings-plugins`
-   * (`lib/client.js:201-212`); that package owns the Settings navigation entry and the tab
-   * chrome, and renders each tab's body through the same slot with `only: <id>` (`:68`). So
-   * this one registration is the whole tab — no section plumbing of our own, and no `kind`
-   * taken from anyone else.
+   * `settings.section` is the current list slot for one settings page per entry. The
+   * `settings.section.view` Factory renders the selected entry, and the Plugins page also
+   * claims an entry whose registering module matches a listed bundle when that bundle has
+   * no `plugins.bundle.config` of its own. Keeping one `settings.section` registration is
+   * therefore enough for both surfaces; the old `settings.plugins.tab` slot no longer exists
+   * in DSH 0.3.
    */
   ctx.effect(
     () =>
-      ctx.slots.inject('settings.plugins.tab', () =>
+      ctx.slots.inject('settings.section', () =>
         ctx.slots.register(
           {
-            name: 'settings.plugins.tab',
+            name: 'settings.section',
             id: '@at-series/dsh-at-terminal/settings',
             order: 20,
             label: () => 'AT Terminal'
           },
-          // Wrapped, not bare: the slot hands a body its tab record, not copy, so the tab reads
-          // `t` from `BodyLocale` — exactly like the two sidebar bodies. A bare registration
-          // compiles and mounts, and then prints dictionary keys or, worse, whatever language
-          // was hard-coded, to a user whose Harness is in the other one.
+          // Wrapped, not bare: body copy comes from `BodyLocale`, exactly like the two
+          // sidebar bodies. A bare registration compiles and mounts, and then prints
+          // dictionary keys or hard-coded language to a user whose Harness is in the other one.
           wrapWithLocale(withStyles(AtTerminalSettingsTab), t)
         )
       ),
-    'at-terminal: settings tab'
+    'at-terminal: settings section'
   );
 
   // HUD floating widget in shell.overlay

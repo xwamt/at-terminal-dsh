@@ -1,8 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HardwareMetricsCollector } from '../../../../src/agent/HardwareMetricsCollector';
 import { AgentExecutionBridge } from '../../../../src/agent/AgentExecutionBridge';
 import { formatThroughput, type HardwareMetrics, type AgentExecutionSnapshot } from '../../../../src/platform/dsh/client/models';
-import { listenMonitorEvents } from '../../../../src/platform/dsh/client/channel';
+import { getHardwareMetricsRpc, listenMonitorEvents } from '../../../../src/platform/dsh/client/channel';
+import { startVisibilityAwarePolling } from '../../../../src/platform/dsh/client/views/monitorPane';
 
 describe('DSH Monitor System — Unit Tests', () => {
   describe('formatThroughput', () => {
@@ -476,6 +477,169 @@ Swap:     2147483648           0  2147483648
 
       unsubscribe();
       disposeAllSessions('test-cleanup');
+    });
+  });
+
+  describe('getHardwareMetricsRpc in-flight coalescing (PERF-13)', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    function jsonResponse(result: unknown): Response {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => ({ ok: true, result })
+      } as unknown as Response;
+    }
+
+    it('shares one Promise and one fetch between concurrent callers for the same server', async () => {
+      let release: (() => void) | undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const fetchMock = vi.fn(() => gate.then(() => jsonResponse({ serverId: 'srv-a', cpu: {} })));
+      vi.stubGlobal('fetch', fetchMock);
+
+      const first = getHardwareMetricsRpc('srv-a');
+      const second = getHardwareMetricsRpc('srv-a');
+
+      // The whole point of the optimisation: not merely one answer, but one request object.
+      expect(second).toBe(first);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      release?.();
+      await expect(Promise.all([first, second])).resolves.toHaveLength(2);
+      expect(await first).toEqual({ serverId: 'srv-a', cpu: {} });
+
+      // The in-flight slot is cleared on settle, so the next poll starts a fresh probe.
+      fetchMock.mockResolvedValueOnce(jsonResponse({ serverId: 'srv-a', cpu: { usagePercent: 3 } }));
+      await expect(getHardwareMetricsRpc('srv-a')).resolves.toEqual({
+        serverId: 'srv-a',
+        cpu: { usagePercent: 3 }
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps different servers independent, while local forms share one slot', async () => {
+      const fetchMock = vi.fn((_url: string, init: { body: string }) => {
+        const params = JSON.parse(init.body).params as { serverId?: string };
+        return Promise.resolve(jsonResponse({ serverId: params.serverId ?? 'local' }));
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const a = getHardwareMetricsRpc('srv-a');
+      const b = getHardwareMetricsRpc('srv-b');
+      const local1 = getHardwareMetricsRpc();
+      const local2 = getHardwareMetricsRpc('');
+
+      expect(a).not.toBe(b);
+      // `undefined` and `''` both mean the local machine, so they are one key, not two probes.
+      expect(local1).toBe(local2);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      await expect(Promise.all([a, b, local1])).resolves.toEqual([
+        { serverId: 'srv-a' },
+        { serverId: 'srv-b' },
+        { serverId: 'local' }
+      ]);
+    });
+
+    it('clears the slot after a rejection so a retry is not pinned to the old failure', async () => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce({ ok: false, status: 502, headers: { get: () => null } } as unknown as Response)
+        .mockResolvedValueOnce(jsonResponse({ serverId: 'srv-flaky' }));
+      vi.stubGlobal('fetch', fetchMock);
+
+      await expect(getHardwareMetricsRpc('srv-flaky')).rejects.toThrow('HTTP 502');
+      await expect(getHardwareMetricsRpc('srv-flaky')).resolves.toEqual({ serverId: 'srv-flaky' });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('visibility-aware polling (PERF-13)', () => {
+    interface FakeVisibilityDocument {
+      hidden: boolean;
+      addEventListener: (type: string, listener: () => void) => void;
+      removeEventListener: (type: string, listener: () => void) => void;
+      setHidden: (next: boolean) => void;
+    }
+
+    function fakeDocument(hidden = false): FakeVisibilityDocument {
+      const listeners = new Set<() => void>();
+      const doc: FakeVisibilityDocument = {
+        hidden,
+        addEventListener: vi.fn((type: string, listener: () => void) => {
+          if (type === 'visibilitychange') listeners.add(listener);
+        }),
+        removeEventListener: vi.fn((type: string, listener: () => void) => {
+          if (type === 'visibilitychange') listeners.delete(listener);
+        }),
+        setHidden: (next: boolean) => {
+          doc.hidden = next;
+          for (const listener of listeners) listener();
+        }
+      };
+      return doc;
+    }
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('ticks immediately and on the interval while visible, and stops while hidden', () => {
+      vi.useFakeTimers();
+      const doc = fakeDocument();
+      const tick = vi.fn();
+      const stop = startVisibilityAwarePolling(tick, 3000, doc);
+
+      expect(tick).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(6000);
+      expect(tick).toHaveBeenCalledTimes(3);
+
+      doc.setHidden(true);
+      vi.advanceTimersByTime(9000);
+      expect(tick).toHaveBeenCalledTimes(3);
+
+      doc.setHidden(false);
+      // Back to visible: one immediate fetch, then the normal cadence resumes.
+      expect(tick).toHaveBeenCalledTimes(4);
+      vi.advanceTimersByTime(3000);
+      expect(tick).toHaveBeenCalledTimes(5);
+
+      stop();
+      vi.advanceTimersByTime(6000);
+      expect(tick).toHaveBeenCalledTimes(5);
+      expect(doc.removeEventListener).toHaveBeenCalledWith('visibilitychange', expect.any(Function));
+    });
+
+    it('does not poll at all when mounted into a hidden tab, then starts on visibility', () => {
+      vi.useFakeTimers();
+      const doc = fakeDocument(true);
+      const tick = vi.fn();
+      const stop = startVisibilityAwarePolling(tick, 3000, doc);
+
+      vi.advanceTimersByTime(9000);
+      expect(tick).not.toHaveBeenCalled();
+
+      doc.setHidden(false);
+      expect(tick).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(3000);
+      expect(tick).toHaveBeenCalledTimes(2);
+      stop();
+    });
+
+    it('keeps plain interval behaviour without a document (node-side import)', () => {
+      vi.useFakeTimers();
+      const tick = vi.fn();
+      const stop = startVisibilityAwarePolling(tick, 1000, null);
+
+      expect(tick).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(2000);
+      expect(tick).toHaveBeenCalledTimes(3);
+      stop();
     });
   });
 });

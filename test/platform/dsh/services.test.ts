@@ -7,9 +7,14 @@ import { createDshPlatform } from '../../../src/platform/dsh/entry';
 import {
   createDshServerApi,
   createDshTerminalApi,
-  type DshServerInput
+  createTerminalOutputBatcher,
+  TERMINAL_OUTPUT_BATCH_INTERVAL_MS,
+  TERMINAL_OUTPUT_BATCH_MAX_BYTES,
+  type DshServerInput,
+  type DshTerminalEvent
 } from '../../../src/platform/dsh/services';
 import { HostKeyStore } from '../../../src/ssh/HostKeyStore';
+import { SshSession, type SshSessionEvents } from '../../../src/ssh/SshSession';
 import {
   createDshHostFacts,
   createResolvedSettings,
@@ -707,5 +712,191 @@ describe('dsh terminal api — listHostKeys', () => {
     const { platform } = await assemble(await makeDir('at-dsh-term-list-empty-'));
     const api = createDshTerminalApi({ platform });
     await expect(api.listHostKeys()).resolves.toEqual([]);
+  });
+});
+
+/* ------------------- PERF-10: Host-side output micro-batching ------------------- */
+
+describe('terminal output batcher — micro-batching (PERF-10)', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function harness(intervalMs?: number, maxBytes?: number) {
+    const emitted: Buffer[] = [];
+    const batcher = createTerminalOutputBatcher((data) => emitted.push(data), intervalMs, maxBytes);
+    return { batcher, emitted };
+  }
+
+  it('coalesces chunks inside the window and emits them in arrival order', () => {
+    vi.useFakeTimers();
+    const { batcher, emitted } = harness();
+
+    batcher.push(Buffer.from('one'));
+    batcher.push(Buffer.from('two'));
+    batcher.push(Buffer.from('three'));
+
+    expect(emitted).toEqual([]);
+    vi.advanceTimersByTime(TERMINAL_OUTPUT_BATCH_INTERVAL_MS - 1);
+    expect(emitted).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(emitted.map((buffer) => buffer.toString('utf8'))).toEqual(['onetwothree']);
+    batcher.dispose();
+  });
+
+  it('flushes immediately once pending bytes reach the 32KB ceiling', () => {
+    vi.useFakeTimers();
+    const { batcher, emitted } = harness(50, TERMINAL_OUTPUT_BATCH_MAX_BYTES);
+    const half = Buffer.alloc(TERMINAL_OUTPUT_BATCH_MAX_BYTES / 2, 0x61);
+
+    batcher.push(half);
+    expect(emitted).toHaveLength(0);
+    batcher.push(half);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toHaveLength(TERMINAL_OUTPUT_BATCH_MAX_BYTES);
+    expect(emitted[0].subarray(0, 4).toString('utf8')).toBe('aaaa');
+    batcher.dispose();
+  });
+
+  it('flush() emits synchronously and repeated calls do not duplicate bytes', () => {
+    vi.useFakeTimers();
+    const { batcher, emitted } = harness();
+
+    batcher.push(Buffer.from('A'));
+    batcher.flush();
+    expect(emitted.map((buffer) => buffer.toString('utf8'))).toEqual(['A']);
+
+    batcher.flush();
+    vi.advanceTimersByTime(100);
+    expect(emitted).toHaveLength(1);
+    batcher.dispose();
+  });
+});
+
+describe('dsh terminal api — output batching flush points (PERF-10)', () => {
+  let sessionEvents: SshSessionEvents | undefined;
+  let connectSpy: ReturnType<typeof vi.spyOn> | undefined;
+
+  beforeEach(() => {
+    sessionEvents = undefined;
+    /*
+     * `SshSession.connect()` really dials SSH. The subject here is the service's event wiring,
+     * not ssh2, so replace only the connect step and keep the session's private event surface
+     * as the trigger — the same place a real shell's `data`/`close` events land.
+     */
+    connectSpy = vi.spyOn(SshSession.prototype, 'connect').mockImplementation(async function (this: SshSession) {
+      const self = this as unknown as { events: SshSessionEvents; connected: boolean };
+      sessionEvents = self.events;
+      self.connected = true;
+      self.events.status({ state: 'connected', text: 'Connected' });
+    });
+  });
+
+  afterEach(() => {
+    connectSpy?.mockRestore();
+    vi.useRealTimers();
+  });
+
+  async function openFakeTerminal(prefix: string, outputRaw?: (data: Buffer) => void) {
+    const { platform, configManager } = await assemble(await makeDir(prefix));
+    await configManager.saveServer({
+      id: 'srv-out',
+      label: 'out',
+      host: 'out.example.com',
+      port: 22,
+      username: 'ops',
+      authType: 'agent',
+      keepAliveInterval: 30,
+      encoding: 'utf-8',
+      createdAt: 1,
+      updatedAt: 1
+    });
+    const observed: string[] = [];
+    const emitted: DshTerminalEvent[] = [];
+    const terminal = createDshTerminalApi({
+      platform,
+      observer: {
+        opened: () => observed.push('opened'),
+        closed: () => observed.push('closed')
+      }
+    });
+    const session = await terminal.open({
+      serverId: 'srv-out',
+      rows: 24,
+      cols: 80,
+      emit: (event) => emitted.push(event),
+      ...(outputRaw === undefined ? {} : { outputRaw })
+    });
+    return { terminal, session, emitted, observed };
+  }
+
+  it('batches output and flushes it before a disconnected status frame', async () => {
+    const { terminal, emitted } = await openFakeTerminal('at-dsh-term-batch-status-');
+    vi.useFakeTimers();
+
+    sessionEvents!.output(Buffer.from('a'));
+    sessionEvents!.output(Buffer.from('b'));
+    expect(emitted.map((event) => event.type)).toEqual(['status']);
+
+    vi.advanceTimersByTime(TERMINAL_OUTPUT_BATCH_INTERVAL_MS);
+    expect(emitted.map((event) => event.type)).toEqual(['status', 'output']);
+    expect((emitted[1] as { type: 'output'; data: string }).data).toBe(
+      Buffer.from('ab').toString('base64')
+    );
+
+    // The close path's status must be preceded by everything the PTY produced before it.
+    sessionEvents!.output(Buffer.from('tail'));
+    sessionEvents!.status({ state: 'disconnected', text: 'Disconnected' });
+    expect(emitted.map((event) => event.type)).toEqual(['status', 'output', 'output', 'status']);
+    expect((emitted[2] as { type: 'output'; data: string }).data).toBe(
+      Buffer.from('tail').toString('base64')
+    );
+    terminal.dispose();
+  });
+
+  it('flushes before session.close() and before the session-initiated closed boundary', async () => {
+    const { terminal, session, emitted, observed } = await openFakeTerminal('at-dsh-term-batch-close-');
+
+    sessionEvents!.output(Buffer.from('last bytes'));
+    session.close();
+
+    expect(emitted.map((event) => event.type)).toEqual(['status', 'output', 'closed']);
+    expect((emitted[1] as { type: 'output'; data: string }).data).toBe(
+      Buffer.from('last bytes').toString('base64')
+    );
+    expect((emitted[2] as { type: 'closed'; reason: string }).reason).toBe('requested');
+    expect(observed).toEqual(['opened', 'closed']);
+    terminal.dispose();
+  });
+
+  it('flushes output that precedes an error frame', async () => {
+    const { terminal, emitted } = await openFakeTerminal('at-dsh-term-batch-error-');
+
+    sessionEvents!.output(Buffer.from('warning'));
+    sessionEvents!.error(Object.assign(new Error('connection dropped'), { code: 'connection-lost' }));
+
+    expect(emitted.map((event) => event.type)).toEqual(['status', 'output', 'error']);
+    expect((emitted[1] as { type: 'output'; data: string }).data).toBe(
+      Buffer.from('warning').toString('base64')
+    );
+    terminal.dispose();
+  });
+
+  it('hands outputRaw the exact coalesced Buffer and emits no base64 output frames', async () => {
+    const raw: Buffer[] = [];
+    const { terminal, emitted } = await openFakeTerminal('at-dsh-term-raw-', (data) => raw.push(data));
+    vi.useFakeTimers();
+
+    // Split a multi-byte character across two SSH data events: the service must not decode
+    // or re-encode anything, it only concatenates the bytes in arrival order.
+    const text = Buffer.from('中文', 'utf8');
+    sessionEvents!.output(text.subarray(0, 2));
+    sessionEvents!.output(text.subarray(2));
+    vi.advanceTimersByTime(TERMINAL_OUTPUT_BATCH_INTERVAL_MS);
+
+    expect(raw).toHaveLength(1);
+    expect(raw[0]!.equals(text)).toBe(true);
+    expect(emitted.filter((event) => event.type === 'output')).toEqual([]);
+    terminal.dispose();
   });
 });

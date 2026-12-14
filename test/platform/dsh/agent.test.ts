@@ -265,4 +265,51 @@ describe('createDshAgentToolService', () => {
     const untrusted = await verifier.verify('127.0.0.1', 22, 'different-fingerprint');
     expect(untrusted).toBe(false);
   });
+
+  it('warms the policy evaluator the service actually authorizes with (PERF-12)', async () => {
+    const platform = createFakePlatform();
+    const evaluate = vi.fn(async () => ({
+      action: 'allow' as const,
+      reasonCode: 'policy.allow',
+      evidence: []
+    }));
+    let fire!: () => void;
+    const service = createDshAgentToolService({
+      platform,
+      resolveApproval: () => undefined,
+      getCurrentCallContext: () => undefined,
+      policyEvaluator: { evaluate },
+      // The production timer is skipped under Vitest; this seam drives the same callback.
+      warmupSchedule: (callback) => {
+        fire = callback;
+        return () => {};
+      }
+    });
+
+    service.warmAgentRuntime();
+    expect(evaluate).not.toHaveBeenCalled();
+
+    fire();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // `sourceText: 'true'` is a side-effect-free probe; evaluating it is what loads the
+    // tree-sitter WASM into the real evaluator. Calling the VS Code-layout dynamic loader
+    // instead (the pre-fix behaviour) would have warmed an unavailable evaluator.
+    expect(evaluate).toHaveBeenCalledWith({ sourceText: 'true' });
+    service.dispose();
+  });
+
+  it('evictServer drops the hub and the pooled SFTP sessions for one server (PERF-09)', () => {
+    const platform = createFakePlatform();
+    const evictByServer = vi.fn();
+    const service = createDshAgentToolService({
+      platform,
+      resolveApproval: () => undefined,
+      getCurrentCallContext: () => undefined,
+      sshConnectionHub: { evictByServer } as never
+    });
+
+    service.evictServer('srv-1');
+    expect(evictByServer).toHaveBeenCalledWith('srv-1');
+    service.dispose();
+  });
 });

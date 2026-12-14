@@ -1,23 +1,22 @@
 /**
- * The **资产** tab's body, plus the tab infrastructure both bodies share.
+ * The **资产** workspace tab's body, plus the shared body infrastructure.
  *
  * This file used to be one body that carried the server list, the connection form, the file
  * tree and the terminal behind a three-way page switch. It is now the half that manages
  * **servers**: the list, the form, import/export — and a double-click that opens a *session* tab
- * for the row (see `body-session.ts` for the other half, and `channel.ts` for why they are two
- * tab kinds rather than two pages of one).
+ * for the row (see `body-session.ts` for the other half; the two are separate workspace tabs
+ * because a connection needs its own lifetime).
  *
  * What stays here is what either half needs and neither owns:
  *
- * - the locale bridge (`BodyLocale` / `wrapWithLocale`), because the framework injects the
- *   tab's *record* into a seat, not copy;
- * - the tab-identity readers, each with the hook-discipline rule spelled out on `readTabId`;
- * - `AtTerminalTitle`, the chip both kinds register.
+ * - the locale bridge (`BodyLocale` / `wrapWithLocale`), because the workspace passes copy
+ *   through context rather than an injected tab record;
+ * - the shared host-read and settings helpers both bodies call.
  */
 
 import React, { type ReactElement } from 'react';
 
-import { callRpc, KIND_SESSION, postDiagnostic } from './channel';
+import { callRpc, postDiagnostic } from './channel';
 import {
   asFailure,
   buildServerInput,
@@ -33,7 +32,6 @@ import {
   type ServerView,
   type Translate
 } from './models';
-import { useTabBadge } from './sessions';
 import {
   SERVER_MENU_TARGET,
   setServerMenuBuilder,
@@ -44,7 +42,6 @@ import {
   type MenuTarget
 } from './menuFocus';
 import { readAssetsState, saveAssetsState } from './tabState';
-import { serverRegular, terminalRegular } from './icons';
 import { renderAssetsView, type AssetSummary } from './views/assets';
 import {
   renderConfirmDialog,
@@ -141,243 +138,6 @@ export function wrapWithLocale<P = any>(
   return function LocaleBoundBody(props: Record<string, unknown>): ReactElement {
     return h(BodyLocale.Provider, { value: t }, h(Component as any, { t, ...extras, ...props }));
   };
-}
-
-/* ------------------------------- tab identity -------------------------------- */
-
-/**
- * The tab record the frame injects, or `undefined` when there is none.
- *
- * `useTabInfo` arrives as a **prop** on both of our seats — the frame injects
- * `{ hooks: { tabInfo } }` into the keyed `sidebar.right.pane.tab[.title]` seats and the hook
- * becomes a prop. A hook that throws is caught rather than allowed to escape: a missing or
- * throwing `useTabInfo` must degrade to "no tab identity" (a working panel with a static chip)
- * instead of taking the whole right sidebar down.
- *
- * **Never call this from inside another hook's callback.** `useState(() => readTabId(props))` was
- * the outage: a lazy initialiser runs *inside* `mountState`, so the framework's own `useMemo` was
- * dispatched in the middle of `useState`'s hook entry and left the fiber's hook list
- * inconsistent — one good frame, then a dead subtree (`React error #311`). The official
- * `terminal` type shows the intended shape: read it straight in the component body, every render.
- * `test/dsh/client-hooks.test.ts` enforces exactly that, structurally.
- */
-function tabRecord(props: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
-  const hook = props?.useTabInfo;
-  if (typeof hook !== 'function') return undefined;
-  try {
-    const info = (hook as () => { tab?: unknown })();
-    const tab = info?.tab;
-    return tab !== null && typeof tab === 'object' ? (tab as Record<string, unknown>) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/** This tab's frame-assigned id, or '' when the frame has not supplied one. */
-export function readTabId(props: Record<string, unknown> | undefined): string {
-  const id = tabRecord(props)?.id;
-  return typeof id === 'string' ? id : '';
-}
-
-/**
- * The identity a session, a badge and a target are all filed under.
- *
- * `contentId` when the frame supplies one, because that is the **page instance's** durable
- * address: `placeTab` mints `${pageAddress(kind)}/${randomUUID()}` for a `multiple` type, and the
- * registry persists it, so the same terminal keeps the same identity through docking, a pane
- * move and a reload. `tab.id` is layout-local and only unique within a pane.
- *
- * Falls back to `tab.id`, then to `''` — a body rendered outside any frame (the bundle test
- * does exactly that) must still work, and within one page a single session is unambiguous.
- */
-export function readTabKey(props: Record<string, unknown> | undefined): string {
-  const tab = tabRecord(props);
-  const contentId = tab?.contentId;
-  if (typeof contentId === 'string' && contentId !== '') return contentId;
-  const id = tab?.id;
-  return typeof id === 'string' ? id : '';
-}
-
-/** This tab's kind, or '' — what the chip title uses to pick its own fallback copy. */
-export function readTabKind(props: Record<string, unknown> | undefined): string {
-  const kind = tabRecord(props)?.kind;
-  return typeof kind === 'string' ? kind : '';
-}
-
-/**
- * What this tab was opened **for** — the frame's navigation params, carried by `openTab`'s
- * `options.params` and reachable from `useTabInfo().tab.navigation`.
- *
- * One read, at the moment it is called. That is all a caller who is already re-rendering needs, and
- * it is deliberately the only thing this does: **it is not, on its own, the way to learn the target
- * of a tab that is still being opened.**
- *
- * `TabDomain.navigate`'s contract reads as a guarantee — *"A record the layout has not yet shown the
- * seat gets its occurrence here, so the body's first render already carries the opener's
- * `params`."* — and it holds for the occurrence. It does **not** say the write has already landed in
- * the occurrence the seat read: the seat reconciles the layout with `params: undefined` while the
- * params ride the `onCommitted` callback (`place()`, `dsh-client-ui-sidebar-right`), and both orders
- * are reachable. A body that reads this once at mount therefore commits to whichever order it
- * happened to catch — which is exactly the failure that made a double-clicked asset open a terminal
- * tab with nothing selected. Callers that must not miss the write use `useTabParams`.
- */
-export function readTabParams(props: Record<string, unknown> | undefined): Record<string, unknown> {
-  const params = readTabNavigation(props)?.getSnapshot?.()?.params;
-  return params !== null && typeof params === 'object' ? (params as Record<string, unknown>) : {};
-}
-
-/**
- * This tab's navigation handle, exactly as the frame exposes it on `useTabInfo().tab`.
- *
- * A handle rather than the params themselves, because the two things a caller needs are different:
- * `getSnapshot()` to read, `subscribe()` to hear about a write. And a write **does** happen after
- * the first render — the frame records the opener's `params` in its own `onCommitted` callback
- * (`dsh-client-ui-sidebar-right` → `place()` → `tabDomain.navigate`), while the occurrence may be
- * created a moment earlier by the seat's reconciliation with `params: undefined`.
- *
- * That window is invisible from inside a body unless it subscribes, and that is the whole reason
- * this exists: `useTabInfo` re-renders on **layout** changes only — its `useMemo` lists the
- * navigation *handle* among its deps, and the handle's identity is stable for the tab's lifetime,
- * so a `params` write alone re-renders nothing. Reading `params` once at mount therefore reads
- * whatever was there at that instant, forever.
- */
-export function readTabNavigation(
-  props: Record<string, unknown> | undefined
-): {
-  getSnapshot?: () => { params?: unknown };
-  subscribe?: (listener: () => void) => (() => void) | undefined;
-} | null {
-  const navigation = tabRecord(props)?.navigation;
-  return navigation !== null && typeof navigation === 'object'
-    ? (navigation as { getSnapshot?: () => { params?: unknown } })
-    : null;
-}
-
-/**
- * This tab's `params`, kept live.
- *
- * The subscription is what makes "the frame will tell the body what it was opened for" true for a
- * body whose first render beats the frame's write: the store's `subscribe` fires on the write, and
- * `bump()` re-renders so the caller reads the new params on the next pass. A frame (or a harness)
- * whose navigation handle has no `subscribe` degrades to the mount-time value rather than throwing.
- *
- * The comparison is on the serialised params, so the extra re-renders a store subscription can
- * deliver for unrelated revisions cost nothing.
- */
-export function useTabParams(props: Record<string, unknown> | undefined): Record<string, unknown> {
-  const navigation = readTabNavigation(props);
-  const propsRef = React.useRef(props);
-  propsRef.current = props;
-  const [, bump] = React.useReducer((value: number) => value + 1, 0);
-  const seenRef = React.useRef(JSON.stringify(readTabParams(props)));
-
-  React.useEffect(() => {
-    if (navigation === null || typeof navigation.subscribe !== 'function') return undefined;
-    let unsubscribe: (() => void) | undefined;
-    try {
-      unsubscribe = navigation.subscribe(() => {
-        const next = JSON.stringify(readTabParams(propsRef.current));
-        if (next === seenRef.current) return;
-        seenRef.current = next;
-        bump();
-      });
-    } catch {
-      /* a handle that cannot be subscribed to still reads; see above */
-    }
-    return typeof unsubscribe === 'function' ? unsubscribe : undefined;
-  }, [navigation]);
-
-  return readTabParams(props);
-}
-
-/**
- * This tab's **occurrence lifetime** — the signal that aborts when the tab's record leaves the
- * layout, and *not* when this body merely stops being the visible one.
- *
- * That distinction is the entire reason it exists: a body unmounts whenever another tab comes to
- * the front, so an unmount is not a close. The frame aborts this signal from `TabDomain.sync`
- * when `layout.tabs[tabId]` is gone (`sidebar-right/lib/client.js:6084-6087`), i.e. on a real
- * close, docking away, or plugin unload.
- *
- * `undefined` against an older frame that supplies no signal — callers then keep a coarser
- * signal rather than losing the cleanup entirely.
- */
-export function readTabSignal(props: Record<string, unknown> | undefined): AbortSignal | undefined {
-  const signal = tabRecord(props)?.signal;
-  return signal !== null && typeof signal === 'object' && 'aborted' in (signal as object)
-    ? (signal as AbortSignal)
-    : undefined;
-}
-
-/* --------------------------------- the chip ---------------------------------- */
-
-/**
- * The chip title shown in the tab strip, for **either** kind.
- *
- * Falls back to the static product name when the body has published nothing — the chip is
- * rendered for every tab including ones whose body has not mounted, so a label is the honest
- * answer rather than a blank. The 资产 tab never publishes a badge, so it always shows its own
- * name; a 终端 tab shows `AT 终端 · <server>` as soon as it has a target.
- */
-export function AtTerminalTitle(props: Record<string, unknown>): ReactElement {
-  const t = React.useContext(BodyLocale);
-  const key = readTabKey(props);
-  const kind = readTabKind(props);
-  const badge = useTabBadge(key);
-  // Breadcrumb for the **title** seat, which renders in its own component instance and can
-  // therefore fail independently of the body. A title breadcrumb with no body breadcrumb (or
-  // vice versa) is what separates "the body never mounted" from "the chip title threw".
-  React.useEffect(() => {
-    postDiagnostic(
-      'info',
-      `at-terminal title rendered tab=${key || '(none)'} badge=${badge === undefined ? 'none' : badge.kind}`,
-      'title',
-      null,
-      null
-    );
-  }, [key, badge?.kind]);
-
-  /**
-   * The chip: an icon for the tab **kind**, then whatever names this instance.
-   *
-   * Three changes from the text-only version, all of them about a narrow tab strip:
-   *
-   * 1. the kind is carried by a 16px glyph instead of the words 「AT 终端 · 」, which cost ~40px in
-   *    a strip that holds one chip per open connection — three terminals used to leave room for
-   *    nothing else. The glyph says the same thing in 16px, and `terminal` vs `server` also
-   *    distinguishes the two kinds at a glance, which the words never did (both said 「AT」);
-   * 2. the state is carried by the dot **and** by visually-hidden text, so a screen reader hears
-   *    "connected" rather than nothing (the dot alone is decorative);
-   * 3. the whole chip carries `title`, because the strip truncates and the full host is the one
-   *    thing the user may need to read.
-   */
-  const icon = kind === KIND_SESSION ? terminalRegular({ size: 14 }) : serverRegular({ size: 14 });
-  if (badge === undefined || badge.label === '') {
-    // No target yet: the type's own name is the honest label, icon and all.
-    return h(
-      'span',
-      { className: 'att-tab-title', title: t(kind === KIND_SESSION ? 'session.label' : 'type.label') },
-      icon,
-      h('span', { className: 'att-tab-title-text' }, t(kind === KIND_SESSION ? 'session.label' : 'type.label'))
-    );
-  }
-  return h(
-    'span',
-    {
-      className: 'att-tab-badge',
-      'data-at-terminal-tab-state': badge.kind,
-      title: `${badge.label} · ${t(`terminal.state.${badge.kind === 'problem' ? 'disconnected' : badge.kind}`)}`
-    },
-    h('span', { className: 'att-tab-badge-dot' }),
-    icon,
-    h('span', { className: 'att-tab-title-text' }, badge.label),
-    // The dot is decorative; this is what a screen reader actually hears.
-    h(
-      'span',
-      { className: 'att-sr-only' },
-      t(`terminal.state.${badge.kind === 'problem' ? 'disconnected' : badge.kind}`)
-    )
-  );
 }
 
 /* ------------------------------- host reads ---------------------------------- */
@@ -521,16 +281,16 @@ interface PendingConfirm {
  */
 export function AtTerminalBody(props: Record<string, unknown> = {}): ReactElement {
   const t = React.useContext(BodyLocale);
-  const tabId = readTabId(props);
+  const tabId = typeof props.tabKey === 'string' ? props.tabKey : '';
   /**
    * This tab's bucket key, and the state a previous mount of **this** tab left behind.
    *
    * Read once per mount, into the initialisers below — that is what makes a tab switch look
    * like a page the user never left, while a freshly opened tab still starts clean (a new
-   * `contentId`, so no bucket). Nothing re-reads it afterwards: the store is written by this
+   * tab id, so no bucket). Nothing re-reads it afterwards: the store is written by this
    * body, so a subscription would only echo what this render already knows.
    */
-  const tabKey = readTabKey(props) || ANONYMOUS_TAB_KEY;
+  const tabKey = typeof props.tabKey === 'string' && props.tabKey !== '' ? props.tabKey : ANONYMOUS_TAB_KEY;
   const restored = readAssetsState(tabKey);
 
   const openSessionTab =
@@ -1239,7 +999,7 @@ export function AtTerminalBody(props: Record<string, unknown> = {}): ReactElemen
 
   return h(
     'div',
-    { className: 'att-root', 'data-at-terminal-body': formOpen ? 'form' : 'assets' },
+    { className: 'att-root att-workspace-surface', 'data-at-terminal-body': formOpen ? 'form' : 'assets' },
     children
   );
 }

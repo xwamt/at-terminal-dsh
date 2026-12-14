@@ -15,6 +15,11 @@ import type { SftpEntry, SftpEntryType, SftpFileStat } from '../sftp/SftpTypes';
 import type { TransferProgress } from '../sftp/TransferService';
 import { dirname, joinRemotePath } from '../sftp/RemotePath';
 import type { TerminalContext, TerminalContextRegistry } from '../terminal/TerminalContext';
+import {
+  sshConnectionFingerprint,
+  type SshClientLease,
+  type SshConnectionHub
+} from '../ssh/SshConnectionHub';
 import type { AgentAuditRecorder } from './AgentAuditLog';
 import { isSensitiveRemotePath, isWithinRemoteDirectory } from './remoteWritePolicy';
 import type { SftpWriteAuthorizer } from './SftpWriteAuthorizer';
@@ -57,11 +62,23 @@ export interface AgentSftpSession {
 export interface SftpAgentServiceOptions {
   terminalContext: TerminalContextRegistry;
   /**
-   * Builds a session for the given server. Terminal-bound and background targets share
-   * this factory; production must construct it with `allowSudoFallback: false` so a
-   * denied agent write stays denied.
+   * Builds a session for the given server.
+   *
+   * `lease` is present only for background targets when {@link hub} is wired: the factory
+   * then builds a session that rides the shared background client instead of opening its
+   * own TCP/KEX/auth connection. Terminal-bound targets never receive a lease, because the
+   * interactive panel's connection must stay independent of the agent's.
+   *
+   * Production must construct it with `allowSudoFallback: false` so a denied agent write
+   * stays denied.
    */
-  createSession(target: { server: ServerConfig }): AgentSftpSession;
+  createSession(target: { server: ServerConfig; lease?: SshClientLease }): AgentSftpSession;
+  /**
+   * The background connection center shared with the agent command executor. When present,
+   * every background session first takes a lease and builds its SFTP channel on that
+   * connection instead of opening a second TCP/KEX/auth handshake of its own.
+   */
+  hub?: SshConnectionHub;
   authorizer: Pick<SftpWriteAuthorizer, 'requireWrite' | 'requireDelete' | 'requireUpload'>;
   /**
    * Looks a server up by id for background SFTP (no connected UI terminal). Servers
@@ -210,24 +227,33 @@ interface SessionLease {
   rootKey: string;
   release(): void;
   /**
-   * Drop the pooled session this lease came from, closing its SSH connection.
+   * Drop the pooled session this lease came from so a stalled transfer can be stopped.
    *
    * The only cancellation ssh2's `fastPut` offers. It has no abort API and no per-chunk hook a
-   * caller can stop from, so a transfer that has to be stopped is stopped by the connection
-   * under it going away; the alternative is a "timed out" answer that keeps writing. The cost is
-   * honest and bounded: any other operation sharing that pooled session fails with it, and the
-   * next call reconnects.
+   * caller can stop from, so a transfer that has to be stopped is stopped by the session going
+   * away; the alternative is a "timed out" answer that keeps writing. For a terminal session
+   * that means ending its dedicated SSH connection. For a hub-backed background session it
+   * means destroying only its SFTP channel and returning the lease: sibling exec commands on
+   * the same shared client are untouched, and the next call opens a fresh SFTP channel.
    */
   abort?(): void;
 }
 
 interface TerminalSessionEntry {
   serverId: string;
+  jumpHostId?: string;
   promise: Promise<AgentSftpSession>;
 }
 
 interface BackgroundSessionEntry {
-  session: AgentSftpSession;
+  jumpHostId?: string;
+  session?: AgentSftpSession;
+  /** Reference on the shared background client, when a hub is wired. */
+  lease?: SshClientLease;
+  /** Configuration fingerprint that produced this connection; a change forces a rebuild. */
+  fingerprint: string;
+  /** Removes this entry's close/end/error listeners from the shared client. */
+  detachClientListeners?: () => void;
   ready: Promise<AgentSftpSession>;
   /** Operations currently using this session. */
   inFlight: number;
@@ -296,9 +322,10 @@ export const MAX_LOCAL_UPLOAD_BYTES = 1024 * 1024 * 1024;
 const READ_TIMEOUT_MS = 30_000;
 
 /**
- * How long an idle background session is kept before its SSH connection is closed.
- * Mirrors `RemoteCommandExecutor`: long enough for the pauses in an agent conversation,
- * short enough that an abandoned chat does not hold a server-side session all day.
+ * How long an idle background session object is kept. The SSH connection itself is owned by
+ * `SshConnectionHub` and follows its own five-minute idle TTL; keeping the session for the
+ * same window preserves the cached workspace root and the read-versions used by the strict
+ * write guard across adjacent agent calls.
  */
 const BACKGROUND_IDLE_TTL_MS = 5 * 60_000;
 
@@ -1505,12 +1532,14 @@ export class SftpAgentService {
 
   /** Drops every pooled session for a server, e.g. after the server is deleted or edited. */
   disposeServer(serverId: string): void {
-    const background = this.backgroundSessions.get(serverId);
-    if (background) {
-      this.evictBackgroundSession(serverId, background);
+    this.options.hub?.evictByServer(serverId);
+    for (const [bgServerId, background] of [...this.backgroundSessions]) {
+      if (bgServerId === serverId || background.jumpHostId === serverId) {
+        this.evictBackgroundSession(bgServerId, background);
+      }
     }
     for (const [terminalId, entry] of [...this.terminalSessions]) {
-      if (entry.serverId === serverId) {
+      if (entry.serverId === serverId || entry.jumpHostId === serverId) {
         this.disposeTerminal(terminalId);
       }
     }
@@ -1619,14 +1648,26 @@ export class SftpAgentService {
         this.clearObservations(`terminal:${context.terminalId}`);
         throw error;
       });
-    this.terminalSessions.set(context.terminalId, { serverId: context.server.id, promise });
+    this.terminalSessions.set(context.terminalId, {
+      serverId: context.server.id,
+      ...(context.server.jumpHostId === undefined ? {} : { jumpHostId: context.server.jumpHostId }),
+      promise
+    });
     return await promise;
   }
 
   private async leaseBackgroundSession(server: ServerConfig): Promise<SessionLease> {
+    const fingerprint = sshConnectionFingerprint(server);
     let entry = this.backgroundSessions.get(server.id);
+    // A saved server can change host/port/user/key while keeping its id. The pooled client
+    // and its SFTP channel were authenticated against the old record, so they are not
+    // interchangeable — rebuild instead of silently continuing on the old host.
+    if (entry !== undefined && !entry.closed && entry.fingerprint !== fingerprint) {
+      this.evictBackgroundSession(server.id, entry);
+      entry = undefined;
+    }
     if (!entry || entry.closed) {
-      entry = this.openBackgroundSession(server);
+      entry = this.openBackgroundSession(server, fingerprint);
       this.backgroundSessions.set(server.id, entry);
     }
     entry.inFlight += 1;
@@ -1641,8 +1682,9 @@ export class SftpAgentService {
         session,
         rootKey: `server:${server.id}`,
         release: () => this.releaseBackgroundSession(server.id, held),
-        // Same reasoning as the terminal lease: evicting the pooled session disposes its
-        // connection, which is the only way to stop a `fastPut` already in flight. The entry is
+        // Evicting the pooled session is the only way to stop a `fastPut` already in flight.
+        // In shared mode `SftpSession.dispose()` destroys just the SFTP channel and releases
+        // this lease, so a sibling exec command on the hub client keeps running. The entry is
         // marked closed, so the release that follows cannot re-arm its idle timer.
         abort: () => this.evictBackgroundSession(server.id, held)
       };
@@ -1652,22 +1694,87 @@ export class SftpAgentService {
     }
   }
 
-  private openBackgroundSession(server: ServerConfig): BackgroundSessionEntry {
-    const session = this.options.createSession({ server });
+  private openBackgroundSession(server: ServerConfig, fingerprint = sshConnectionFingerprint(server)): BackgroundSessionEntry {
     const entry: BackgroundSessionEntry = {
-      session,
+      ...(server.jumpHostId === undefined ? {} : { jumpHostId: server.jumpHostId }),
+      session: undefined,
+      lease: undefined,
+      fingerprint,
+      detachClientListeners: undefined,
       inFlight: 0,
       idleTimer: undefined,
       closed: false,
-      ready: Promise.resolve().then(async () => {
-        await session.connect();
-        return session;
-      })
+      ready: Promise.resolve(undefined as unknown as AgentSftpSession)
     };
-    // A session that never connected must leave the pool, or the next call is handed a
-    // dead session and fails for a reason unrelated to the call itself.
+    entry.ready = (async () => {
+      let lease: SshClientLease | undefined;
+      try {
+        if (this.options.hub) {
+          lease = await this.options.hub.acquire(server);
+          if (entry.closed) {
+            lease.release();
+            lease = undefined;
+            throw new Error('Background SFTP session was closed before its connection was ready.');
+          }
+          entry.lease = lease;
+          // A shared client can die long before this entry's idle TTL: NAT drops, keepalive
+          // failure, or a sibling command's pre-stream retry evicting the hub entry. Without
+          // this listener the pool would keep handing out a dead SftpSession until the five
+          // minute timer noticed nothing.
+          this.watchSharedClient(server.id, entry, lease);
+        }
+        const session = this.options.createSession(
+          lease === undefined ? { server } : { server, lease }
+        );
+        entry.session = session;
+        await session.connect();
+        if (entry.closed) {
+          throw new Error('Background SFTP session was closed before it finished connecting.');
+        }
+        return session;
+      } catch (error) {
+        // A session that never connected must leave the pool, or the next call is handed a
+        // dead session and fails for a reason unrelated to the call itself. Disposing the
+        // session also releases a shared lease; a session that was never constructed only
+        // has the bare lease to return.
+        const session = entry.session;
+        entry.session = undefined;
+        if (session !== undefined) {
+          session.dispose();
+        }
+        if (entry.lease !== undefined) {
+          const held = entry.lease;
+          entry.lease = undefined;
+          if (!held.isReleased) {
+            held.release();
+          }
+        }
+        throw error;
+      }
+    })();
     entry.ready.catch(() => this.evictBackgroundSession(server.id, entry));
     return entry;
+  }
+
+  /**
+   * Evict this pooled session when the shared client under it ends.
+   *
+   * `SshConnectionHub` already evicts its own entry on error/close/end, but that only stops
+   * *new* leases. This pool holds one lease and one SFTP channel for up to five idle minutes;
+   * without these listeners a NAT-dropped client stayed cached and every later call failed on
+   * a dead channel until the timer happened to fire.
+   */
+  private watchSharedClient(serverId: string, entry: BackgroundSessionEntry, lease: SshClientLease): void {
+    const drop = (): void => this.evictBackgroundSession(serverId, entry);
+    const client = lease.client;
+    client.on('error', drop);
+    client.on('close', drop);
+    client.on('end', drop);
+    entry.detachClientListeners = () => {
+      client.off('error', drop);
+      client.off('close', drop);
+      client.off('end', drop);
+    };
   }
 
   private releaseBackgroundSession(serverId: string, entry: BackgroundSessionEntry): void {
@@ -1684,6 +1791,10 @@ export class SftpAgentService {
       return;
     }
     entry.closed = true;
+    try {
+      entry.detachClientListeners?.();
+    } catch {}
+    entry.detachClientListeners = undefined;
     if (entry.idleTimer) {
       clearTimeout(entry.idleTimer);
       entry.idleTimer = undefined;
@@ -1693,7 +1804,20 @@ export class SftpAgentService {
       this.roots.delete(`server:${serverId}`);
       this.clearObservations(`server:${serverId}`);
     }
-    entry.session.dispose();
+    const session = entry.session;
+    entry.session = undefined;
+    try {
+      // In shared mode this destroys only the SFTP channel and returns the hub lease, so a
+      // timed-out `fastPut` can be stopped without killing a sibling exec command on the
+      // same server connection.
+      session?.dispose();
+    } finally {
+      const lease = entry.lease;
+      entry.lease = undefined;
+      if (lease !== undefined && !lease.isReleased) {
+        lease.release();
+      }
+    }
   }
 
   private async withAudit<

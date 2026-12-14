@@ -10,8 +10,26 @@ export type Ssh2Module = typeof import('ssh2');
 let cached: Promise<Ssh2Module> | undefined;
 
 export function getSsh2(): Promise<Ssh2Module> {
-  cached ??= import('ssh2');
+  if (cached === undefined) {
+    const pending = import('ssh2').catch((error: unknown) => {
+      if (cached === pending) {
+        cached = undefined;
+      }
+      throw error;
+    });
+    cached = pending;
+  }
   return cached;
+}
+
+/**
+ * Start loading ssh2 without needing its exports.
+ *
+ * Kept separate from `getSsh2()` so an idle prewarm (PERF-12) can await and log a failure
+ * while sharing the same cached module promise as every real connect.
+ */
+export function warmSsh2(): Promise<void> {
+  return getSsh2().then(() => undefined);
 }
 
 // Vitest resolves a mocked dynamic import on a macrotask, so a first-connect load never

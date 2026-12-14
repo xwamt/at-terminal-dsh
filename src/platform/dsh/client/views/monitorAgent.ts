@@ -44,7 +44,8 @@ function actionStatusBadge(t: Translate, status: AgentActionStatus): El {
               : 'att-monitor-badge-denied'
       }`
     },
-    status === 'running' && h('span', { className: 'att-monitor-badge-pulse-dot' }),
+    (status === 'running' || status === 'confirmation_waiting') &&
+      h('span', { className: 'att-monitor-badge-pulse-dot' }),
     t(`monitor.status.${status === 'confirmation_waiting' ? 'waiting' : status}`)
   );
 }
@@ -125,7 +126,7 @@ export function AgentMonitorView(props: AgentMonitorViewProps): El {
     return h(
       'div',
       { className: 'att-monitor-card', role: 'region', 'aria-label': t('monitor.tab.agent') },
-      h('div', null, t('servers.pending'))
+      h('div', null, t('monitor.pending'))
     );
   }
 
@@ -215,7 +216,7 @@ export function AgentMonitorView(props: AgentMonitorViewProps): El {
                   'div',
                   { style: { display: 'flex', justifyContent: 'space-between', fontSize: '11px' } },
                   h('span', null, `[${tx.type.toUpperCase()}] ${tx.filename}`),
-                  h('span', { color: 'var(--dsw-alias-label-secondary)' }, `${tx.progressPercent}% (${formatThroughput(tx.bytesPerSec)})`)
+                  h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, `${tx.progressPercent}% (${formatThroughput(tx.bytesPerSec)})`)
                 ),
                 h(
                   'div',

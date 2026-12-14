@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { RemoteCommandExecutor } from '../../src/agent/RemoteCommandExecutor';
+import { MAX_CONCURRENT_CHANNELS, RemoteCommandExecutor } from '../../src/agent/RemoteCommandExecutor';
 import type { ServerConfig } from '../../src/config/schema';
 import { buildSshConnectionHandle } from '../../src/ssh/SshConnectionConfig';
 
@@ -478,6 +478,192 @@ describe('RemoteCommandExecutor connection pool', () => {
     // The buffered result is unchanged: the hook is in addition to it, not instead of it.
     expect(result.stdout).toBe('…');
     expect(result.stderr).toBe('oops\n');
+  });
+
+  it('reconnects once when a reused connection fails before the exec stream opens', async () => {
+    const executor = new RemoteCommandExecutor({ getPassword: async () => 'secret' } as never, hostKeyVerifier);
+
+    await runCommand(executor, 'pwd', () => clients[0].emit('ready'));
+    expect(clients).toHaveLength(1);
+
+    // A NAT-expired socket: the client object exists, but `exec` fails before any stream.
+    const stream = createExecStream();
+    exec.mockImplementationOnce((_command: string, callback: Function) => callback(new Error('Connection lost')));
+    exec.mockImplementationOnce((_command: string, callback: Function) => callback(undefined, stream));
+
+    const promise = executor.execute(server(), { command: 'whoami', timeoutMs: 5_000, maxOutputBytes: 1024 });
+    await flushPromises();
+
+    // The half-dead client is evicted (ended + handle disposed) and a fresh one dialled.
+    expect(clients).toHaveLength(2);
+    expect(end).toHaveBeenCalledTimes(1);
+    expect(disposeHandle).toHaveBeenCalledTimes(1);
+
+    clients[1].emit('ready');
+    await flushPromises();
+    stream.emit('close', 0, undefined);
+
+    await expect(promise).resolves.toMatchObject({ command: 'whoami', exitCode: 0, timedOut: false });
+    expect(vi.mocked(buildSshConnectionHandle)).toHaveBeenCalledTimes(2);
+    // Background connections converge ssh2's handshake/keepalive defaults.
+    expect(vi.mocked(buildSshConnectionHandle)).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), {
+      readyTimeout: 10_000,
+      keepaliveCountMax: 2
+    });
+  });
+
+  it('never retries after the exec stream exists, even if the connection drops', async () => {
+    const executor = new RemoteCommandExecutor({ getPassword: async () => 'secret' } as never, hostKeyVerifier);
+
+    await runCommand(executor, 'pwd', () => clients[0].emit('ready'));
+    const stream = createExecStream();
+    exec.mockImplementationOnce((_command: string, callback: Function) => callback(undefined, stream));
+
+    const promise = executor.execute(server(), {
+      command: 'systemctl restart app',
+      timeoutMs: 5_000,
+      maxOutputBytes: 1024
+    });
+    await flushPromises();
+    // The stream is open: the command may already have run, so a drop must surface as a
+    // failure instead of executing `systemctl restart` a second time.
+    clients[0].emit('close');
+
+    await expect(promise).rejects.toThrow('SSH connection closed before the command finished.');
+    expect(clients).toHaveLength(1);
+    expect(vi.mocked(buildSshConnectionHandle)).toHaveBeenCalledTimes(1);
+    expect(exec).toHaveBeenCalledTimes(2);
+  });
+
+  it('queues exec channels beyond MAX_CONCURRENT_CHANNELS on one connection in FIFO order', async () => {
+    const started: string[] = [];
+    const openStreams: Array<ReturnType<typeof createExecStream>> = [];
+    exec.mockImplementation((command: string, callback: Function) => {
+      started.push(command);
+      const stream = createExecStream();
+      openStreams.push(stream);
+      callback(undefined, stream);
+    });
+    const executor = new RemoteCommandExecutor({ getPassword: async () => 'secret' } as never, hostKeyVerifier);
+
+    const commands = Array.from({ length: 12 }, (_item, index) => `echo ${index + 1}`);
+    const promises = commands.map((command) =>
+      executor.execute(server(), { command, timeoutMs: 30_000, maxOutputBytes: 1024 })
+    );
+    await flushPromises();
+    clients[0].emit('ready');
+    await flushPromises();
+
+    expect(MAX_CONCURRENT_CHANNELS).toBe(8);
+    expect(exec).toHaveBeenCalledTimes(MAX_CONCURRENT_CHANNELS);
+    expect(started).toEqual(commands.slice(0, MAX_CONCURRENT_CHANNELS));
+
+    for (let index = 0; index < commands.length; index += 1) {
+      const stream = openStreams[index];
+      expect(stream).toBeDefined();
+      stream.emit('close', 0, undefined);
+      await flushPromises();
+      // Closing one stream frees exactly one slot; the live-channel count never exceeds
+      // the limit and the next queued command starts in submission order.
+      expect(openStreams.length - (index + 1)).toBeLessThanOrEqual(MAX_CONCURRENT_CHANNELS);
+    }
+
+    await Promise.all(promises);
+    expect(started).toEqual(commands);
+    expect(clients).toHaveLength(1);
+  });
+
+  it('removes a timed-out command from the channel queue without leaking a slot', async () => {
+    vi.useFakeTimers();
+    try {
+      const openStreams: Array<ReturnType<typeof createExecStream>> = [];
+      exec.mockImplementation((_command: string, callback: Function) => {
+        const stream = createExecStream();
+        openStreams.push(stream);
+        callback(undefined, stream);
+      });
+      const executor = new RemoteCommandExecutor({ getPassword: async () => 'secret' } as never, hostKeyVerifier);
+
+      const blockers = Array.from({ length: MAX_CONCURRENT_CHANNELS }, (_item, index) =>
+        executor.execute(server(), { command: `blocker-${index}`, timeoutMs: 60_000 })
+      );
+      const queued = executor.execute(server(), { command: 'queued', timeoutMs: 100 });
+      await flushPromises();
+      clients[0].emit('ready');
+      await flushPromises();
+
+      expect(exec).toHaveBeenCalledTimes(MAX_CONCURRENT_CHANNELS);
+
+      vi.advanceTimersByTime(100);
+      await expect(queued).rejects.toThrow('Command timed out after 100ms.');
+
+      // Freeing one slot must not start the timed-out command: its FIFO entry is gone.
+      openStreams[0].emit('close', 0, undefined);
+      await flushPromises();
+      expect(exec).toHaveBeenCalledTimes(MAX_CONCURRENT_CHANNELS);
+
+      for (let index = 1; index < openStreams.length; index += 1) {
+        openStreams[index].emit('close', 0, undefined);
+      }
+      await flushPromises();
+      await Promise.all(blockers);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('removes an aborted command from the channel queue without leaking a slot', async () => {
+    const openStreams: Array<ReturnType<typeof createExecStream>> = [];
+    exec.mockImplementation((_command: string, callback: Function) => {
+      const stream = createExecStream();
+      openStreams.push(stream);
+      callback(undefined, stream);
+    });
+    const executor = new RemoteCommandExecutor({ getPassword: async () => 'secret' } as never, hostKeyVerifier);
+    const abortController = new AbortController();
+
+    const blockers = Array.from({ length: MAX_CONCURRENT_CHANNELS }, (_item, index) =>
+      executor.execute(server(), { command: `blocker-${index}`, timeoutMs: 30_000 })
+    );
+    const queued = executor.execute(server(), {
+      command: 'queued',
+      timeoutMs: 30_000,
+      signal: abortController.signal
+    });
+    await flushPromises();
+    clients[0].emit('ready');
+    await flushPromises();
+    expect(exec).toHaveBeenCalledTimes(MAX_CONCURRENT_CHANNELS);
+
+    abortController.abort();
+    await expect(queued).rejects.toThrow('Remote command was aborted.');
+
+    openStreams[0].emit('close', 0, undefined);
+    await flushPromises();
+    expect(exec).toHaveBeenCalledTimes(MAX_CONCURRENT_CHANNELS);
+
+    for (let index = 1; index < openStreams.length; index += 1) {
+      openStreams[index].emit('close', 0, undefined);
+    }
+    await flushPromises();
+    await Promise.all(blockers);
+  });
+
+  it('does not evict a shared reused connection on a channel-open limit error (MaxSessions)', async () => {
+    const executor = new RemoteCommandExecutor({ getPassword: async () => 'secret' } as never, hostKeyVerifier);
+    await runCommand(executor, 'pwd', () => clients[0].emit('ready'));
+    expect(clients).toHaveLength(1);
+
+    const channelErr = Object.assign(new Error('(SSH) Channel open failure: open failed'), {
+      reason: 'ADMINISTRATIVELY_PROHIBITED'
+    });
+    exec.mockImplementationOnce((_command: string, callback: Function) => callback(channelErr));
+
+    await expect(
+      executor.execute(server(), { command: 'whoami', timeoutMs: 5_000, maxOutputBytes: 1024 })
+    ).rejects.toThrow('Channel open failure');
+    expect(end).not.toHaveBeenCalled();
+    expect(clients).toHaveLength(1);
   });
 });
 

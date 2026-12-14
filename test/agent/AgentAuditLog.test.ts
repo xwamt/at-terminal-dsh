@@ -5,11 +5,13 @@ function fakeFs() {
   const appended: Array<{ path: string; data: string }> = [];
   const mkdirs: string[] = [];
   const renamed: Array<{ from: string; to: string }> = [];
+  const renamesAtAppendCount: number[] = [];
   let size = 0;
   return {
     appended,
     mkdirs,
     renamed,
+    renamesAtAppendCount,
     setSize(next: number) {
       size = next;
     },
@@ -20,10 +22,12 @@ function fakeFs() {
       }),
       appendFile: vi.fn(async (path: string, data: string) => {
         appended.push({ path, data });
+        size += Buffer.byteLength(data, 'utf8');
       }),
       stat: vi.fn(async () => ({ size })),
       rename: vi.fn(async (from: string, to: string) => {
         renamed.push({ from, to });
+        renamesAtAppendCount.push(appended.length);
         size = 0;
       })
     }
@@ -167,6 +171,88 @@ describe('AgentAuditLog', () => {
 
     expect(fake.renamed).toEqual([]);
     expect(fake.appended).toHaveLength(1);
+  });
+
+  it('keeps steady-state writes to one mkdir and one stat across many records', async () => {
+    const fake = fakeFs();
+    const { channel } = fakeChannel();
+    const log = new AgentAuditLog({
+      storageDir: '/globalStorage',
+      channel,
+      now: () => 0,
+      maxFileBytes: 1024 * 1024,
+      fs: fake.fs
+    });
+
+    for (let index = 0; index < 20; index += 1) {
+      log.record({ tool: `tool-${index}`, reasonCode: 'ok' });
+    }
+    await log.flush();
+
+    expect(fake.appended).toHaveLength(20);
+    // Directory creation happens once, size initialisation once: the other 19 writes only append.
+    expect(fake.fs.mkdir).toHaveBeenCalledTimes(1);
+    expect(fake.fs.stat).toHaveBeenCalledTimes(1);
+    expect(fake.renamed).toEqual([]);
+  });
+
+  it('rotates to .1 when the estimated size crosses maxFileBytes', async () => {
+    const fake = fakeFs();
+    const { channel } = fakeChannel();
+    const lineBytes = Buffer.byteLength(
+      `${JSON.stringify({ time: new Date(0).toISOString(), tool: 'a', reasonCode: 'ok' })}\n`,
+      'utf8'
+    );
+    const log = new AgentAuditLog({
+      storageDir: '/globalStorage',
+      channel,
+      now: () => 0,
+      maxFileBytes: lineBytes * 2,
+      fs: fake.fs
+    });
+
+    for (let index = 0; index < 4; index += 1) {
+      log.record({ tool: 'a', reasonCode: 'ok' });
+    }
+    await log.flush();
+
+    expect(fake.appended).toHaveLength(4);
+    expect(fake.appended.every((entry) => Buffer.byteLength(entry.data, 'utf8') === lineBytes)).toBe(true);
+    expect(fake.renamed).toHaveLength(1);
+    expect(fake.renamed[0]?.to.endsWith(`/${AGENT_AUDIT_FILE_NAME}.1`)).toBe(true);
+    // The first two lines filled the file to exactly maxFileBytes; the third rotated it and
+    // started the fresh file, the fourth appended to that fresh file.
+    expect(fake.renamesAtAppendCount).toEqual([2]);
+    expect(fake.fs.stat).toHaveBeenCalledTimes(2);
+  });
+
+  it('rebuilds the directory once and retries when appendFile reports ENOENT', async () => {
+    const fake = fakeFs();
+    const { channel } = fakeChannel();
+    const log = new AgentAuditLog({
+      storageDir: '/globalStorage',
+      channel,
+      now: () => 0,
+      maxFileBytes: 1024 * 1024,
+      fs: fake.fs
+    });
+    fake.fs.appendFile.mockRejectedValueOnce(
+      Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' })
+    );
+
+    log.record({ tool: 'a', reasonCode: 'ok' });
+    await log.flush();
+
+    expect(fake.fs.mkdir).toHaveBeenCalledTimes(2);
+    expect(fake.fs.appendFile).toHaveBeenCalledTimes(2);
+    expect(fake.appended).toHaveLength(1);
+
+    log.record({ tool: 'b', reasonCode: 'ok' });
+    await log.flush();
+
+    // The retry re-established the directory; later records do not mkdir again.
+    expect(fake.fs.mkdir).toHaveBeenCalledTimes(2);
+    expect(fake.appended).toHaveLength(2);
   });
 
   it('never fails the tool call when the file write fails', async () => {

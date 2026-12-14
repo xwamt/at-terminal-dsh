@@ -175,12 +175,42 @@ const clientOptions = {
   // runtime (see src/platform/dsh/client/styles.ts) — the Harness page must not be
   // restyled, and a second <link> has no home in a single-file factory.
   loader: { '.css': 'text' },
+  /*
+   * Deliberately off for the entry and the styles chunk:
+   *
+   * `verify.mjs` asserts the entry's emitted text contains `name: "main"`. `minifyWhitespace`
+   * rewrites that to `name:"main"` (and does the same to other exact literals the check
+   * compares), so enabling it here would only be fixable by weakening the verifier — which
+   * this build must never do. The entry is also small next to the xterm chunk.
+   */
   minifyWhitespace: false,
   minifySyntax: true,
   minifyIdentifiers: false,
   legalComments: 'none',
   absWorkingDir: REPO_DIR,
   logLevel: 'warning'
+};
+
+/**
+ * The terminal chunk's options.
+ *
+ * `client.xterm.js` is almost entirely third-party xterm code shipped lazily for the first
+ * terminal pane, so both whitespace and identifier spelling are pure payload with no API
+ * contract: nothing outside the chunk imports a symbol from it. Enabling both is what moves
+ * the chunk from 617 195 B to 425 321 B (31.1%), inside the PERF-14 30–40% target;
+ * whitespace alone only reached 26.9%.
+ *
+ * This exception to the surrounding `minifyIdentifiers: false` default was measured, not
+ * assumed: `npm run verify:dsh` (including its `WebglAddon`/literal checks) and
+ * `npx vitest run test/dsh/client-bundle.test.ts` both pass with it on. The entry and styles
+ * chunk keep the conservative setting, because `verify.mjs` compares their emitted text and
+ * identifiers are useful when debugging our own code.
+ */
+const clientChunkOptions = {
+  ...clientOptions,
+  entryPoints: [CLIENT_CHUNK_ENTRY],
+  minifyWhitespace: true,
+  minifyIdentifiers: true
 };
 
 const clientDocblock = [
@@ -319,7 +349,7 @@ const targets = [
   { outfile: CLIENT_OUTFILE, build: build(clientOptions, wrapClient) },
   {
     outfile: CLIENT_CHUNK_OUTFILE,
-    build: build({ ...clientOptions, entryPoints: [CLIENT_CHUNK_ENTRY] }, wrapChunk)
+    build: build(clientChunkOptions, wrapChunk)
   },
   {
     outfile: CLIENT_STYLES_CHUNK_OUTFILE,

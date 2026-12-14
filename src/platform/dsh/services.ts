@@ -4,6 +4,7 @@ import { parseServerConfig, type ServerConfig } from '../../config/schema';
 import { ConfigManager } from '../../config/ConfigManager';
 import type { Platform } from '../../core/ports';
 import { HostKeyStore, formatFingerprint } from '../../ssh/HostKeyStore';
+import { JumpHostPool } from '../../ssh/JumpHostPool';
 import type { HostKeyVerifier } from '../../ssh/SshConnectionConfig';
 import { SshSession, type SshSessionStatus } from '../../ssh/SshSession';
 import { resolveTerminalSettings } from '../../terminal/terminalSettings';
@@ -219,6 +220,94 @@ export type DshTerminalEvent =
   | { type: 'error'; code: string; message: string; fingerprint?: string; host?: string; port?: number }
   | { type: 'closed'; reason: string };
 
+/**
+ * How long one terminal session's output may wait for company before it is emitted.
+ *
+ * A PTY commonly delivers a burst as several small `data` events a few hundred microseconds
+ * apart; sent one event at a time over the WebSocket that is several JSON frames (and, before
+ * PERF-10, several base64 encodings) where one would do. 6ms is inside the 4–8ms budget and
+ * stays far below the ~16ms a human notices, so batching costs no perceptible latency.
+ */
+export const TERMINAL_OUTPUT_BATCH_INTERVAL_MS = 6;
+
+/** Pending bytes that force an immediate flush instead of waiting out the window. */
+export const TERMINAL_OUTPUT_BATCH_MAX_BYTES = 32 * 1024;
+
+export interface TerminalOutputBatcher {
+  /** Queue one chunk from the SSH channel. */
+  push(data: Buffer): void;
+  /** Emit everything queued now, in order. Safe to call with nothing pending. */
+  flush(): void;
+  /** Cancel the timer and drop any queued bytes (a session that never opened). */
+  dispose(): void;
+}
+
+/**
+ * Coalesce one terminal session's output into as few emitted buffers as possible.
+ *
+ * The contract the caller depends on is **order**: chunks are concatenated in arrival order,
+ * and every lifecycle event (`status`, `error`, `closed`) must call `flush()` before emitting
+ * itself. That makes the batched stream indistinguishable from the unbuffered one apart from
+ * its frame count — no byte can cross a status or close frame.
+ *
+ * The timer is `unref()`ed: a batching window belongs to a session and must never be the
+ * reason the Host process stays alive after the last terminal closes.
+ */
+export function createTerminalOutputBatcher(
+  emit: (data: Buffer) => void,
+  intervalMs: number = TERMINAL_OUTPUT_BATCH_INTERVAL_MS,
+  maxBytes: number = TERMINAL_OUTPUT_BATCH_MAX_BYTES
+): TerminalOutputBatcher {
+  let pending: Buffer[] = [];
+  let pendingBytes = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const cancelTimer = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const flush = (): void => {
+    cancelTimer();
+    if (pendingBytes === 0) return;
+    const chunks = pending;
+    const totalBytes = pendingBytes;
+    pending = [];
+    pendingBytes = 0;
+    // One chunk is already the whole frame; copying it again would only add latency.
+    try {
+      emit(chunks.length === 1 ? (chunks[0] as Buffer) : Buffer.concat(chunks, totalBytes));
+    } catch {
+      // A dying socket or disposed transport during timer flush must not crash the Host process.
+    }
+  };
+
+  return {
+    push(data: Buffer): void {
+      if (data.length === 0) return;
+      pending.push(data);
+      pendingBytes += data.length;
+      // A large burst does not wait for the timer: 32KB already fills several WebSocket frames.
+      if (pendingBytes >= maxBytes) {
+        flush();
+        return;
+      }
+      if (timer === null) {
+        timer = setTimeout(flush, intervalMs);
+        (timer as unknown as { unref?: () => void }).unref?.();
+      }
+    },
+    flush,
+    dispose(): void {
+      cancelTimer();
+      pending = [];
+      pendingBytes = 0;
+    }
+  };
+}
+
 export interface DshTerminalSession {
   write(data: string): void;
   resize(rows: number, cols: number): void;
@@ -250,6 +339,14 @@ export interface DshTerminalOpenOptions {
   rows: number;
   cols: number;
   emit(event: DshTerminalEvent): void;
+  /**
+   * Internal raw-output tap for a same-process consumer (the Agent PTY backend).
+   *
+   * When provided, the batcher hands over the exact `Buffer` it coalesced instead of paying
+   * for `toString('base64')` only for the caller to decode it again. The batching window,
+   * 32KB flush ceiling and flush-before-lifecycle-event ordering are identical either way.
+   */
+  outputRaw?(data: Buffer): void;
 }
 
 export interface DshTerminalApi {
@@ -301,6 +398,13 @@ export interface DshTerminalApi {
     algorithm?: string;
     trustedAt: number;
   }>>;
+  /**
+   * Shared jump-host tunnel pool, when this implementation owns one. Optional so a fake or
+   * an older implementation remains assignable to this interface.
+   */
+  readonly jumpHostPool?: JumpHostPool;
+  /** Release live sessions and pooled jump tunnels, when this face owns them. */
+  dispose?(): void;
 }
 
 /**
@@ -335,6 +439,24 @@ export interface DshTerminalApiOptions {
   readonly platform: Platform;
   /** Notified when a session becomes live, and when one ends. */
   readonly observer?: DshTerminalObserver;
+  /**
+   * Jump-host tunnel pool shared with the agent face. Optional for backward compatibility;
+   * when absent the terminal face creates and owns its own instance.
+   */
+  readonly jumpHostPool?: JumpHostPool;
+}
+
+/**
+ * The terminal face plus the lifetime hooks the plugin composition needs.
+ *
+ * The extra surface is deliberately separate from {@link DshTerminalApi}: existing callers
+ * typed against the original interface keep compiling, while `dsh/index.js` can hand the
+ * same pool to the agent face and release both at plugin teardown.
+ */
+export interface DshTerminalApiHandle extends DshTerminalApi {
+  readonly jumpHostPool: JumpHostPool;
+  /** Close every live session and release the jump-host pool. Idempotent. */
+  dispose(): void;
 }
 
 /**
@@ -374,10 +496,27 @@ function createVerifier(
   };
 }
 
-export function createDshTerminalApi({ platform, observer }: DshTerminalApiOptions): DshTerminalApi {
-  const configManager = new ConfigManager(platform.state, platform.secrets);
+export function createDshTerminalApi({
+  platform,
+  observer,
+  jumpHostPool
+}: DshTerminalApiOptions): DshTerminalApiHandle {
+  const jumpHostPoolInstance = jumpHostPool ?? new JumpHostPool();
+  const ownsJumpHostPool = jumpHostPool === undefined;
+  /**
+   * Carry the pool on the provider as well as in options.
+   *
+   * `SshSession` builds its handle through `buildSshConnectionHandle()` without taking a
+   * pool argument; `SshConnectionProvider.jumpHostPool` is the documented seam that lets it
+   * share the plugin's pool while keeping its constructor signature unchanged.
+   */
+  const configManager = Object.assign(new ConfigManager(platform.state, platform.secrets), {
+    jumpHostPool: jumpHostPoolInstance
+  });
   const hostKeyStore = new HostKeyStore(platform.state);
   const live = new Set<SshSession>();
+  /** One batcher per session, so `dispose()` can flush what is still in its window. */
+  const outputBatchers = new Map<SshSession, TerminalOutputBatcher>();
 
   /**
    * Decide **which** `host:port` a trust/forget request is about.
@@ -426,6 +565,37 @@ export function createDshTerminalApi({ platform, observer }: DshTerminalApiOptio
   }
 
   return {
+    jumpHostPool: jumpHostPoolInstance,
+
+    /**
+     * Plugin teardown. Sessions must go first: each one may be riding a forwarded channel
+     * from the pool, so closing the pool under a live session would turn a controlled
+     * shutdown into an error event on every open terminal.
+     */
+    dispose(): void {
+      for (const session of [...live]) {
+        // Flush before disposing: the browser is still connected, and bytes produced before
+        // shutdown are real output, not scratch data to throw away with the session.
+        const batcher = outputBatchers.get(session);
+        try {
+          batcher?.flush();
+        } catch {}
+        try {
+          session.dispose();
+        } catch {}
+        // `closed()` normally disposes it; this covers a session that never announced an open
+        // (its closed callback is not fired), so no timer can outlive the API.
+        try {
+          batcher?.dispose();
+        } catch {}
+      }
+      live.clear();
+      outputBatchers.clear();
+      if (ownsJumpHostPool) {
+        jumpHostPoolInstance.dispose();
+      }
+    },
+
     async open(options: DshTerminalOpenOptions): Promise<DshTerminalSession> {
       const server = await configManager.getServer(options.serverId);
       if (server === undefined) {
@@ -433,6 +603,21 @@ export function createDshTerminalApi({ platform, observer }: DshTerminalApiOptio
       }
 
       const emit = options.emit;
+      /**
+       * PERF-10: coalesce this session's output before it becomes a WebSocket frame.
+       *
+       * `SshSession` emits one `output` event per SSH `data` event; during a burst that is a
+       * long run of small frames. The batcher concatenates them in order and hands back one
+       * buffer per 6ms window (or immediately at 32KB). Every non-output event below flushes
+       * first, which is what keeps status/error/close frames behind all preceding bytes.
+       */
+      const outputBatcher = createTerminalOutputBatcher((data: Buffer) => {
+        if (options.outputRaw !== undefined) {
+          options.outputRaw(data);
+          return;
+        }
+        emit({ type: 'output', data: data.toString('base64') });
+      });
       // Drawn before the session exists: the session's own close signal has to be able to
       // name the same terminal the observer was told about when it opened.
       const terminalId = randomUUID();
@@ -443,12 +628,18 @@ export function createDshTerminalApi({ platform, observer }: DshTerminalApiOptio
         configManager,
         {
           output(data: Buffer): void {
-            emit({ type: 'output', data: data.toString('base64') });
+            outputBatcher.push(data);
           },
           status(status: SshSessionStatus): void {
+            // A status is a boundary: flush first so "disconnected" cannot overtake bytes
+            // that arrived before the close.
+            outputBatcher.flush();
             emit({ type: 'status', state: status.state, text: status.text });
           },
           error(error: unknown): void {
+            // Same boundary rule as status: the failure must not be drawn before output that
+            // preceded it on the wire.
+            outputBatcher.flush();
             // A refusal from the verifier has already been reported with its code; a second
             // generic error line would bury the one the user can act on. The classifier
             // preserves an existing code and only names what the error itself says.
@@ -459,7 +650,10 @@ export function createDshTerminalApi({ platform, observer }: DshTerminalApiOptio
             // This is the one signal that covers every ending — idle timeout, remote close
             // and explicit `close()` — so the registry and the SFTP tree are released even
             // when nobody called `close()`.
+            outputBatcher.flush();
+            outputBatcher.dispose();
             live.delete(session);
+            outputBatchers.delete(session);
             if (announced) observer?.closed(terminalId);
           }
         },
@@ -476,10 +670,16 @@ export function createDshTerminalApi({ platform, observer }: DshTerminalApiOptio
       );
 
       live.add(session);
+      outputBatchers.set(session, outputBatcher);
       try {
         session.resize(options.rows, options.cols);
         await session.connect();
       } catch (error) {
+        // The connect may already have produced a banner or an error line; deliver what was
+        // really emitted before the failure rather than losing it with the session.
+        outputBatcher.flush();
+        outputBatcher.dispose();
+        outputBatchers.delete(session);
         live.delete(session);
         session.dispose();
         // Coded, so the panel can say what to check instead of echoing ssh2's
@@ -508,10 +708,15 @@ export function createDshTerminalApi({ platform, observer }: DshTerminalApiOptio
         close(): void {
           if (closed) return;
           closed = true;
+          // `session.dispose()` emits its `closed` callback synchronously; flush first so the
+          // last bytes are in front of both the observer notification and our close frame.
+          outputBatcher.flush();
           live.delete(session);
+          outputBatchers.delete(session);
           // `SshSession.dispose()` reports `closed` once; that callback notifies the
           // observer. Keeping the call here as well would close the same terminal twice.
           session.dispose();
+          outputBatcher.dispose();
           emit({ type: 'closed', reason: 'requested' });
         }
       };

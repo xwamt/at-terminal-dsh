@@ -39,13 +39,12 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 var main_exports = {};
 __export(main_exports, {
   apply: () => apply,
-  definition: () => definition,
-  inject: () => inject,
-  monitorDefinition: () => monitorDefinition,
-  sessionDefinition: () => sessionDefinition
+  createAssetManagerBody: () => createAssetManagerBody,
+  createSessionBodyForTests: () => createSessionBodyForTests,
+  inject: () => inject
 });
 module.exports = __toCommonJS(main_exports);
-var import_react14 = require("react");
+var import_react21 = require("react");
 
 // src/sftp/FileSize.ts
 var UNITS = ["B", "KB", "MB", "GB", "TB"];
@@ -300,7 +299,7 @@ function uploadTargetPath(directory, localName) {
 function sftpFileSize(entry) {
   return formatFileSize(entry.size);
 }
-function saveBytes(filename, base64, type = "application/octet-stream") {
+function saveBytes(filename, base64, type = "") {
   let blob;
   if (typeof Uint8Array.fromBase64 == "function")
     blob = new Blob([Uint8Array.fromBase64(base64)], { type });
@@ -408,8 +407,11 @@ function formatThroughput(bytesPerSec) {
   return !Number.isFinite(bytesPerSec) || bytesPerSec <= 0 ? "0 B/s" : bytesPerSec < 1024 ? `${Math.round(bytesPerSec)} B/s` : bytesPerSec < 1024 * 1024 ? `${(bytesPerSec / 1024).toFixed(1)} KB/s` : `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
 }
 
+// src/platform/dsh/client/panel.ts
+var PANEL_ID = "at-terminal", LEGACY_KINDS = ["at-terminal", "at-terminal-session", "at-terminal-monitor"];
+
 // src/platform/dsh/client/channel.ts
-var CHANNEL_PREFIX = "/dsh-at-terminal", KIND = "at-terminal", KIND_SESSION = "at-terminal-session", KIND_MONITOR = "at-terminal-monitor", ID = "@at-series/dsh-at-terminal", ID_SESSION = "@at-series/dsh-at-terminal/session", ID_MONITOR = "@at-series/dsh-at-terminal/monitor", requestSeq = 0;
+var CHANNEL_PREFIX = "/dsh-at-terminal", requestSeq = 0;
 async function callRpc(method, params, options) {
   requestSeq += 1;
   let payload = JSON.stringify({ id: requestSeq, method, params });
@@ -486,8 +488,18 @@ async function callRpc(method, params, options) {
   }
   return body.result;
 }
-async function getHardwareMetricsRpc(serverId) {
-  return await callRpc("monitor.metrics.get", { serverId });
+var hardwareMetricsInFlight = /* @__PURE__ */ new Map();
+function getHardwareMetricsRpc(serverId) {
+  let key = serverId ?? "", existing = hardwareMetricsInFlight.get(key);
+  if (existing !== void 0) return existing;
+  let pending3 = (async () => {
+    try {
+      return await callRpc("monitor.metrics.get", { serverId });
+    } finally {
+      hardwareMetricsInFlight.delete(key);
+    }
+  })();
+  return hardwareMetricsInFlight.set(key, pending3), pending3;
 }
 async function getAgentExecutionStatusRpc(limit) {
   return await callRpc("monitor.agent.get", { limit });
@@ -505,6 +517,28 @@ function listenMonitorEvents(onControl) {
     };
     return es.addEventListener("monitor-control", handler), () => {
       es.removeEventListener("monitor-control", handler), es.close();
+    };
+  } catch {
+    return () => {
+    };
+  }
+}
+function listenSftpProgress(transferId, onProgress) {
+  if (typeof EventSource > "u" || !transferId) return () => {
+  };
+  try {
+    let es = new EventSource(`${CHANNEL_PREFIX}/events`), handler = (event) => {
+      try {
+        let data = JSON.parse(event.data);
+        if (data?.transferId === transferId && typeof data.loaded == "number" && typeof data.total == "number") {
+          let percent = typeof data.percent == "number" ? data.percent : data.total > 0 ? Math.min(100, Math.round(data.loaded / data.total * 100)) : 0;
+          onProgress({ loaded: data.loaded, total: data.total, percent });
+        }
+      } catch {
+      }
+    };
+    return es.addEventListener("sftp-progress", handler), () => {
+      es.removeEventListener("sftp-progress", handler), es.close();
     };
   } catch {
     return () => {
@@ -586,7 +620,7 @@ function installDiagnostics() {
 function announceToHost() {
   try {
     let params = {
-      kind: KIND,
+      kind: PANEL_ID,
       origin: typeof location > "u" ? null : location.origin,
       href: typeof location > "u" ? null : location.href,
       userAgent: typeof navigator > "u" ? null : navigator.userAgent
@@ -607,6 +641,76 @@ var NS = "atTerminal", zh = {
   // The 资产 tab's own chip. It is the column's default page — see `definition()` in `main.ts`
   // for why exactly one guide entry has to stay on the registered list.
   "type.label": "AT Terminal",
+  // The left-sidebar global panel row and the workspace header. The row label is
+  // read by the sidebar and, in the collapsed rail, becomes the tooltip.
+  "panel.label": "AT Terminal",
+  "workspace.tabs.label": "AT Terminal \u6807\u7B7E\u9875",
+  "workspace.assets": "\u8D44\u4EA7",
+  "workspace.monitor": "\u76D1\u63A7",
+  "workspace.closeTab": "\u5173\u95ED {name}",
+  "workspace.subtitle": "SSH \u5DE5\u4F5C\u53F0",
+  "workspace.newTerminal": "\u65B0\u5EFA\u7EC8\u7AEF",
+  "workspace.manage": "\u7BA1\u7406\u8D44\u4EA7",
+  "workspace.toggleLeftShow": "\u5C55\u5F00\u8D44\u4EA7\u7BA1\u7406\u680F",
+  "workspace.toggleLeftHide": "\u6536\u8D77\u8D44\u4EA7\u7BA1\u7406\u680F",
+  "workspace.toggleRightShow": "\u5C55\u5F00 Agent \u680F",
+  "workspace.toggleRightHide": "\u6536\u8D77 Agent \u680F",
+  "workspace.resizerLeft": "\u62D6\u52A8\u8C03\u6574\u8D44\u4EA7\u680F\u5BBD\u5EA6\uFF08\u53CC\u51FB\u91CD\u7F6E\uFF09",
+  "workspace.resizerRight": "\u62D6\u52A8\u8C03\u6574 Agent \u680F\u5BBD\u5EA6\uFF08\u53CC\u51FB\u91CD\u7F6E\uFF09",
+  "workspace.editAsset": "\u7F16\u8F91 \xB7 {name}",
+  "workspace.newAsset": "\u65B0\u589E\u670D\u52A1\u5668",
+  "workspace.fileCloseConfirm": "\u6587\u4EF6\u300C{name}\u300D\u6709\u672A\u4FDD\u5B58\u7684\u4FEE\u6539\uFF0C\u5173\u95ED\u6807\u7B7E\u9875\u5C06\u4E22\u5931\u8FD9\u4E9B\u4FEE\u6539\u3002",
+  "workspace.fileNoSession": "\u5173\u8054\u7684\u7EC8\u7AEF\u4F1A\u8BDD\u672A\u8FDE\u63A5\uFF0C\u8BF7\u5148\u5728\u5BF9\u5E94\u7EC8\u7AEF\u6807\u7B7E\u9875\u5B8C\u6210\u8FDE\u63A5\u540E\u518D\u8BFB\u53D6\u6216\u4FDD\u5B58\u6B64\u6587\u4EF6\u3002",
+  "rail.search": "\u641C\u7D22\u670D\u52A1\u5668",
+  "rail.empty": "\u8FD8\u6CA1\u6709\u670D\u52A1\u5668",
+  "rail.manage": "\u7BA1\u7406\u8D44\u4EA7",
+  "rail.add": "\u65B0\u589E\u670D\u52A1\u5668",
+  "rail.refresh": "\u5237\u65B0",
+  "rail.connectedCount": "{count} \u4E2A\u5DF2\u8FDE\u63A5",
+  "rail.connected": "\u5DF2\u8FDE\u63A5",
+  "rail.sessionName": "{name} \xB7 \u7EC8\u7AEF {index}",
+  "detail.eyebrow": "\u670D\u52A1\u5668\u8BE6\u60C5",
+  "detail.group": "\u5206\u7EC4\uFF1A{group}",
+  "detail.connected": "\u5DF2\u8FDE\u63A5",
+  "detail.disconnected": "\u672A\u8FDE\u63A5",
+  "detail.copy": "\u9009\u62E9\u4E00\u53F0\u670D\u52A1\u5668\u67E5\u770B\u8FDE\u63A5\u4FE1\u606F\uFF0C\u6216\u76F4\u63A5\u6253\u5F00\u7EC8\u7AEF\u5F00\u59CB\u5DE5\u4F5C\u3002",
+  "detail.meta.host": "\u4E3B\u673A\u5730\u5740",
+  "detail.meta.auth": "\u8BA4\u8BC1\u65B9\u5F0F",
+  "detail.meta.route": "\u8DF3\u677F\u8DEF\u7531",
+  "detail.meta.encoding": "\u5B57\u7B26\u7F16\u7801",
+  "detail.meta.trust": "Agent \u547D\u4EE4\u4FE1\u4EFB",
+  "detail.meta.activeTerminals": "\u6D3B\u8DC3\u7EC8\u7AEF",
+  "detail.meta.direct": "\u76F4\u8FDE",
+  "detail.meta.jumpVia": "\u7ECF\u7531 {name}",
+  "detail.auth.agent": "SSH Agent",
+  "detail.auth.privateKey": "\u79C1\u94A5 \xB7 {name}",
+  "detail.auth.privateKeyShort": "\u79C1\u94A5",
+  "detail.auth.passwordSaved": "\u53E3\u4EE4\uFF08\u5DF2\u4FDD\u5B58\uFF09",
+  "detail.auth.passwordMissing": "\u53E3\u4EE4\uFF08\u672A\u4FDD\u5B58\uFF09",
+  "detail.trust.none": "\u6BCF\u6B21\u8BE2\u95EE",
+  "detail.trust.policy": "\u6309\u7B56\u7565",
+  "detail.trust.full": "\u5B8C\u5168\u4FE1\u4EFB",
+  "detail.switchTerminal": "\u5207\u6362\u5230\u7EC8\u7AEF",
+  "detail.newTerminal": "\u65B0\u5EFA\u7EC8\u7AEF",
+  "detail.copySsh": "\u590D\u5236 SSH \u547D\u4EE4",
+  "detail.copied": "\u5DF2\u590D\u5236 SSH \u547D\u4EE4",
+  "detail.connect": "\u8FDE\u63A5\u5E76\u6253\u5F00\u7EC8\u7AEF",
+  "detail.manage": "\u7F16\u8F91\u670D\u52A1\u5668",
+  "detail.noServers": "\u8FD8\u6CA1\u6709\u670D\u52A1\u5668",
+  "detail.noServersCopy": "\u65B0\u589E\u6216\u5BFC\u5165\u670D\u52A1\u5668\u540E\uFF0C\u8FD9\u91CC\u4F1A\u663E\u793A\u8FDE\u63A5\u8BE6\u60C5\u3002",
+  "detail.pick": "\u4ECE\u5DE6\u4FA7\u9009\u62E9\u670D\u52A1\u5668",
+  "detail.pickCopy": "\u5355\u51FB\u67E5\u770B\u8BE6\u60C5\uFF0C\u53CC\u51FB\u76F4\u63A5\u6253\u5F00\u7EC8\u7AEF\u3002",
+  "chat.title": "AT Terminal \u52A9\u624B",
+  "chat.currentSession": "\u5F53\u524D\u4F1A\u8BDD",
+  "chat.opsMode": "at\u8FD0\u7EF4\u6A21\u5F0F",
+  "chat.target": "\u76EE\u6807\uFF1A",
+  "chat.switchSession": "\u5207\u6362\u5BF9\u8BDD",
+  "chat.newSession": "\u65B0\u5EFA\u5BF9\u8BDD",
+  "chat.noSessions": "\u6682\u65E0 at-ops \u4F1A\u8BDD",
+  "chat.emptyTitle": "\u8FD8\u6CA1\u6709\u6D3B\u52A8\u4F1A\u8BDD",
+  "chat.loading": "\u6B63\u5728\u51C6\u5907 AT \u8FD0\u7EF4\u6A21\u5F0F\u7684\u4F1A\u8BDD \u2026",
+  "chat.empty": "\u6253\u5F00\u4E00\u4E2A DSH \u4F1A\u8BDD\u540E\uFF0C\u53F3\u4FA7\u4F1A\u663E\u793A\u53EF\u7528\u7684 AT Terminal \u52A9\u624B\u3002",
+  "chat.unavailable": "\u5F53\u524D\u5BBF\u4E3B\u6CA1\u6709\u63D0\u4F9B\u4F1A\u8BDD\u670D\u52A1\uFF0CAgent \u680F\u6682\u4E0D\u53EF\u7528\u3002",
   // The 终端 tab's chip, used until a server is known and then suffixed with its label. A separate
   // key so a strip holding both kinds is readable without reading the titles.
   "session.label": "AT \u7EC8\u7AEF",
@@ -883,6 +987,8 @@ var NS = "atTerminal", zh = {
   "sftp.discard": "\u653E\u5F03\u4FEE\u6539",
   "sftp.discardConfirm": "{name} \u6709\u672A\u4FDD\u5B58\u7684\u4FEE\u6539\uFF0C\u7EE7\u7EED\u4F1A\u4E22\u5931\u8FD9\u4E9B\u4FEE\u6539\u3002",
   "sftp.fileBack": "\u8FD4\u56DE\u5217\u8868",
+  "sftp.fileCloseTab": "\u5173\u95ED\u6807\u7B7E",
+  "sftp.fileSaveHint": "\u4FDD\u5B58\uFF08{mod}+S\uFF09",
   "sftp.filePending": "\u6B63\u5728\u8BFB\u53D6\u6587\u4EF6 \u2026",
   // 查看器切到编辑态的按钮。这个名字此前被 `sftpFile.ts` 调用却从未定义，于是界面上
   // 直接印出 key 本身 —— 见 D8。`copy-i18n.test.ts` 现在会扫所有 `t('…')` 字面量。
@@ -913,6 +1019,7 @@ var NS = "atTerminal", zh = {
   "error.sftpBadParams": "\u6587\u4EF6\u64CD\u4F5C\u7F3A\u5C11\u5FC5\u8981\u53C2\u6570\uFF08\u8DEF\u5F84\u6216\u5185\u5BB9\uFF09\u3002",
   "error.noFileReader": "\u5F53\u524D\u9875\u9762\u65E0\u6CD5\u8BFB\u53D6\u672C\u5730\u6587\u4EF6\uFF08\u7F3A\u5C11 FileReader \u652F\u6301\uFF09\uFF0C\u56E0\u6B64\u4E0D\u80FD\u4E0A\u4F20\u3002",
   "monitor.title": "\u76D1\u63A7",
+  "monitor.pending": "\u6B63\u5728\u91C7\u96C6\u786C\u4EF6\u6307\u6807 \u2026",
   "monitor.guideTitle": "\u76D1\u63A7",
   "monitor.guideDescription": "\u5B9E\u65F6\u67E5\u770B\u4E3B\u673A\u786C\u4EF6\u6307\u6807\u4E0E Agent \u6267\u884C\u5BA1\u8BA1",
   "monitor.tab.overview": "\u603B\u89C8",
@@ -1075,6 +1182,74 @@ var NS = "atTerminal", zh = {
   "settings.trust.failed": "\u64CD\u4F5C\u5931\u8D25\uFF1A{message}"
 }, en = {
   "type.label": "AT Terminal",
+  "panel.label": "AT Terminal",
+  "workspace.tabs.label": "AT Terminal tabs",
+  "workspace.assets": "Assets",
+  "workspace.monitor": "Monitor",
+  "workspace.closeTab": "Close {name}",
+  "workspace.subtitle": "SSH workspace",
+  "workspace.newTerminal": "New terminal",
+  "workspace.manage": "Manage assets",
+  "workspace.toggleLeftShow": "Expand asset panel",
+  "workspace.toggleLeftHide": "Collapse asset panel",
+  "workspace.toggleRightShow": "Expand Agent panel",
+  "workspace.toggleRightHide": "Collapse Agent panel",
+  "workspace.resizerLeft": "Drag to resize asset panel (double-click to reset)",
+  "workspace.resizerRight": "Drag to resize Agent panel (double-click to reset)",
+  "workspace.editAsset": "Edit \xB7 {name}",
+  "workspace.newAsset": "New server",
+  "workspace.fileCloseConfirm": 'File "{name}" has unsaved changes. Closing this tab will discard them.',
+  "workspace.fileNoSession": "The linked terminal session is not connected. Connect that terminal tab first to read or save this file.",
+  "rail.search": "Search servers",
+  "rail.empty": "No servers yet",
+  "rail.manage": "Manage assets",
+  "rail.add": "New server",
+  "rail.refresh": "Refresh",
+  "rail.connectedCount": "{count} connected",
+  "rail.connected": "Connected",
+  "rail.sessionName": "{name} \xB7 Terminal {index}",
+  "detail.eyebrow": "Server details",
+  "detail.group": "Group: {group}",
+  "detail.connected": "Connected",
+  "detail.disconnected": "Disconnected",
+  "detail.copy": "Select a server to inspect its connection, or open a terminal to start working.",
+  "detail.meta.host": "Host",
+  "detail.meta.auth": "Authentication",
+  "detail.meta.route": "Route",
+  "detail.meta.encoding": "Encoding",
+  "detail.meta.trust": "Agent command trust",
+  "detail.meta.activeTerminals": "Active terminals",
+  "detail.meta.direct": "Direct",
+  "detail.meta.jumpVia": "Via {name}",
+  "detail.auth.agent": "SSH Agent",
+  "detail.auth.privateKey": "Private key \xB7 {name}",
+  "detail.auth.privateKeyShort": "Private key",
+  "detail.auth.passwordSaved": "Password (saved)",
+  "detail.auth.passwordMissing": "Password (not saved)",
+  "detail.trust.none": "Ask every time",
+  "detail.trust.policy": "Follow policy",
+  "detail.trust.full": "Full trust",
+  "detail.switchTerminal": "Switch to terminal",
+  "detail.newTerminal": "New terminal",
+  "detail.copySsh": "Copy SSH command",
+  "detail.copied": "SSH command copied",
+  "detail.connect": "Connect and open terminal",
+  "detail.manage": "Edit server",
+  "detail.noServers": "No servers yet",
+  "detail.noServersCopy": "Add or import a server to see its connection details here.",
+  "detail.pick": "Select a server on the left",
+  "detail.pickCopy": "Click for details; double-click to open a terminal.",
+  "chat.title": "AT Terminal assistant",
+  "chat.currentSession": "Current session",
+  "chat.opsMode": "AT Ops mode",
+  "chat.target": "Target: ",
+  "chat.switchSession": "Switch conversation",
+  "chat.newSession": "New conversation",
+  "chat.noSessions": "No at-ops session",
+  "chat.emptyTitle": "No active session",
+  "chat.loading": "Preparing an AT Ops session \u2026",
+  "chat.empty": "Open a DSH session and the AT Terminal assistant will appear here.",
+  "chat.unavailable": "This host does not provide a session service, so the Agent rail is unavailable.",
   "session.label": "AT Terminal",
   "guide.title": "AT Terminal",
   "guide.description": "SSH server assets and terminals",
@@ -1312,6 +1487,8 @@ var NS = "atTerminal", zh = {
   "sftp.uploadSkipped": "Skipped {name} (already on the server)",
   "sftp.uploadDone": "Uploaded {count} file(s).",
   "sftp.fileBack": "Back to files",
+  "sftp.fileCloseTab": "Close tab",
+  "sftp.fileSaveHint": "Save ({mod}+S)",
   "sftp.filePending": "Reading the file \u2026",
   "sftp.fileEdit": "Edit",
   "sftp.fileSave": "Save",
@@ -1340,6 +1517,7 @@ var NS = "atTerminal", zh = {
   "error.sftpBadParams": "The file operation is missing a required parameter (a path or the content).",
   "error.noFileReader": "This page cannot read local files (no FileReader support), so uploading is not possible.",
   "monitor.title": "Monitor",
+  "monitor.pending": "Collecting hardware metrics\u2026",
   "monitor.guideTitle": "Monitor",
   "monitor.guideDescription": "Real-time host hardware metrics and Agent execution audits",
   "monitor.tab.overview": "Overview",
@@ -1481,548 +1659,8 @@ var NS = "atTerminal", zh = {
 // src/platform/dsh/client/body.ts
 var import_react4 = __toESM(require("react"), 1);
 
-// src/platform/dsh/client/sessions.ts
-var import_react = __toESM(require("react"), 1);
-
-// src/platform/dsh/client/flow.ts
-function createFlowController(options) {
-  let pauseAt = options.pauseBytes ?? 262144, resumeAt = options.resumeBytes ?? 65536, outstanding = 0, paused = !1;
-  return {
-    produced(bytes) {
-      bytes <= 0 || (outstanding += bytes, !paused && outstanding > pauseAt && (paused = !0, options.onPauseChange(!0)));
-    },
-    rendered(bytes) {
-      bytes <= 0 || (outstanding = Math.max(0, outstanding - bytes), paused && outstanding < resumeAt && (paused = !1, options.onPauseChange(!1)));
-    },
-    reset() {
-      outstanding = 0, paused && (paused = !1);
-    },
-    get paused() {
-      return paused;
-    },
-    get outstanding() {
-      return outstanding;
-    }
-  };
-}
-
-// src/platform/dsh/client/frames.ts
-function createTerminalFrameHandler(deps) {
-  return {
-    handle(raw) {
-      let message;
-      try {
-        message = JSON.parse(String(raw));
-      } catch {
-        return;
-      }
-      if (message === null || typeof message != "object") return;
-      let type = message.type;
-      if (type === "hello") {
-        deps.requestOpen();
-        return;
-      }
-      if (type === "terminal.opened") {
-        deps.onOpened(text(message.terminalId));
-        return;
-      }
-      if (type === "terminal.output") {
-        if (typeof message.data != "string" || message.data === "") return;
-        let bytes;
-        try {
-          bytes = decodeBase64Frame(message.data);
-        } catch (error) {
-          let failure2 = asFailure(error);
-          deps.onError({ code: failure2.code, message: failure2.message, fingerprint: "" });
-          return;
-        }
-        if (bytes.length === 0) return;
-        deps.onOutput(bytes);
-        return;
-      }
-      if (type === "terminal.status") {
-        let state = typeof message.state == "string" ? message.state : "disconnected";
-        deps.onState({
-          kind: state === "connected" || state === "connecting" || state === "disconnected" ? state : "disconnected",
-          text: text(message.text)
-        });
-        return;
-      }
-      if (type === "terminal.error") {
-        let host = typeof message.host == "string" && message.host !== "" ? message.host : void 0, port = typeof message.port == "number" ? message.port : void 0;
-        deps.onError({
-          code: text(message.code) || "terminal-error",
-          message: text(message.message),
-          fingerprint: text(message.fingerprint),
-          ...host === void 0 ? {} : { host },
-          ...port === void 0 ? {} : { port }
-        });
-        return;
-      }
-      if (type === "terminal.closed") {
-        deps.onState({ kind: "disconnected", text: "" }), deps.onClosed(text(message.reason));
-        return;
-      }
-      if (type === "error") {
-        deps.onError({ code: "frame-error", message: text(message.message), fingerprint: "" });
-        return;
-      }
-      type === "bye" && deps.onState({ kind: "disconnected", text: "" });
-    }
-  };
-}
-
-// src/platform/dsh/client/sessions.ts
-var TERMINAL_ID = "at-terminal-pane", RETAIN_LIMIT_BYTES = 4 * 1024 * 1024, RETAIN_LIMIT_CHUNKS = 2e4, RESET_BYTES = new Uint8Array(
-  [..."\x1B[0m\x1B[2J\x1B[3J\x1B[H"].map((char) => char.charCodeAt(0))
-), sessions = /* @__PURE__ */ new Map(), activeSessionKey = null, activeTerminalListeners = /* @__PURE__ */ new Set();
-function getActiveTerminalState() {
-  let connectedSessions = Array.from(sessions.values()).filter((session) => session.state.kind === "connected"), active = activeSessionKey === null ? void 0 : sessions.get(activeSessionKey), target = active !== void 0 && active.state.kind === "connected" ? active : connectedSessions[0], hasAnyConnected = connectedSessions.length > 0, activeKey = target?.key ?? null, activeServerId = target?.serverId ?? null, activeLabel = target === void 0 ? null : badges.get(target.key)?.label || target.serverId;
-  return {
-    activeKey,
-    activeServerId,
-    activeLabel,
-    isConnected: target !== void 0,
-    hasAnyConnected
-  };
-}
-function subscribeActiveTerminal(listener) {
-  return activeTerminalListeners.add(listener), () => {
-    activeTerminalListeners.delete(listener);
-  };
-}
-function notifyActiveTerminal() {
-  let state = getActiveTerminalState();
-  for (let listener of activeTerminalListeners)
-    try {
-      listener(state);
-    } catch {
-    }
-}
-function markSessionActive(key) {
-  key && activeSessionKey !== key && (activeSessionKey = key, notifyActiveTerminal());
-}
-function unmarkSessionActive(key) {
-  key && activeSessionKey === key && (activeSessionKey = null, notifyActiveTerminal());
-}
-function notify(session) {
-  for (let listener of [...session.listeners])
-    try {
-      listener();
-    } catch {
-    }
-  notifyActiveTerminal();
-}
-var badges = /* @__PURE__ */ new Map(), badgeListeners = /* @__PURE__ */ new Set();
-function publishTabBadge(key, badge) {
-  if (key === "") return;
-  let current = badges.get(key);
-  if (!(current !== void 0 && current.label === badge.label && current.kind === badge.kind)) {
-    badges.set(key, badge);
-    for (let listener of badgeListeners) listener();
-    notifyActiveTerminal();
-  }
-}
-function clearTabBadge(key) {
-  if (!(key === "" || !badges.delete(key))) {
-    for (let listener of badgeListeners) listener();
-    notifyActiveTerminal();
-  }
-}
-function useTabBadge(key) {
-  let [, bump] = import_react.default.useReducer((value) => value + 1, 0);
-  return import_react.default.useEffect(() => {
-    let listener = () => bump();
-    return badgeListeners.add(listener), () => {
-      badgeListeners.delete(listener);
-    };
-  }, []), key === "" ? void 0 : badges.get(key);
-}
-function createSession(key) {
-  let session = {
-    key,
-    createdAt: Date.now(),
-    serverId: "",
-    page: "terminal",
-    state: { kind: "idle", text: "" },
-    failure: null,
-    reason: "",
-    connectError: null,
-    trusted: null,
-    hostTerminalId: "",
-    socket: null,
-    flow: null,
-    engine: null,
-    opened: !1,
-    retained: [],
-    retainedBytes: 0,
-    truncated: !1,
-    replaying: !1,
-    replayBacklog: [],
-    listeners: /* @__PURE__ */ new Set(),
-    autoConnected: !1,
-    confirmedOpen: !1,
-    frames: createTerminalFrameHandler({
-      requestOpen: () => {
-        let size = engineSize(session);
-        sendWs(session, {
-          type: "terminal.open",
-          id: TERMINAL_ID,
-          serverId: session.serverId,
-          rows: size.rows,
-          cols: size.cols
-        });
-      },
-      onOpened: (terminalId) => {
-        session.opened = !0, session.state = { kind: "connected", text: "" }, session.failure = null, session.hostTerminalId = terminalId;
-        let size = engineSize(session);
-        sendWs(session, { type: "terminal.resize", id: TERMINAL_ID, rows: size.rows, cols: size.cols }), notify(session);
-      },
-      onState: (state) => {
-        session.state = state, notify(session);
-      },
-      onOutput: (bytes) => {
-        session.flow?.produced(bytes.length), consume(session, bytes);
-      },
-      onError: (failure2) => {
-        session.failure = failure2, session.state.kind === "connecting" && (session.state = { kind: "disconnected", text: "" }), notify(session);
-      },
-      onClosed: (reason) => {
-        session.state = { kind: "disconnected", text: "" }, session.reason = reason, notify(session);
-      }
-    })
-  };
-  return sessions.set(key, session), session;
-}
-function ensureSession(key) {
-  return sessions.get(key) ?? createSession(key);
-}
-function useSession(key) {
-  let session = ensureSession(key), [, bump] = import_react.default.useReducer((value) => value + 1, 0);
-  return import_react.default.useEffect(() => {
-    let listener = () => bump();
-    return session.listeners.add(listener), () => {
-      session.listeners.delete(listener);
-    };
-  }, [key]), session;
-}
-var SEED_TTL_MS = 3e3, seed = null;
-function stashSessionSeed(serverId) {
-  let wanted = text(serverId);
-  seed = wanted === "" ? null : { serverId: wanted, at: Date.now() };
-}
-function takeSessionSeed(createdAt) {
-  let held = seed;
-  return held === null || Date.now() - held.at > SEED_TTL_MS || held.at > createdAt ? "" : (seed = null, held.serverId);
-}
-function adoptSessionTarget(session, serverId, source = "params") {
-  let wanted = text(serverId);
-  return wanted === "" || session.serverId === wanted ? !1 : session.serverId !== "" || session.autoConnected ? (postDiagnostic(
-    "info",
-    `at-terminal target-ignored key=${session.key} serverId=${wanted} source=${source} keeping=${session.serverId}`,
-    "session",
-    null,
-    null
-  ), !1) : (session.serverId = wanted, postDiagnostic(
-    "info",
-    `at-terminal target-adopted key=${session.key} serverId=${wanted} source=${source}`,
-    "session",
-    null,
-    null
-  ), notify(session), !0);
-}
-function maybeAutoConnect(session, serverId) {
-  let wanted = text(serverId);
-  wanted === "" || session.autoConnected || (session.autoConnected = !0, !(session.socket !== null || session.state.kind !== "idle") && (postDiagnostic(
-    "info",
-    `at-terminal auto-connect key=${session.key} serverId=${wanted}`,
-    "session",
-    null,
-    null
-  ), connectSession(session)));
-}
-function disposeSession(key, notifyHost = !0, why = "unspecified") {
-  let session = sessions.get(key);
-  if (session === void 0) return;
-  postDiagnostic(
-    "info",
-    `at-terminal dispose key=${key} why=${why} socket=${session.socket === null ? "none" : "open"} state=${session.state.kind} target=${session.serverId}`,
-    "session",
-    null,
-    null
-  ), sessions.delete(key), activeSessionKey === key && (activeSessionKey = null), teardown(session, notifyHost), clearTabBadge(key);
-  let listeners = [...session.listeners];
-  session.listeners.clear();
-  for (let listener of listeners)
-    try {
-      listener();
-    } catch {
-    }
-  notifyActiveTerminal();
-}
-function disposeAllSessions(why = "unload") {
-  for (let key of [...sessions.keys()]) disposeSession(key, !0, why);
-}
-var openKeys = /* @__PURE__ */ new Set();
-function retainSessions(tabs) {
-  let open = /* @__PURE__ */ new Set();
-  for (let tab of tabs) {
-    let contentId = tab.contentId;
-    typeof contentId == "string" && contentId !== "" && open.add(contentId);
-  }
-  recordInventory(open);
-  for (let [key, session] of [...sessions]) {
-    if (open.has(key)) {
-      session.confirmedOpen = !0;
-      continue;
-    }
-    if (session.confirmedOpen) {
-      if (session.signal !== void 0 && !session.signal.aborted) {
-        postDiagnostic(
-          "info",
-          `at-terminal inventory-drop-ignored key=${key} (occurrence not aborted)`,
-          "session",
-          null,
-          null
-        );
-        continue;
-      }
-      disposeSession(key, !0, "inventory-reap");
-    }
-  }
-}
-function recordInventory(open) {
-  let next = [...open].sort().join(" "), previous = [...openKeys].sort().join(" ");
-  openKeys.clear();
-  for (let key of open) openKeys.add(key);
-  next !== previous && postDiagnostic("info", `at-terminal inventory [${next}]`, "session", null, null);
-}
-function retainSessionSignal(session, signal) {
-  if (signal !== void 0) {
-    if (session.signal === signal) {
-      signal.aborted && closeOnSignalAbort(session);
-      return;
-    }
-    session.signal = signal, signal.addEventListener("abort", () => closeOnSignalAbort(session)), signal.aborted && closeOnSignalAbort(session);
-  }
-}
-function closeOnSignalAbort(session) {
-  if (openKeys.has(session.key)) {
-    postDiagnostic(
-      "info",
-      `at-terminal occurrence-abort-ignored key=${session.key} (tab still listed)`,
-      "session",
-      null,
-      null
-    );
-    return;
-  }
-  disposeSession(session.key, !1, "occurrence-abort");
-}
-function isSessionLive(session) {
-  return session.state.kind === "connected" || session.state.kind === "connecting";
-}
-function setSessionTarget(session, serverId) {
-  if (session.serverId !== serverId) {
-    if (isSessionLive(session)) {
-      postDiagnostic(
-        "info",
-        `at-terminal target-locked key=${session.key} wanted=${serverId} keeping=${session.serverId} state=${session.state.kind}`,
-        "session",
-        null,
-        null
-      );
-      return;
-    }
-    session.serverId = serverId, notify(session);
-  }
-}
-function setSessionFailure(session, failure2) {
-  session.failure = failure2, notify(session);
-}
-function setSessionPage(session, page) {
-  session.page !== page && (session.page = page, notify(session));
-}
-function sendWs(session, message) {
-  let socket = session.socket;
-  if (!(socket === null || socket.readyState !== 1))
-    try {
-      socket.send(JSON.stringify(message));
-    } catch {
-    }
-}
-function sendSessionInput(session, data) {
-  data === "" || !session.opened || sendWs(session, { type: "terminal.input", id: TERMINAL_ID, data });
-}
-function sendSessionResize(session, rows, cols) {
-  session.opened && sendWs(session, { type: "terminal.resize", id: TERMINAL_ID, rows, cols });
-}
-function engineSize(session) {
-  let engine = session.engine;
-  return engine !== null && engine.rows > 0 && engine.cols > 0 ? { rows: engine.rows, cols: engine.cols } : { rows: 24, cols: 80 };
-}
-function dropRetainedHead(session, count2) {
-  if (!(count2 <= 0)) {
-    if (count2 >= session.retained.length) {
-      session.retained = [], session.retainedBytes = 0;
-      return;
-    }
-    session.retained.splice(0, count2);
-  }
-}
-function consume(session, bytes) {
-  if (session.retained.push(bytes), session.retainedBytes += bytes.length, session.retained.length > RETAIN_LIMIT_CHUNKS || session.retainedBytes > RETAIN_LIMIT_BYTES) {
-    session.truncated = !0;
-    let dropCount = 0, droppedBytes = 0;
-    for (; (session.retained.length - dropCount > RETAIN_LIMIT_CHUNKS || session.retainedBytes - droppedBytes > RETAIN_LIMIT_BYTES) && dropCount < session.retained.length; )
-      droppedBytes += session.retained[dropCount].length, dropCount += 1;
-    session.retainedBytes -= droppedBytes, dropRetainedHead(session, dropCount);
-  }
-  let engine = session.engine;
-  if (engine !== null) {
-    if (session.replaying) {
-      session.replayBacklog.push(bytes);
-      return;
-    }
-    engine.writeOutput(bytes, (byteLength) => session.flow?.rendered(byteLength));
-  }
-}
-function teardown(session, notifyHost) {
-  session.opened = !1, session.hostTerminalId = "", session.flow?.reset(), session.flow = null;
-  let socket = session.socket;
-  if (session.socket = null, socket !== null) {
-    if (notifyHost)
-      try {
-        socket.readyState === 1 && socket.send(JSON.stringify({ type: "terminal.close", id: TERMINAL_ID }));
-      } catch {
-      }
-    socket.onopen = null, socket.onmessage = null, socket.onerror = null, socket.onclose = null;
-    try {
-      socket.close();
-    } catch {
-    }
-  }
-}
-async function connectSession(session) {
-  let wanted = text(session.serverId);
-  if (wanted === "") {
-    session.connectError = "terminal.pick", session.page = "terminal", notify(session);
-    return;
-  }
-  session.serverId = wanted, session.connectError = null, session.failure = null, session.reason = "", session.trusted = null, session.page = "terminal", teardown(session, !1), session.retained = [], session.retainedBytes = 0, session.truncated = !1, notify(session);
-  let pageLocation = typeof window > "u" ? void 0 : window.location, pageHasWebOrigin = pageLocation !== void 0 && (pageLocation.protocol === "http:" || pageLocation.protocol === "https:"), url;
-  try {
-    if (pageHasWebOrigin)
-      url = resolveSocketUrl(pageLocation, null);
-    else {
-      let endpoints = await callRpc("channel.info", {}).catch(() => null);
-      url = resolveSocketUrl(pageLocation, endpoints);
-    }
-  } catch (error) {
-    session.state = { kind: "idle", text: "" }, session.connectError = asFailure(error).code === "no-origin" ? "terminal.noOrigin" : "terminal.noWsEndpoint", notify(session);
-    return;
-  }
-  if (sessions.get(session.key) !== session) return;
-  let WebSocketImpl = typeof window < "u" && typeof window.WebSocket == "function" ? window.WebSocket : void 0;
-  if (WebSocketImpl === void 0) {
-    session.state = { kind: "idle", text: "" }, session.connectError = "terminal.noWebSocket", notify(session);
-    return;
-  }
-  if (sessions.get(session.key) !== session) return;
-  if (session.flow = createFlowController({
-    onPauseChange: (paused) => sendWs(session, { type: "terminal.pause", id: TERMINAL_ID, paused })
-  }), session.state = { kind: "connecting", text: "" }, notify(session), sessions.get(session.key) !== session) {
-    session.flow?.reset(), session.flow = null;
-    return;
-  }
-  let socket = new WebSocketImpl(url);
-  session.socket = socket, socket.onopen = () => postDiagnostic("info", `at-terminal ws-open key=${session.key} url=${url}`, "session", null, null), socket.onmessage = (event) => session.frames.handle(event?.data), socket.onerror = () => {
-    postDiagnostic("error", `at-terminal ws-error key=${session.key} url=${url}`, "session", null, null), session.opened = !1, session.failure = { code: "websocket-error", message: url, fingerprint: "" }, session.state = { kind: "disconnected", text: "" }, notify(session);
-  }, socket.onclose = (event) => {
-    session.socket === socket && (postDiagnostic(
-      "info",
-      `at-terminal ws-close key=${session.key} code=${String(event?.code ?? "?")} clean=${String(event?.wasClean ?? "?")} reason=${String(event?.reason ?? "")}`,
-      "session",
-      null,
-      null
-    ), session.socket = null, session.opened = !1, session.state.kind !== "disconnected" && (session.state = { kind: "disconnected", text: "" }), notify(session));
-  };
-}
-function disconnectSession(session) {
-  teardown(session, !0), session.state = { kind: "disconnected", text: "" }, session.reason = "", notify(session);
-}
-function attachEngine(session, engine) {
-  session.engine = engine;
-  let { retained, truncated } = session;
-  session.replayBacklog = [], session.replaying = !0;
-  let drainBacklog = () => {
-    session.replaying = !1;
-    let held = session.replayBacklog;
-    session.replayBacklog = [];
-    for (let bytes of held)
-      engine.writeOutput(bytes, (byteLength) => session.flow?.rendered(byteLength));
-  };
-  truncated && engine.writeOutput(RESET_BYTES, () => {
-  });
-  let BATCH_LIMIT = 64 * 1024, batchBuffer = [], batchBytes = 0, flushBatch = () => {
-    if (batchBuffer.length !== 0) {
-      if (batchBuffer.length === 1) {
-        let b = batchBuffer[0];
-        engine.writeOutput(b, (byteLength) => session.flow?.rendered(byteLength));
-      } else {
-        let merged = new Uint8Array(batchBytes), offset = 0;
-        for (let piece of batchBuffer)
-          merged.set(piece, offset), offset += piece.length;
-        engine.writeOutput(merged, (byteLength) => session.flow?.rendered(byteLength));
-      }
-      batchBuffer = [], batchBytes = 0;
-    }
-  };
-  for (let bytes of retained)
-    batchBuffer.push(bytes), batchBytes += bytes.length, batchBytes >= BATCH_LIMIT && flushBatch();
-  flushBatch(), drainBacklog(), postDiagnostic(
-    "info",
-    `at-terminal replay key=${session.key} chunks=${retained.length} bytes=${session.retainedBytes} truncated=${String(truncated)}`,
-    "session",
-    null,
-    null
-  ), engine.fit();
-}
-function detachEngine(session, engine) {
-  session.engine === engine && (session.engine = null);
-}
-async function trustSessionHost(session) {
-  let refused = session.failure;
-  if (refused === null) return;
-  let payload = await callRpc("terminal.trustHost", {
-    serverId: text(session.serverId),
-    fingerprint: text(refused.fingerprint),
-    // The refused host, not the selected one: with a jump host these differ, and sending only
-    // the serverId records the accepted key under the wrong address — which is what left the
-    // bastion permanently untrusted while the store looked updated.
-    ...refused.host === void 0 ? {} : { host: refused.host, ...refused.port === void 0 ? {} : { port: refused.port } }
-  }) ?? {};
-  session.failure = null;
-  let retry = connectSession(session);
-  session.trusted = { host: text(payload.host), port: Number(payload.port) || 0 }, notify(session), await retry;
-}
-async function forgetSessionHost(session) {
-  let refused = session.failure;
-  if (refused === null) return;
-  let payload = await callRpc("terminal.forgetHost", {
-    serverId: text(session.serverId),
-    ...refused.host === void 0 ? {} : { host: refused.host, ...refused.port === void 0 ? {} : { port: refused.port } }
-  }) ?? {};
-  session.failure = null;
-  let retry = connectSession(session);
-  session.trusted = { host: text(payload.host), port: Number(payload.port) || 0 }, notify(session), await retry;
-}
-function refusedHostKey(session) {
-  return session.failure !== null && session.failure.fingerprint !== "" ? session.failure : null;
-}
-
 // src/platform/dsh/client/menuFocus.ts
-var import_react2 = __toESM(require("react"), 1);
+var import_react = __toESM(require("react"), 1);
 
 // src/platform/dsh/client/listNav.ts
 function nextIndex(current, total, key) {
@@ -2080,10 +1718,10 @@ function resolveSftpMenuActions(value) {
   return resolveMenuActions(sftpMenuBuilders, value);
 }
 function useMenuFocus(open, onClose) {
-  let ref = import_react2.default.useRef(null), closeRef = import_react2.default.useRef(onClose);
-  return import_react2.default.useEffect(() => {
+  let ref = import_react.default.useRef(null), closeRef = import_react.default.useRef(onClose);
+  return import_react.default.useEffect(() => {
     closeRef.current = onClose;
-  }, [onClose]), import_react2.default.useEffect(() => {
+  }, [onClose]), import_react.default.useEffect(() => {
     if (!open) return;
     let doc = typeof document > "u" ? void 0 : document;
     if (doc === void 0) return;
@@ -2114,15 +1752,15 @@ function useMenuFocus(open, onClose) {
 }
 
 // src/platform/dsh/client/tabState.ts
-var buckets = /* @__PURE__ */ new Map();
+var import_react2 = __toESM(require("react"), 1), MAX_TABS = 32, buckets = /* @__PURE__ */ new Map();
 function bucket(key) {
   if (key === "") return null;
   let existing = buckets.get(key);
   if (existing !== void 0) return existing;
   let created = {};
-  if (buckets.set(key, created), buckets.size > 32)
+  if (buckets.set(key, created), buckets.size > MAX_TABS)
     for (let oldest of buckets.keys()) {
-      if (buckets.size <= 32) break;
+      if (buckets.size <= MAX_TABS) break;
       buckets.delete(oldest);
     }
   return created;
@@ -2144,17 +1782,60 @@ function saveSftpState(key, state) {
   let target = bucket(key);
   target !== null && (target.sftp = state);
 }
+function readAssetFormState(key) {
+  return buckets.get(key)?.assetForm;
+}
+function saveAssetFormState(key, state) {
+  let target = bucket(key);
+  target !== null && (target.assetForm = {
+    form: draftForm(state.form),
+    baseline: draftForm(state.baseline),
+    dirty: state.dirty
+  });
+}
+function readFileEditorState(key) {
+  return buckets.get(key)?.file;
+}
+function saveFileEditorState(key, state) {
+  let target = bucket(key);
+  target !== null && (target.file = state);
+}
+var dirtyTabs = /* @__PURE__ */ new Set(), dirtyListeners = /* @__PURE__ */ new Set();
+function emitDirty() {
+  for (let listener of [...dirtyListeners])
+    try {
+      listener();
+    } catch {
+    }
+}
+function setTabDirty(key, dirty) {
+  if (key === "") return;
+  let has = dirtyTabs.has(key);
+  dirty !== has && (dirty ? dirtyTabs.add(key) : dirtyTabs.delete(key), emitDirty());
+}
+function isTabDirty(key) {
+  return key !== "" && dirtyTabs.has(key);
+}
+function useTabDirty(key) {
+  let [, bump] = import_react2.default.useReducer((value) => value + 1, 0);
+  return import_react2.default.useEffect(() => {
+    let listener = () => bump();
+    return dirtyListeners.add(listener), () => {
+      dirtyListeners.delete(listener);
+    };
+  }, []), isTabDirty(key);
+}
 function clearTabState(key, kind) {
   if (key === "") return;
   if (kind === void 0) {
-    buckets.delete(key);
+    buckets.delete(key), setTabDirty(key, !1);
     return;
   }
   let existing = buckets.get(key);
-  existing !== void 0 && (delete existing[kind], existing.assets === void 0 && existing.sftp === void 0 && buckets.delete(key));
+  existing !== void 0 && (delete existing[kind], (kind === "assetForm" || kind === "file") && setTabDirty(key, !1), existing.assets === void 0 && existing.sftp === void 0 && existing.assetForm === void 0 && existing.file === void 0 && buckets.delete(key));
 }
 function clearAllTabState() {
-  buckets.clear();
+  buckets.clear(), dirtyTabs.size > 0 && (dirtyTabs.clear(), emitDirty());
 }
 
 // src/platform/dsh/client/views/shared.ts
@@ -2524,35 +2205,16 @@ function symlinkRegular(options = {}) {
   return draw("symlink", [LINK_A, LINK_B], REGULAR_STROKE, options);
 }
 
-// src/platform/dsh/client/icons/artwork.ts
-var GUIDE_VIEW_BOX = "0 0 26 26", GUIDE_STROKE = 1.5, FRAME = { x: "2.4", y: "4.9", width: "21.2", height: "16.2", rx: "3.2" }, PROMPT2 = "M7.7 11L11.4 13.8L7.7 16.7M13.4 17.5H18.3";
-function guideTerminalArtwork(options = {}) {
-  let children = [
-    ["rect", FRAME],
-    ["path", { d: PROMPT2 }]
-  ];
-  return lineIcon({
-    name: "guide-terminal",
-    viewBox: GUIDE_VIEW_BOX,
-    strokeWidth: GUIDE_STROKE,
-    size: 26,
-    className: options.className,
-    strokeLinecap: "round",
-    strokeLinejoin: "round",
-    children
-  });
-}
-
 // src/platform/dsh/client/icons/transfer.ts
 var VIEW_BOX11 = "0 0 16 16", TRAY = "M3 9.5V12.5C3 13.0523 3.44772 13.5 4 13.5H12C12.5523 13.5 13 13.0523 13 12.5V9.5", ARROW_IN = ["M8 2.5V9.5", "M5.4 6.9L8 9.5L10.6 6.9"], ARROW_OUT = ["M8 9.5V2.5", "M5.4 5.1L8 2.5L10.6 5.1"];
-function trayArrow(direction, strokeWidth, options) {
+function trayArrow(direction, strokeWidth, options, name = direction === "in" ? "import" : "export") {
   let shaft = direction === "in" ? ARROW_IN : ARROW_OUT, children = [
     ["path", { d: TRAY }],
     ["path", { d: shaft[0] }],
     ["path", { d: shaft[1] }]
   ];
   return lineIcon({
-    name: direction === "in" ? "import" : "export",
+    name,
     viewBox: VIEW_BOX11,
     strokeWidth,
     size: options.size ?? 16,
@@ -2565,6 +2227,9 @@ function importRegular(options = {}) {
 }
 function exportRegular(options = {}) {
   return trayArrow("out", REGULAR_STROKE, options);
+}
+function uploadRegular(options = {}) {
+  return trayArrow("out", REGULAR_STROKE, options, "upload");
 }
 
 // src/platform/dsh/client/icons/overflow.ts
@@ -2587,6 +2252,94 @@ function overflowDots(strokeWidth, options) {
 }
 function overflowRegular(options = {}) {
   return overflowDots(REGULAR_STROKE, options);
+}
+
+// src/platform/dsh/client/icons/workbench.ts
+var VIEW_BOX13 = "0 0 16 16";
+function panelLeftRegular(options = {}) {
+  return lineIcon({
+    name: "panel-left",
+    viewBox: VIEW_BOX13,
+    strokeWidth: REGULAR_STROKE,
+    size: options.size ?? 16,
+    className: options.className,
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    children: [
+      ["rect", { x: "2", y: "2.5", width: "12", height: "11", rx: "2" }],
+      ["path", { d: "M6 2.5V13.5" }]
+    ]
+  });
+}
+function panelRightRegular(options = {}) {
+  return lineIcon({
+    name: "panel-right",
+    viewBox: VIEW_BOX13,
+    strokeWidth: REGULAR_STROKE,
+    size: options.size ?? 16,
+    className: options.className,
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    children: [
+      ["rect", { x: "2", y: "2.5", width: "12", height: "11", rx: "2" }],
+      ["path", { d: "M10 2.5V13.5" }]
+    ]
+  });
+}
+function plusRegular(options = {}) {
+  return lineIcon({
+    name: "plus",
+    viewBox: VIEW_BOX13,
+    strokeWidth: REGULAR_STROKE,
+    size: options.size ?? 16,
+    className: options.className,
+    strokeLinecap: "round",
+    children: [["path", { d: "M8 3.5V12.5M3.5 8H12.5" }]]
+  });
+}
+function editRegular(options = {}) {
+  return lineIcon({
+    name: "edit",
+    viewBox: VIEW_BOX13,
+    strokeWidth: REGULAR_STROKE,
+    size: options.size ?? 16,
+    className: options.className,
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    children: [["path", { d: "M11.2 2.8L13.2 4.8L5.4 12.6L2.8 13.2L3.4 10.6L11.2 2.8Z" }]]
+  });
+}
+function searchRegular(options = {}) {
+  return lineIcon({
+    name: "search",
+    viewBox: VIEW_BOX13,
+    strokeWidth: REGULAR_STROKE,
+    size: options.size ?? 16,
+    className: options.className,
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    children: [
+      ["circle", { cx: "7", cy: "7", r: "4.25" }],
+      ["path", { d: "M10.2 10.2L13.5 13.5" }]
+    ]
+  });
+}
+function brandMarkRegular(options = {}) {
+  return lineIcon({
+    name: "brand",
+    viewBox: "0 0 128 128",
+    strokeWidth: 12,
+    size: options.size ?? 20,
+    className: options.className,
+    strokeLinecap: "round",
+    strokeLinejoin: "round",
+    children: [
+      ["rect", { x: "10", y: "10", width: "108", height: "108", rx: "26", style: { fill: "var(--dsw-alias-bg-layer-2)", stroke: "none" } }],
+      ["path", { d: "M38 42L62 64L38 86", className: "att-brand-chevron" }],
+      ["path", { d: "M73 43H99M86 43V86", className: "att-brand-t", strokeWidth: "11" }],
+      ["path", { d: "M72 89H99", className: "att-brand-underline", strokeWidth: "11" }]
+    ]
+  });
 }
 
 // src/platform/dsh/client/views/assets.ts
@@ -3250,7 +3003,19 @@ function renderGroupCombobox(t, props) {
   );
   return h(
     "div",
-    { className: "group-combobox" },
+    {
+      className: "group-combobox",
+      // Close on Escape and on focus moving outside the combobox (tab away, click elsewhere).
+      // `relatedTarget` is what tells a click on a suggestion apart from a genuine blur: the
+      // suggestion is inside the container, so it must not close the menu before it is chosen.
+      onKeyDown: (event) => {
+        event.key !== "Escape" || !props.groupMenuOpen || (event.preventDefault?.(), props.onToggleGroupMenu());
+      },
+      onBlur: (event) => {
+        let next = event.relatedTarget;
+        next != null && typeof event.currentTarget?.contains == "function" && event.currentTarget.contains(next) || props.groupMenuOpen && props.onToggleGroupMenu();
+      }
+    },
     h("input", {
       name: "group",
       value: props.form.group,
@@ -3311,7 +3076,7 @@ function renderTrustBlock(t, props) {
     { key: "trust", className: "trust-block field-wide" },
     h(
       "label",
-      { className: "trust-toggle-row", for: "agentCommandTrust" },
+      { className: "trust-toggle-row", htmlFor: "agentCommandTrust" },
       h(
         "span",
         { className: "trust-toggle-copy" },
@@ -3340,7 +3105,7 @@ function renderTrustBlock(t, props) {
         { className: "trust-sub-inner" },
         h(
           "label",
-          { className: "trust-toggle-row", for: "backgroundConnectionAllowed" },
+          { className: "trust-toggle-row", htmlFor: "backgroundConnectionAllowed" },
           h(
             "span",
             { className: "trust-toggle-copy" },
@@ -3399,7 +3164,7 @@ function renderFormView(props) {
   return h(
     "div",
     { className: "att-page", key: "form" },
-    h(
+    props.hideToolbar === !0 ? null : h(
       "div",
       { className: "att-toolbar" },
       h(
@@ -3431,7 +3196,7 @@ function renderFormView(props) {
             h("h1", null, t(isNew ? "form.new" : "form.edit")),
             h("p", null, t("form.subtitle"))
           ),
-          h("div", { className: "form-status", id: "form-status" }, t("form.manual"))
+          props.hideToolbar === !0 ? null : h("div", { className: "form-status", id: "form-status" }, t("form.manual"))
         ),
         h(
           "form",
@@ -3745,94 +3510,6 @@ function wrapWithLocale(Component, t, extras = { openSessionTab: () => !1 }) {
     return h(BodyLocale.Provider, { value: t }, h(Component, { t, ...extras, ...props }));
   };
 }
-function tabRecord(props) {
-  let hook = props?.useTabInfo;
-  if (typeof hook == "function")
-    try {
-      let tab = hook()?.tab;
-      return tab !== null && typeof tab == "object" ? tab : void 0;
-    } catch {
-      return;
-    }
-}
-function readTabId(props) {
-  let id = tabRecord(props)?.id;
-  return typeof id == "string" ? id : "";
-}
-function readTabKey(props) {
-  let tab = tabRecord(props), contentId = tab?.contentId;
-  if (typeof contentId == "string" && contentId !== "") return contentId;
-  let id = tab?.id;
-  return typeof id == "string" ? id : "";
-}
-function readTabKind(props) {
-  let kind = tabRecord(props)?.kind;
-  return typeof kind == "string" ? kind : "";
-}
-function readTabParams(props) {
-  let params = readTabNavigation(props)?.getSnapshot?.()?.params;
-  return params !== null && typeof params == "object" ? params : {};
-}
-function readTabNavigation(props) {
-  let navigation = tabRecord(props)?.navigation;
-  return navigation !== null && typeof navigation == "object" ? navigation : null;
-}
-function useTabParams(props) {
-  let navigation = readTabNavigation(props), propsRef = import_react4.default.useRef(props);
-  propsRef.current = props;
-  let [, bump] = import_react4.default.useReducer((value) => value + 1, 0), seenRef = import_react4.default.useRef(JSON.stringify(readTabParams(props)));
-  return import_react4.default.useEffect(() => {
-    if (navigation === null || typeof navigation.subscribe != "function") return;
-    let unsubscribe;
-    try {
-      unsubscribe = navigation.subscribe(() => {
-        let next = JSON.stringify(readTabParams(propsRef.current));
-        next !== seenRef.current && (seenRef.current = next, bump());
-      });
-    } catch {
-    }
-    return typeof unsubscribe == "function" ? unsubscribe : void 0;
-  }, [navigation]), readTabParams(props);
-}
-function readTabSignal(props) {
-  let signal = tabRecord(props)?.signal;
-  return signal !== null && typeof signal == "object" && "aborted" in signal ? signal : void 0;
-}
-function AtTerminalTitle(props) {
-  let t = import_react4.default.useContext(BodyLocale), key = readTabKey(props), kind = readTabKind(props), badge = useTabBadge(key);
-  import_react4.default.useEffect(() => {
-    postDiagnostic(
-      "info",
-      `at-terminal title rendered tab=${key || "(none)"} badge=${badge === void 0 ? "none" : badge.kind}`,
-      "title",
-      null,
-      null
-    );
-  }, [key, badge?.kind]);
-  let icon = kind === KIND_SESSION ? terminalRegular({ size: 14 }) : serverRegular({ size: 14 });
-  return badge === void 0 || badge.label === "" ? h(
-    "span",
-    { className: "att-tab-title", title: t(kind === KIND_SESSION ? "session.label" : "type.label") },
-    icon,
-    h("span", { className: "att-tab-title-text" }, t(kind === KIND_SESSION ? "session.label" : "type.label"))
-  ) : h(
-    "span",
-    {
-      className: "att-tab-badge",
-      "data-at-terminal-tab-state": badge.kind,
-      title: `${badge.label} \xB7 ${t(`terminal.state.${badge.kind === "problem" ? "disconnected" : badge.kind}`)}`
-    },
-    h("span", { className: "att-tab-badge-dot" }),
-    icon,
-    h("span", { className: "att-tab-title-text" }, badge.label),
-    // The dot is decorative; this is what a screen reader actually hears.
-    h(
-      "span",
-      { className: "att-sr-only" },
-      t(`terminal.state.${badge.kind === "problem" ? "disconnected" : badge.kind}`)
-    )
-  );
-}
 function clampMenu(position, size, limit) {
   return Math.max(8, Math.min(position, Math.max(8, limit - size)));
 }
@@ -3883,7 +3560,7 @@ function formsDiffer(left, right) {
   return Object.keys(left).some((field) => left[field] !== right[field]);
 }
 function AtTerminalBody(props = {}) {
-  let t = import_react4.default.useContext(BodyLocale), tabId = readTabId(props), tabKey = readTabKey(props) || ANONYMOUS_TAB_KEY, restored = readAssetsState(tabKey), openSessionTab = typeof props.openSessionTab == "function" ? props.openSessionTab : () => !1, openMonitorTab = typeof props.openMonitorTab == "function" ? props.openMonitorTab : void 0, contextMenuValue = props.contextMenus, contextMenus = typeof contextMenuValue == "function" ? contextMenuValue() : contextMenuValue !== null && typeof contextMenuValue == "object" ? contextMenuValue : void 0, useContextMenu = props.useContextMenu, getTriggerProps = contextMenus !== void 0 && typeof useContextMenu == "function" ? useContextMenu().getTriggerProps : void 0, hostMenu = contextMenus !== void 0 && typeof getTriggerProps == "function", [formOpen, setFormOpen] = import_react4.default.useState(restored?.formOpen ?? !1), [dialog, setDialog] = import_react4.default.useState("none"), [menu, setMenu] = import_react4.default.useState(null), [copied, setCopied] = import_react4.default.useState(null), [listSelectedId, setListSelectedId] = import_react4.default.useState(restored?.listSelectedId ?? ""), scrollRef = import_react4.default.useRef(null), scrollTopRef = import_react4.default.useRef(restored?.scrollTop ?? 0), [notice, setNotice] = import_react4.default.useState(null), [summaryRevision, setSummaryRevision] = import_react4.default.useState(0), [serversRevision, setServersRevision] = import_react4.default.useState(0), summaryState = useHostRead("assets.summary", summaryRevision), serversState = useHostRead("servers.list", serversRevision), servers = serversState.kind === "ok" ? serverViews(serversState.result) : [], groups = serversState.kind === "ok" && Array.isArray(serversState.result.groups) ? serversState.result.groups : [], [form, setForm] = import_react4.default.useState(restored?.form ?? emptyForm), [formError, setFormError] = import_react4.default.useState(null), [saveState, setSaveState] = import_react4.default.useState({ kind: "idle" }), [removal, setRemoval] = import_react4.default.useState({ kind: "idle" }), [showPassword, setShowPassword] = import_react4.default.useState(!1), [groupMenuOpen, setGroupMenuOpen] = import_react4.default.useState(!1), formBaselineRef = import_react4.default.useRef(form), [confirm, setConfirm] = import_react4.default.useState(null);
+  let t = import_react4.default.useContext(BodyLocale), tabId = typeof props.tabKey == "string" ? props.tabKey : "", tabKey = typeof props.tabKey == "string" && props.tabKey !== "" ? props.tabKey : ANONYMOUS_TAB_KEY, restored = readAssetsState(tabKey), openSessionTab = typeof props.openSessionTab == "function" ? props.openSessionTab : () => !1, openMonitorTab = typeof props.openMonitorTab == "function" ? props.openMonitorTab : void 0, contextMenuValue = props.contextMenus, contextMenus = typeof contextMenuValue == "function" ? contextMenuValue() : contextMenuValue !== null && typeof contextMenuValue == "object" ? contextMenuValue : void 0, useContextMenu = props.useContextMenu, getTriggerProps = contextMenus !== void 0 && typeof useContextMenu == "function" ? useContextMenu().getTriggerProps : void 0, hostMenu = contextMenus !== void 0 && typeof getTriggerProps == "function", [formOpen, setFormOpen] = import_react4.default.useState(restored?.formOpen ?? !1), [dialog, setDialog] = import_react4.default.useState("none"), [menu, setMenu] = import_react4.default.useState(null), [copied, setCopied] = import_react4.default.useState(null), [listSelectedId, setListSelectedId] = import_react4.default.useState(restored?.listSelectedId ?? ""), scrollRef = import_react4.default.useRef(null), scrollTopRef = import_react4.default.useRef(restored?.scrollTop ?? 0), [notice, setNotice] = import_react4.default.useState(null), [summaryRevision, setSummaryRevision] = import_react4.default.useState(0), [serversRevision, setServersRevision] = import_react4.default.useState(0), summaryState = useHostRead("assets.summary", summaryRevision), serversState = useHostRead("servers.list", serversRevision), servers = serversState.kind === "ok" ? serverViews(serversState.result) : [], groups = serversState.kind === "ok" && Array.isArray(serversState.result.groups) ? serversState.result.groups : [], [form, setForm] = import_react4.default.useState(restored?.form ?? emptyForm), [formError, setFormError] = import_react4.default.useState(null), [saveState, setSaveState] = import_react4.default.useState({ kind: "idle" }), [removal, setRemoval] = import_react4.default.useState({ kind: "idle" }), [showPassword, setShowPassword] = import_react4.default.useState(!1), [groupMenuOpen, setGroupMenuOpen] = import_react4.default.useState(!1), formBaselineRef = import_react4.default.useRef(form), [confirm, setConfirm] = import_react4.default.useState(null);
   function requestConfirm(request) {
     return new Promise((resolve) => setConfirm({ request, resolve }));
   }
@@ -4250,13 +3927,561 @@ function AtTerminalBody(props = {}) {
     );
   }, [tabId, formOpen]), h(
     "div",
-    { className: "att-root", "data-at-terminal-body": formOpen ? "form" : "assets" },
+    { className: "att-root att-workspace-surface", "data-at-terminal-body": formOpen ? "form" : "assets" },
     children
   );
 }
 
 // src/platform/dsh/client/body-session.ts
-var import_react6 = __toESM(require("react"), 1);
+var import_react7 = __toESM(require("react"), 1);
+
+// src/platform/dsh/client/sessions.ts
+var import_react5 = __toESM(require("react"), 1);
+
+// src/platform/dsh/client/flow.ts
+function createFlowController(options) {
+  let pauseAt = options.pauseBytes ?? 262144, resumeAt = options.resumeBytes ?? 65536, outstanding = 0, paused = !1;
+  return {
+    produced(bytes) {
+      bytes <= 0 || (outstanding += bytes, !paused && outstanding > pauseAt && (paused = !0, options.onPauseChange(!0)));
+    },
+    rendered(bytes) {
+      bytes <= 0 || (outstanding = Math.max(0, outstanding - bytes), paused && outstanding < resumeAt && (paused = !1, options.onPauseChange(!1)));
+    },
+    reset() {
+      outstanding = 0, paused && (paused = !1);
+    },
+    get paused() {
+      return paused;
+    },
+    get outstanding() {
+      return outstanding;
+    }
+  };
+}
+
+// src/platform/dsh/client/frames.ts
+var TERMINAL_BINARY_OUTPUT_FRAME = 1, UTF8_DECODER = typeof TextDecoder == "function" ? new TextDecoder("utf-8") : void 0;
+function parseTerminalBinaryFrame(raw) {
+  let bytes;
+  if (raw instanceof Uint8Array)
+    bytes = raw;
+  else if (raw instanceof ArrayBuffer)
+    bytes = new Uint8Array(raw);
+  else
+    return null;
+  if (bytes.length < 2 || bytes[0] !== TERMINAL_BINARY_OUTPUT_FRAME) return null;
+  let idLength = bytes[1];
+  if (bytes.length < 2 + idLength) return null;
+  let id;
+  try {
+    id = (UTF8_DECODER ?? new TextDecoder("utf-8")).decode(bytes.subarray(2, 2 + idLength));
+  } catch {
+    return null;
+  }
+  return { id, bytes: bytes.subarray(2 + idLength) };
+}
+function createTerminalFrameHandler(deps) {
+  return {
+    handle(raw) {
+      if (typeof raw != "string") {
+        let frame = parseTerminalBinaryFrame(raw);
+        frame !== null && frame.bytes.length > 0 && deps.onOutput(frame.bytes);
+        return;
+      }
+      let message;
+      try {
+        message = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      if (message === null || typeof message != "object") return;
+      let type = message.type;
+      if (type === "hello") {
+        deps.requestOpen();
+        return;
+      }
+      if (type === "terminal.opened") {
+        deps.onOpened(text(message.terminalId));
+        return;
+      }
+      if (type === "terminal.output") {
+        if (typeof message.data != "string" || message.data === "") return;
+        let bytes;
+        try {
+          bytes = decodeBase64Frame(message.data);
+        } catch (error) {
+          let failure2 = asFailure(error);
+          deps.onError({ code: failure2.code, message: failure2.message, fingerprint: "" });
+          return;
+        }
+        if (bytes.length === 0) return;
+        deps.onOutput(bytes);
+        return;
+      }
+      if (type === "terminal.status") {
+        let state = typeof message.state == "string" ? message.state : "disconnected";
+        deps.onState({
+          kind: state === "connected" || state === "connecting" || state === "disconnected" ? state : "disconnected",
+          text: text(message.text)
+        });
+        return;
+      }
+      if (type === "terminal.error") {
+        let host = typeof message.host == "string" && message.host !== "" ? message.host : void 0, port = typeof message.port == "number" ? message.port : void 0;
+        deps.onError({
+          code: text(message.code) || "terminal-error",
+          message: text(message.message),
+          fingerprint: text(message.fingerprint),
+          ...host === void 0 ? {} : { host },
+          ...port === void 0 ? {} : { port }
+        });
+        return;
+      }
+      if (type === "terminal.closed") {
+        deps.onState({ kind: "disconnected", text: "" }), deps.onClosed(text(message.reason));
+        return;
+      }
+      if (type === "error") {
+        deps.onError({ code: "frame-error", message: text(message.message), fingerprint: "" });
+        return;
+      }
+      type === "bye" && deps.onState({ kind: "disconnected", text: "" });
+    }
+  };
+}
+
+// src/platform/dsh/client/sessions.ts
+var TERMINAL_ID = "at-terminal-pane", RETAIN_LIMIT_BYTES = 4 * 1024 * 1024, RETAIN_LIMIT_CHUNKS = 2e4, RESET_BYTES = new Uint8Array(
+  [..."\x1B[0m\x1B[2J\x1B[3J\x1B[H"].map((char) => char.charCodeAt(0))
+), sessions = /* @__PURE__ */ new Map(), activeSessionKey = null, activeTerminalListeners = /* @__PURE__ */ new Set();
+function getActiveTerminalState() {
+  let connectedSessions = Array.from(sessions.values()).filter((session) => session.state.kind === "connected"), active = activeSessionKey === null ? void 0 : sessions.get(activeSessionKey), target = active !== void 0 && active.state.kind === "connected" ? active : connectedSessions[0], hasAnyConnected = connectedSessions.length > 0, activeKey = target?.key ?? null, activeServerId = target?.serverId ?? null, activeLabel = target === void 0 ? null : badges.get(target.key)?.label || target.serverId;
+  return {
+    activeKey,
+    activeServerId,
+    activeLabel,
+    isConnected: target !== void 0,
+    hasAnyConnected
+  };
+}
+function subscribeActiveTerminal(listener) {
+  return activeTerminalListeners.add(listener), () => {
+    activeTerminalListeners.delete(listener);
+  };
+}
+function notifyActiveTerminal() {
+  let state = getActiveTerminalState();
+  for (let listener of activeTerminalListeners)
+    try {
+      listener(state);
+    } catch {
+    }
+}
+function markSessionActive(key) {
+  key && activeSessionKey !== key && (activeSessionKey = key, notifyActiveTerminal());
+}
+function unmarkSessionActive(key) {
+  key && activeSessionKey === key && (activeSessionKey = null, notifyActiveTerminal());
+}
+function notify(session) {
+  for (let listener of [...session.listeners])
+    try {
+      listener();
+    } catch {
+    }
+  notifyActiveTerminal();
+}
+var badges = /* @__PURE__ */ new Map(), badgeListeners = /* @__PURE__ */ new Set();
+function publishTabBadge(key, badge) {
+  if (key === "") return;
+  let current = badges.get(key);
+  if (!(current !== void 0 && current.label === badge.label && current.kind === badge.kind)) {
+    badges.set(key, badge);
+    for (let listener of badgeListeners) listener();
+    notifyActiveTerminal();
+  }
+}
+function clearTabBadge(key) {
+  if (!(key === "" || !badges.delete(key))) {
+    for (let listener of badgeListeners) listener();
+    notifyActiveTerminal();
+  }
+}
+function useTabBadge(key) {
+  let [, bump] = import_react5.default.useReducer((value) => value + 1, 0);
+  return import_react5.default.useEffect(() => {
+    let listener = () => bump();
+    return badgeListeners.add(listener), () => {
+      badgeListeners.delete(listener);
+    };
+  }, []), key === "" ? void 0 : badges.get(key);
+}
+function createSession(key) {
+  let session = {
+    key,
+    createdAt: Date.now(),
+    serverId: "",
+    page: "terminal",
+    state: { kind: "idle", text: "" },
+    failure: null,
+    reason: "",
+    connectError: null,
+    trusted: null,
+    hostTerminalId: "",
+    socket: null,
+    flow: null,
+    engine: null,
+    opened: !1,
+    retained: [],
+    retainedBytes: 0,
+    truncated: !1,
+    replaying: !1,
+    replayBacklog: [],
+    connectToken: 0,
+    listeners: /* @__PURE__ */ new Set(),
+    autoConnected: !1,
+    frames: createTerminalFrameHandler({
+      requestOpen: () => {
+        let size = engineSize(session);
+        sendWs(session, {
+          type: "terminal.open",
+          id: TERMINAL_ID,
+          serverId: session.serverId,
+          rows: size.rows,
+          cols: size.cols,
+          /*
+           * PERF-10 capability negotiation. A Host that understands it answers `terminal.output`
+           * with raw 0x82 binary frames instead of JSON base64; an old Host ignores the unknown
+           * field and keeps sending JSON, which `frames.ts` still accepts. The flag is a request,
+           * not a demand — no version sniffing on either side.
+           */
+          binaryOutput: !0
+        });
+      },
+      onOpened: (terminalId) => {
+        session.opened = !0, session.state = { kind: "connected", text: "" }, session.failure = null, session.hostTerminalId = terminalId;
+        let size = engineSize(session);
+        sendWs(session, { type: "terminal.resize", id: TERMINAL_ID, rows: size.rows, cols: size.cols }), notify(session);
+      },
+      onState: (state) => {
+        session.state = state, notify(session);
+      },
+      onOutput: (bytes) => {
+        session.flow?.produced(bytes.length), consume(session, bytes);
+      },
+      onError: (failure2) => {
+        session.failure = failure2, session.state.kind === "connecting" && (session.state = { kind: "disconnected", text: "" }), notify(session);
+      },
+      onClosed: (reason) => {
+        session.state = { kind: "disconnected", text: "" }, session.reason = reason, notify(session);
+      }
+    })
+  };
+  return sessions.set(key, session), session;
+}
+function ensureSession(key) {
+  return sessions.get(key) ?? createSession(key);
+}
+function useSessionConnectionInfo(key) {
+  let [, bump] = import_react5.default.useReducer((value) => value + 1, 0);
+  import_react5.default.useEffect(() => {
+    let listener = () => bump();
+    badgeListeners.add(listener);
+    let existing2 = sessions.get(key);
+    return existing2?.listeners.add(listener), () => {
+      badgeListeners.delete(listener), existing2?.listeners.delete(listener);
+    };
+  }, [key]);
+  let existing = sessions.get(key);
+  return {
+    hostTerminalId: existing?.hostTerminalId ?? "",
+    connected: existing?.state.kind === "connected"
+  };
+}
+function useSession(key) {
+  let session = ensureSession(key), [, bump] = import_react5.default.useReducer((value) => value + 1, 0);
+  return import_react5.default.useEffect(() => {
+    let listener = () => bump();
+    return session.listeners.add(listener), () => {
+      session.listeners.delete(listener);
+    };
+  }, [key]), session;
+}
+var SEED_TTL_MS = 3e3, seed = null;
+function stashSessionSeed(serverId) {
+  let wanted = text(serverId);
+  seed = wanted === "" ? null : { serverId: wanted, at: Date.now() };
+}
+function takeSessionSeed(createdAt) {
+  let held = seed;
+  return held === null || Date.now() - held.at > SEED_TTL_MS || held.at > createdAt ? "" : (seed = null, held.serverId);
+}
+function adoptSessionTarget(session, serverId, source = "params") {
+  let wanted = text(serverId);
+  return wanted === "" || session.serverId === wanted ? !1 : session.serverId !== "" || session.autoConnected ? (postDiagnostic(
+    "info",
+    `at-terminal target-ignored key=${session.key} serverId=${wanted} source=${source} keeping=${session.serverId}`,
+    "session",
+    null,
+    null
+  ), !1) : (session.serverId = wanted, postDiagnostic(
+    "info",
+    `at-terminal target-adopted key=${session.key} serverId=${wanted} source=${source}`,
+    "session",
+    null,
+    null
+  ), notify(session), !0);
+}
+function maybeAutoConnect(session, serverId) {
+  let wanted = text(serverId);
+  wanted === "" || session.autoConnected || (session.autoConnected = !0, !(session.socket !== null || session.state.kind !== "idle") && (postDiagnostic(
+    "info",
+    `at-terminal auto-connect key=${session.key} serverId=${wanted}`,
+    "session",
+    null,
+    null
+  ), connectSession(session)));
+}
+function disposeSession(key, notifyHost = !0, why = "unspecified") {
+  let session = sessions.get(key);
+  if (session === void 0) return;
+  postDiagnostic(
+    "info",
+    `at-terminal dispose key=${key} why=${why} socket=${session.socket === null ? "none" : "open"} state=${session.state.kind} target=${session.serverId}`,
+    "session",
+    null,
+    null
+  ), sessions.delete(key), activeSessionKey === key && (activeSessionKey = null), teardown(session, notifyHost), clearTabBadge(key);
+  let listeners = [...session.listeners];
+  session.listeners.clear();
+  for (let listener of listeners)
+    try {
+      listener();
+    } catch {
+    }
+  notifyActiveTerminal();
+}
+function disposeAllSessions(why = "unload") {
+  for (let key of [...sessions.keys()]) disposeSession(key, !0, why);
+}
+function retainSessionKeys(keys) {
+  let keep = new Set(keys);
+  for (let key of [...sessions.keys()])
+    keep.has(key) || disposeSession(key, !0, "workspace-reap");
+}
+function isSessionLive(session) {
+  return session.state.kind === "connected" || session.state.kind === "connecting";
+}
+function setSessionTarget(session, serverId) {
+  if (session.serverId !== serverId) {
+    if (isSessionLive(session)) {
+      postDiagnostic(
+        "info",
+        `at-terminal target-locked key=${session.key} wanted=${serverId} keeping=${session.serverId} state=${session.state.kind}`,
+        "session",
+        null,
+        null
+      );
+      return;
+    }
+    session.serverId = serverId, notify(session);
+  }
+}
+function setSessionFailure(session, failure2) {
+  session.failure = failure2, notify(session);
+}
+function setSessionPage(session, page) {
+  session.page !== page && (session.page = page, notify(session));
+}
+function sendWs(session, message) {
+  let socket = session.socket;
+  if (!(socket === null || socket.readyState !== 1))
+    try {
+      socket.send(JSON.stringify(message));
+    } catch {
+    }
+}
+function sendSessionInput(session, data) {
+  data === "" || !session.opened || sendWs(session, { type: "terminal.input", id: TERMINAL_ID, data });
+}
+function sendSessionResize(session, rows, cols) {
+  session.opened && sendWs(session, { type: "terminal.resize", id: TERMINAL_ID, rows, cols });
+}
+function engineSize(session) {
+  let engine = session.engine;
+  return engine !== null && engine.rows > 0 && engine.cols > 0 ? { rows: engine.rows, cols: engine.cols } : { rows: 24, cols: 80 };
+}
+function dropRetainedHead(session, count2) {
+  if (!(count2 <= 0)) {
+    if (count2 >= session.retained.length) {
+      session.retained = [], session.retainedBytes = 0;
+      return;
+    }
+    session.retained.splice(0, count2);
+  }
+}
+function consume(session, bytes) {
+  if (session.retained.push(bytes), session.retainedBytes += bytes.length, session.retained.length > RETAIN_LIMIT_CHUNKS || session.retainedBytes > RETAIN_LIMIT_BYTES) {
+    session.truncated = !0;
+    let dropCount = 0, droppedBytes = 0;
+    for (; (session.retained.length - dropCount > RETAIN_LIMIT_CHUNKS || session.retainedBytes - droppedBytes > RETAIN_LIMIT_BYTES) && dropCount < session.retained.length; )
+      droppedBytes += session.retained[dropCount].length, dropCount += 1;
+    session.retainedBytes -= droppedBytes, dropRetainedHead(session, dropCount);
+  }
+  let engine = session.engine;
+  if (engine !== null) {
+    if (session.replaying) {
+      session.replayBacklog.push(bytes);
+      return;
+    }
+    engine.writeOutput(bytes, (byteLength) => session.flow?.rendered(byteLength));
+  }
+}
+function teardown(session, notifyHost) {
+  session.connectToken += 1, session.opened = !1, session.hostTerminalId = "", session.flow?.reset(), session.flow = null;
+  let socket = session.socket;
+  if (session.socket = null, socket !== null) {
+    if (notifyHost)
+      try {
+        socket.readyState === 1 && socket.send(JSON.stringify({ type: "terminal.close", id: TERMINAL_ID }));
+      } catch {
+      }
+    socket.onopen = null, socket.onmessage = null, socket.onerror = null, socket.onclose = null;
+    try {
+      socket.close();
+    } catch {
+    }
+  }
+}
+async function connectSession(session) {
+  let wanted = text(session.serverId);
+  if (wanted === "") {
+    session.connectError = "terminal.pick", session.page = "terminal", notify(session);
+    return;
+  }
+  session.serverId = wanted, session.connectError = null, session.failure = null, session.reason = "", session.trusted = null, session.page = "terminal", teardown(session, !1);
+  let token = session.connectToken;
+  session.retained = [], session.retainedBytes = 0, session.truncated = !1, notify(session);
+  let pageLocation = typeof window > "u" ? void 0 : window.location, pageHasWebOrigin = pageLocation !== void 0 && (pageLocation.protocol === "http:" || pageLocation.protocol === "https:"), url;
+  try {
+    if (pageHasWebOrigin)
+      url = resolveSocketUrl(pageLocation, null);
+    else {
+      let endpoints = await callRpc("channel.info", {}).catch(() => null);
+      url = resolveSocketUrl(pageLocation, endpoints);
+    }
+  } catch (error) {
+    session.state = { kind: "idle", text: "" }, session.connectError = asFailure(error).code === "no-origin" ? "terminal.noOrigin" : "terminal.noWsEndpoint", notify(session);
+    return;
+  }
+  if (sessions.get(session.key) !== session || session.connectToken !== token) return;
+  let WebSocketImpl = typeof window < "u" && typeof window.WebSocket == "function" ? window.WebSocket : void 0;
+  if (WebSocketImpl === void 0) {
+    session.state = { kind: "idle", text: "" }, session.connectError = "terminal.noWebSocket", notify(session);
+    return;
+  }
+  if (sessions.get(session.key) !== session || session.connectToken !== token) return;
+  if (session.flow = createFlowController({
+    onPauseChange: (paused) => sendWs(session, { type: "terminal.pause", id: TERMINAL_ID, paused })
+  }), session.state = { kind: "connecting", text: "" }, notify(session), sessions.get(session.key) !== session || session.connectToken !== token) {
+    session.flow?.reset(), session.flow = null;
+    return;
+  }
+  let socket = new WebSocketImpl(url);
+  session.socket = socket, socket.binaryType = "arraybuffer", socket.onopen = () => {
+    session.socket === socket && postDiagnostic("info", `at-terminal ws-open key=${session.key} url=${url}`, "session", null, null);
+  }, socket.onmessage = (event) => {
+    session.socket === socket && session.frames.handle(event?.data);
+  }, socket.onerror = () => {
+    session.socket === socket && (postDiagnostic("error", `at-terminal ws-error key=${session.key} url=${url}`, "session", null, null), session.opened = !1, session.failure = { code: "websocket-error", message: url, fingerprint: "" }, session.state = { kind: "disconnected", text: "" }, notify(session));
+  }, socket.onclose = (event) => {
+    session.socket === socket && (postDiagnostic(
+      "info",
+      `at-terminal ws-close key=${session.key} code=${String(event?.code ?? "?")} clean=${String(event?.wasClean ?? "?")} reason=${String(event?.reason ?? "")}`,
+      "session",
+      null,
+      null
+    ), session.socket = null, session.opened = !1, session.state.kind !== "disconnected" && (session.state = { kind: "disconnected", text: "" }), notify(session));
+  };
+}
+function disconnectSession(session) {
+  teardown(session, !0), session.state = { kind: "disconnected", text: "" }, session.reason = "", notify(session);
+}
+function attachEngine(session, engine) {
+  session.engine = engine;
+  let { retained, truncated } = session;
+  session.replayBacklog = [], session.replaying = !0;
+  let drainBacklog = () => {
+    session.replaying = !1;
+    let held = session.replayBacklog;
+    session.replayBacklog = [];
+    for (let bytes of held)
+      engine.writeOutput(bytes, (byteLength) => session.flow?.rendered(byteLength));
+  };
+  try {
+    truncated && engine.writeOutput(RESET_BYTES, () => {
+    });
+    let BATCH_LIMIT = 64 * 1024, batchBuffer = [], batchBytes = 0, flushBatch = () => {
+      if (batchBuffer.length !== 0) {
+        if (batchBuffer.length === 1) {
+          let b = batchBuffer[0];
+          engine.writeOutput(b, (byteLength) => session.flow?.rendered(byteLength));
+        } else {
+          let merged = new Uint8Array(batchBytes), offset = 0;
+          for (let piece of batchBuffer)
+            merged.set(piece, offset), offset += piece.length;
+          engine.writeOutput(merged, (byteLength) => session.flow?.rendered(byteLength));
+        }
+        batchBuffer = [], batchBytes = 0;
+      }
+    };
+    for (let bytes of retained)
+      batchBuffer.push(bytes), batchBytes += bytes.length, batchBytes >= BATCH_LIMIT && flushBatch();
+    flushBatch();
+  } finally {
+    drainBacklog();
+  }
+  postDiagnostic(
+    "info",
+    `at-terminal replay key=${session.key} chunks=${retained.length} bytes=${session.retainedBytes} truncated=${String(truncated)}`,
+    "session",
+    null,
+    null
+  ), engine.fit();
+}
+function detachEngine(session, engine) {
+  session.engine === engine && (session.engine = null);
+}
+async function trustSessionHost(session) {
+  let refused = session.failure;
+  if (refused === null) return;
+  let payload = await callRpc("terminal.trustHost", {
+    serverId: text(session.serverId),
+    fingerprint: text(refused.fingerprint),
+    // The refused host, not the selected one: with a jump host these differ, and sending only
+    // the serverId records the accepted key under the wrong address — which is what left the
+    // bastion permanently untrusted while the store looked updated.
+    ...refused.host === void 0 ? {} : { host: refused.host, ...refused.port === void 0 ? {} : { port: refused.port } }
+  }) ?? {};
+  session.failure = null;
+  let retry = connectSession(session);
+  session.trusted = { host: text(payload.host), port: Number(payload.port) || 0 }, notify(session), await retry;
+}
+async function forgetSessionHost(session) {
+  let refused = session.failure;
+  if (refused === null) return;
+  let payload = await callRpc("terminal.forgetHost", {
+    serverId: text(session.serverId),
+    ...refused.host === void 0 ? {} : { host: refused.host, ...refused.port === void 0 ? {} : { port: refused.port } }
+  }) ?? {};
+  session.failure = null;
+  let retry = connectSession(session);
+  session.trusted = { host: text(payload.host), port: Number(payload.port) || 0 }, notify(session), await retry;
+}
+function refusedHostKey(session) {
+  return session.failure !== null && session.failure.fingerprint !== "" ? session.failure : null;
+}
 
 // src/platform/dsh/client/views/sftp.ts
 var focusedRowKey = null;
@@ -4317,7 +4542,9 @@ function renderDisclosure(t, row, onToggle) {
       "data-at-terminal-action": "sftp-toggle",
       "data-at-terminal-path": path,
       title: row.expanded ? t("sftp.collapse") : t("sftp.expand"),
-      onClick: () => onToggle(path)
+      onClick: (event) => {
+        event?.stopPropagation?.(), onToggle(path);
+      }
     },
     h(
       "span",
@@ -4439,7 +4666,9 @@ function renderRow2(t, row, props, focusedKey) {
       "data-at-terminal-entry": entry.type,
       title: entry.path,
       ...rowInteraction(props, row, focused, {
-        onClick: selectable ? () => props.onSelect(entry.path) : void 0,
+        // A directory row is a toggle target across its whole width; a file row selects. The
+        // disclosure button still owns its own click (it stops propagation above).
+        onClick: selectable ? () => props.onSelect(entry.path) : row.expandable ? () => props.onToggle(entry.path) : void 0,
         // Double-click is the gesture the 资产 list already taught this panel for "open the
         // thing this row names", so it opens the viewer rather than inventing a second one.
         onDoubleClick: selectable ? () => props.onOpen(entry.path, "view") : void 0,
@@ -4488,7 +4717,7 @@ function renderTransferProgress(t, progress) {
 }
 function renderStatus(t, props) {
   let nodes = [], state = props.state;
-  if (props.progress !== null && nodes.push(renderTransferProgress(t, props.progress)), props.notice !== null && nodes.push(
+  if (props.notice !== null && nodes.push(
     h(
       "div",
       { key: "notice", className: "att-banner info", role: "status", "data-at-terminal-sftp": "notice" },
@@ -4589,8 +4818,9 @@ function renderUploadControl(t, props) {
       "data-at-terminal-action": "sftp-upload"
     },
     // The icon is the visible half; the name is on the input below, which is the focusable element
-    // inside this label — and on the tooltip, which is what a mouse user reads.
-    h("span", { "aria-hidden": "true" }, importRegular({ size: 16 })),
+    // inside this label — and on the tooltip, which is what a mouse user reads. The arrow points
+    // **out of** the tray so this cannot be mistaken for the download action two rows below.
+    h("span", { "aria-hidden": "true" }, uploadRegular({ size: 16 })),
     h("input", {
       type: "file",
       multiple: !0,
@@ -4610,7 +4840,7 @@ function renderUploadControl(t, props) {
   );
 }
 function renderToolbar(t, props) {
-  let state = props.state, listing = state.kind === "ok" ? sftpListing(state.result) : void 0, canGoUp = listing !== void 0 && listing.kind === "active" && listing.rootPath !== "" && listing.rootPath !== "/";
+  let state = props.state, listing = state.kind === "ok" ? sftpListing(state.result) : void 0, live = listing !== void 0 && listing.kind === "active", currentDir = listing === void 0 ? "" : listing.path || listing.rootPath, canGoUp = live && currentDir !== "" && currentDir !== "/";
   return h(
     "div",
     { className: "att-toolbar" },
@@ -4695,14 +4925,59 @@ function renderFileActions(t, props) {
   );
 }
 function renderPath(t, props) {
-  let listing = props.state.kind === "ok" ? sftpListing(props.state.result) : void 0, rootPath = listing === void 0 ? "" : listing.rootPath;
+  let listing = props.state.kind === "ok" ? sftpListing(props.state.result) : void 0, rootPath = listing === void 0 ? "" : listing.rootPath, currentPath = listing !== void 0 && listing.path !== "" ? listing.path : rootPath, crumbs = [];
+  if (currentPath !== "") {
+    let absolute = currentPath.startsWith("/"), parts = currentPath.split("/").filter(Boolean), accumulated = "";
+    absolute && crumbs.push(
+      props.onNavigate === void 0 ? h("span", { key: "root", className: "att-breadcrumb", "aria-current": currentPath === "/" ? "page" : void 0 }, "/") : h(
+        "button",
+        {
+          key: "root",
+          type: "button",
+          className: "att-breadcrumb",
+          "aria-current": currentPath === "/" ? "page" : void 0,
+          onClick: () => props.onNavigate?.("/"),
+          "data-at-terminal-action": "sftp-crumb",
+          "data-at-terminal-path": "/"
+        },
+        "/"
+      )
+    ), parts.forEach((part, index) => {
+      accumulated = absolute ? `${accumulated}/${part}` : accumulated === "" ? part : `${accumulated}/${part}`;
+      let target = accumulated, isLast = index === parts.length - 1;
+      crumbs.length > 0 && crumbs.push(h("span", { key: `sep-${target}`, className: "att-breadcrumb-sep", "aria-hidden": "true" }, "\u203A")), crumbs.push(
+        props.onNavigate === void 0 || isLast ? h(
+          "span",
+          {
+            key: target,
+            className: "att-breadcrumb",
+            "aria-current": isLast ? "page" : void 0,
+            title: target
+          },
+          part
+        ) : h(
+          "button",
+          {
+            key: target,
+            type: "button",
+            className: "att-breadcrumb",
+            title: target,
+            onClick: () => props.onNavigate?.(target),
+            "data-at-terminal-action": "sftp-crumb",
+            "data-at-terminal-path": target
+          },
+          part
+        )
+      );
+    });
+  }
   return h(
     "div",
-    { className: "att-statusbar", role: "status", "data-at-terminal-sftp-path": text(rootPath) },
+    { className: "att-statusbar", role: "status", "data-at-terminal-sftp-path": text(currentPath) },
     // An unresolved root keeps its own sentence rather than an empty path label:
     // "unknown" and "the empty string" are different answers, and the bar is the
     // only place that knows which one it has.
-    rootPath === "" ? h("span", { className: "att-dir", title: "" }, t("sftp.pathUnknown")) : pathLabel(rootPath),
+    currentPath === "" ? h("span", { className: "att-dir", title: "" }, t("sftp.pathUnknown")) : h("span", { className: "att-breadcrumbs", "aria-label": t("sftp.title") }, ...crumbs),
     listing !== void 0 && listing.kind === "active" ? h("span", { className: "att-chip" }, t("sftp.entryCount", { count: count(listing.entries.length) })) : null
   );
 }
@@ -4718,6 +4993,28 @@ function SftpTree(props) {
       className: "att-content",
       ref: props.scrollRef,
       onScroll: (event) => props.onScrollTop?.(Number(event?.currentTarget?.scrollTop ?? 0)),
+      // Dropping files anywhere on the tree uploads to the directory the tree is rooted at.
+      // The class is toggled directly because this is a pure render function: a `useState` for
+      // a transient drag highlight would make every row re-render on dragover.
+      onDragOver: (event) => {
+        if (props.busy || props.uploading || props.uploadTarget === "") return;
+        let types = event.dataTransfer?.types;
+        (types == null || Array.from(types).includes("Files")) && (event.preventDefault(), event.stopPropagation(), event.currentTarget.classList.add("is-drop-target"));
+      },
+      onDragLeave: (event) => {
+        let next = event.relatedTarget;
+        next != null && event.currentTarget.contains(next) || event.currentTarget.classList.remove("is-drop-target");
+      },
+      onDrop: (event) => {
+        if (event.preventDefault(), event.stopPropagation(), event.currentTarget.classList.remove("is-drop-target"), props.busy || props.uploading || props.uploadTarget === "") return;
+        let items = event.dataTransfer?.items, files = event.dataTransfer?.files, picked = [];
+        for (let index = 0; index < (files?.length ?? 0); index += 1) {
+          if (items?.[index]?.webkitGetAsEntry?.()?.isDirectory === !0) continue;
+          let file = files?.[index];
+          file !== void 0 && picked.push(file);
+        }
+        picked.length > 0 && props.onUpload(picked);
+      },
       ...hostContainer
     },
     renderStatus(t, props),
@@ -4751,6 +5048,7 @@ function renderSftpView(props) {
       "data-at-terminal-sftp-compact": "true",
       style: { display: "flex", flexDirection: "column", minHeight: 0, height: "100%" }
     },
+    props.progress !== null ? renderTransferProgress(t, props.progress) : null,
     SftpTree(props)
   ) : h(
     "div",
@@ -4766,9 +5064,22 @@ function renderSftpView(props) {
     },
     renderToolbar(t, props),
     renderFileActions(t, props),
+    props.progress !== null ? renderTransferProgress(t, props.progress) : null,
     SftpTree(props),
     renderPath(t, props)
   );
+}
+
+// webview/terminal/platform.ts
+function isMacPlatform(nav) {
+  let source = nav ?? (typeof navigator > "u" ? void 0 : navigator);
+  if (source === void 0)
+    return !1;
+  let platform = (source.userAgentData?.platform ?? source.platform ?? "").toLowerCase();
+  return platform !== "" ? /mac|iphone|ipad|ipod/.test(platform) : /mac os x|macintosh|iphone|ipad|ipod/.test((source.userAgent ?? "").toLowerCase());
+}
+function primaryModifierLabel(nav) {
+  return isMacPlatform(nav) ? "\u2318" : "Ctrl";
 }
 
 // src/platform/dsh/client/views/sftpFile.ts
@@ -4789,6 +5100,10 @@ function renderPending2(t, labelKey) {
   );
 }
 function onEditorKeyDown(event, props) {
+  if ((event.metaKey === !0 || event.ctrlKey === !0) && (event.key === "s" || event.key === "S")) {
+    event.preventDefault(), props.pane.kind === "ready" && props.pane.save.kind !== "pending" && !props.pane.file.truncated && props.onSave(!1);
+    return;
+  }
   if (event.key !== "Tab" || event.shiftKey === !0) return;
   event.preventDefault();
   let target = event.currentTarget, start = target.selectionStart, end = target.selectionEnd, value = target.value, next = `${value.slice(0, start)}	${value.slice(end)}`;
@@ -4798,7 +5113,7 @@ function onEditorKeyDown(event, props) {
   };
   typeof requestAnimationFrame == "function" ? requestAnimationFrame(restore) : restore();
 }
-function renderFileStatus(t, file, draft, dirty) {
+function renderFileStatus(t, file, draft, dirty, save) {
   let count2 = lineCount(draft), nodes = [
     h(
       "span",
@@ -4823,11 +5138,19 @@ function renderFileStatus(t, file, draft, dirty) {
     ),
     dirty ? h("span", { key: "dirty", className: "att-chip", "data-at-terminal-sftp-file": "dirty" }, t("sftp.fileDirty")) : h("span", { key: "clean", className: "att-chip", "data-at-terminal-sftp-file": "clean" }, t("sftp.fileClean"))
   ];
-  return h("div", { className: "att-statusbar" }, nodes);
+  return save.kind === "saved" && nodes.push(
+    h(
+      "span",
+      { key: "saved", className: "att-statusbar-note", role: "status", "data-at-terminal-sftp-file": "saved" },
+      t("sftp.fileSaved", { size: sftpFileSize({ size: save.size }) })
+    )
+  ), h("div", { className: "att-statusbar" }, nodes);
 }
 function renderNotices2(t, props, file) {
   let nodes = [];
-  file.truncated && nodes.push(
+  props.downloadFailure !== void 0 && props.downloadFailure !== null && nodes.push(
+    h("div", { key: "download-failed", "data-at-terminal-sftp-download": "failed" }, renderFailure(t, props.downloadFailure))
+  ), file.truncated && nodes.push(
     h(
       "div",
       { key: "truncated", className: "att-banner info", role: "status", "data-at-terminal-sftp-file": "truncated" },
@@ -4877,7 +5200,8 @@ function renderToolbar2(t, props, showNav = !0) {
     // In the split layout the nav is hoisted to a page-wide header above the tree|file row
     // (see renderSftpFileView) so the 终端/文件 switch does not jump into the file pane's
     // toolbar and read as if it belonged to the file. The single-column layout keeps it here.
-    showNav ? renderNav(t, props.mode, props.onMode, "sftp") : null,
+    showNav && props.hideNav !== !0 ? renderNav(t, props.mode, props.onMode, "sftp") : null,
+    props.serverLabel !== void 0 && props.serverLabel !== "" ? h("span", { className: "att-chip" }, props.serverLabel) : null,
     h("div", { className: "att-spacer" }),
     // The file being looked at, as a path. Named here rather than only in a title attribute:
     // a `<textarea>` in a narrow column pushes everything else out of sight, and "which file
@@ -4899,7 +5223,7 @@ function renderToolbar2(t, props, showNav = !0) {
          * because the handler behind it returns early on a non-ready pane, clicking it did
          * nothing visible either. Name the actual cause here, per state.
          */
-        title: canSave ? "" : pane.kind !== "ready" ? t("sftp.fileNotReady") : pane.save.kind === "pending" ? t("sftp.fileSaving") : t("sftp.fileEditBlocked"),
+        title: canSave ? t("sftp.fileSaveHint", { mod: primaryModifierLabel() }) : pane.kind !== "ready" ? t("sftp.fileNotReady") : pane.save.kind === "pending" ? t("sftp.fileSaving") : t("sftp.fileEditBlocked"),
         onClick: () => props.onSave(!1),
         "data-at-terminal-action": "sftp-file-save"
       },
@@ -4937,11 +5261,11 @@ function renderToolbar2(t, props, showNav = !0) {
         key: "download",
         type: "button",
         className: "att-btn",
-        disabled: ready2 && pane.save.kind === "pending",
+        disabled: ready2 && pane.save.kind === "pending" || props.downloading === !0,
         onClick: props.onDownload,
         "data-at-terminal-action": "sftp-file-download"
       },
-      t("sftp.download")
+      props.downloading === !0 ? typeof props.downloadPercent == "number" && props.downloadPercent > 0 ? `${t("sftp.downloading")} ${props.downloadPercent}%` : t("sftp.downloading") : t("sftp.download")
     ),
     h(
       "button",
@@ -4952,7 +5276,7 @@ function renderToolbar2(t, props, showNav = !0) {
         onClick: props.onClose,
         "data-at-terminal-action": "sftp-file-close"
       },
-      t("sftp.fileBack")
+      props.hideNav === !0 ? t("sftp.fileCloseTab") : t("sftp.fileBack")
     )
   );
 }
@@ -4961,6 +5285,7 @@ function renderBody(t, props) {
   if (pane.kind === "pending") return [renderPending2(t, "sftp.filePending")];
   if (pane.kind === "failed")
     return [
+      ...props.downloadFailure !== void 0 && props.downloadFailure !== null ? [h("div", { key: "download-failed", "data-at-terminal-sftp-download": "failed" }, renderFailure(t, props.downloadFailure))] : [],
       h("div", { key: "failed" }, renderFailure(t, pane)),
       h(
         "div",
@@ -4972,7 +5297,14 @@ function renderBody(t, props) {
         ),
         h(
           "button",
-          { key: "download", type: "button", className: "att-btn", onClick: props.onDownload, "data-at-terminal-action": "sftp-file-download-fallback" },
+          {
+            key: "download",
+            type: "button",
+            className: "att-btn",
+            disabled: props.downloading === !0,
+            onClick: props.onDownload,
+            "data-at-terminal-action": "sftp-file-download-fallback"
+          },
           // Offered unconditionally, and it is the useful escape from two of the failures
           // this pane has: a file too large to show, and a binary one. Both are files the
           // user still wants.
@@ -5014,13 +5346,7 @@ function renderBody(t, props) {
       },
       pane.draft
     )
-  ), pane.save.kind === "saved" && nodes.push(
-    h(
-      "div",
-      { key: "saved", className: "att-line", role: "status", "data-at-terminal-sftp-file": "saved" },
-      t("sftp.fileSaved", { size: sftpFileSize({ size: pane.save.size }) })
-    )
-  ), nodes.push(renderFileStatus(t, pane.file, pane.draft, pane.dirty)), nodes);
+  ), nodes.push(renderFileStatus(t, pane.file, pane.draft, pane.dirty, pane.save)), nodes);
 }
 function renderSftpFileView(props) {
   let { t } = props, split = props.split === !0 && props.tree !== void 0 && props.tree !== null, main = h(
@@ -5130,7 +5456,7 @@ function renderSftpFileView(props) {
 }
 
 // src/platform/dsh/client/views/terminalRemote.ts
-var import_react5 = require("react");
+var import_react6 = require("react");
 
 // src/platform/dsh/client/chunkLoader.ts
 var TERMINAL_CHUNK = "./client.xterm.js", STYLES_CHUNK = "./client.styles.js";
@@ -5169,8 +5495,8 @@ function load() {
   ), pending);
 }
 function TerminalView(props) {
-  let [state, setState] = (0, import_react5.useState)(settled);
-  return (0, import_react5.useEffect)(() => {
+  let [state, setState] = (0, import_react6.useState)(settled);
+  return (0, import_react6.useEffect)(() => {
     if (state.status !== "loading") return;
     let cancelled = !1;
     return load().then((next) => {
@@ -5186,50 +5512,42 @@ function TerminalView(props) {
 }
 
 // src/platform/dsh/client/body-session.ts
-function requestedServerId(params) {
-  let value = params.serverId;
-  return typeof value == "string" ? value : "";
-}
 var ANONYMOUS_KEY = "anonymous", rememberedSftpFiles = /* @__PURE__ */ new Map();
 function forgetRememberedSftpFile(tabKey) {
   rememberedSftpFiles.delete(tabKey);
 }
 function AtTerminalSessionBody(props = {}) {
-  let t = import_react6.default.useContext(BodyLocale), key = readTabKey(props) || ANONYMOUS_KEY, openMonitorTab = typeof props.openMonitorTab == "function" ? props.openMonitorTab : void 0, contextMenuValue = props.contextMenus, contextMenus = typeof contextMenuValue == "function" ? contextMenuValue() : contextMenuValue !== null && typeof contextMenuValue == "object" ? contextMenuValue : void 0, useContextMenu = props.useContextMenu, getTriggerProps = contextMenus !== void 0 && typeof useContextMenu == "function" ? useContextMenu().getTriggerProps : void 0, hostMenu = contextMenus !== void 0 && typeof getTriggerProps == "function", params = useTabParams(props), signal = readTabSignal(props), session = useSession(key);
-  import_react6.default.useEffect(() => {
-    retainSessionSignal(session, signal);
-  }, [session, signal]), import_react6.default.useEffect(() => (markSessionActive(key), () => {
+  let t = import_react7.default.useContext(BodyLocale), key = typeof props.tabKey == "string" && props.tabKey !== "" ? props.tabKey : ANONYMOUS_KEY, requested = typeof props.serverId == "string" ? props.serverId : "", openMonitorTab = typeof props.openMonitorTab == "function" ? props.openMonitorTab : void 0, openFileTab = typeof props.openFileTab == "function" ? props.openFileTab : void 0, contextMenuValue = props.contextMenus, contextMenus = typeof contextMenuValue == "function" ? contextMenuValue() : contextMenuValue !== null && typeof contextMenuValue == "object" ? contextMenuValue : void 0, useContextMenu = props.useContextMenu, getTriggerProps = contextMenus !== void 0 && typeof useContextMenu == "function" ? useContextMenu().getTriggerProps : void 0, hostMenu = contextMenus !== void 0 && typeof getTriggerProps == "function", session = useSession(key);
+  import_react7.default.useEffect(() => (markSessionActive(key), () => {
     unmarkSessionActive(key);
-  }), [key]);
-  let requested = requestedServerId(params);
-  import_react6.default.useEffect(() => {
+  }), [key]), import_react7.default.useEffect(() => {
     if (requested !== "") {
       adoptSessionTarget(session, requested);
       return;
     }
     adoptSessionTarget(session, takeSessionSeed(session.createdAt), "seed");
-  }, [session, requested]), import_react6.default.useEffect(() => {
+  }, [session, requested]), import_react7.default.useEffect(() => {
     maybeAutoConnect(session, session.serverId);
-  }, [session, session.serverId]), import_react6.default.useEffect(() => {
+  }, [session, session.serverId]), import_react7.default.useEffect(() => {
     postDiagnostic(
       "info",
-      `at-terminal session body mount key=${key} params=${JSON.stringify(params)} target=${session.serverId} buffered=${session.retainedBytes}/${session.retained.length}`,
+      `at-terminal session body mount key=${key} server=${requested || "(none)"} target=${session.serverId} buffered=${session.retainedBytes}/${session.retained.length}`,
       "session",
       null,
       null
     );
   }, []);
   let serversState = useHostRead("servers.list", 0), servers = serversState.kind === "ok" ? serverViews(serversState.result) : [], { settings, version: settingsVersion } = useUiSettings(), chosen = servers.find((server) => text(server.id) === session.serverId);
-  import_react6.default.useEffect(() => {
+  import_react7.default.useEffect(() => {
     let server = servers.find((entry) => text(entry.id) === session.serverId);
     if (server === void 0) return;
     let badgeKind = session.failure !== null ? "problem" : session.state.kind === "connected" ? "connected" : "connecting";
     publishTabBadge(key, { label: server.label === "" ? server.host : server.label, kind: badgeKind });
   }, [key, servers, session, session.serverId, session.state.kind, session.failure]);
-  let [sftpRevision, setSftpRevision] = import_react6.default.useState(0), [sftpVisited, setSftpVisited] = import_react6.default.useState(session.page === "sftp"), [sftpBusy, setSftpBusy] = import_react6.default.useState(!1), [sftpFailure, setSftpFailure] = import_react6.default.useState(null), [sftpExpanded, setSftpExpanded] = import_react6.default.useState(() => [
+  let [sftpRevision, setSftpRevision] = import_react7.default.useState(0), [sftpVisited, setSftpVisited] = import_react7.default.useState(session.page === "sftp"), [sftpBrowsePath, setSftpBrowsePath] = import_react7.default.useState(null), [sftpBusy, setSftpBusy] = import_react7.default.useState(!1), [sftpFailure, setSftpFailure] = import_react7.default.useState(null), [sftpExpanded, setSftpExpanded] = import_react7.default.useState(() => [
     ...readSftpState(key)?.expanded ?? []
-  ]), [sftpChildren, setSftpChildren] = import_react6.default.useState({}), [sftpFile, setSftpFile] = import_react6.default.useState(null), [sftpSelected, setSftpSelected] = import_react6.default.useState(null), [sftpUploading, setSftpUploading] = import_react6.default.useState(!1), [sftpDownloading, setSftpDownloading] = import_react6.default.useState(!1), [sftpTransferProgress, setSftpTransferProgress] = import_react6.default.useState(null), [sftpNotice, setSftpNotice] = import_react6.default.useState(null), [sftpMenu, setSftpMenu] = import_react6.default.useState(null), [newFileDialog, setNewFileDialog] = import_react6.default.useState(null), sftpUploadTargetRef = import_react6.default.useRef(""), sftpFileInputRef = import_react6.default.useRef(null), sftpRootRef = import_react6.default.useRef(null), [sftpPanelWidth, setSftpPanelWidth] = import_react6.default.useState(0), sftpTierRef = import_react6.default.useRef(null);
-  import_react6.default.useEffect(() => {
+  ]), [sftpChildren, setSftpChildren] = import_react7.default.useState({}), [sftpFile, setSftpFile] = import_react7.default.useState(null), [sftpSelected, setSftpSelected] = import_react7.default.useState(null), [sftpUploading, setSftpUploading] = import_react7.default.useState(!1), [sftpDownloading, setSftpDownloading] = import_react7.default.useState(!1), [sftpTransferProgress, setSftpTransferProgress] = import_react7.default.useState(null), [sftpNotice, setSftpNotice] = import_react7.default.useState(null), [sftpMenu, setSftpMenu] = import_react7.default.useState(null), [newFileDialog, setNewFileDialog] = import_react7.default.useState(null), sftpUploadTargetRef = import_react7.default.useRef(""), sftpFileInputRef = import_react7.default.useRef(null), sftpRootRef = import_react7.default.useRef(null), [sftpPanelWidth, setSftpPanelWidth] = import_react7.default.useState(0), sftpTierRef = import_react7.default.useRef(null);
+  import_react7.default.useEffect(() => {
     let node = sftpRootRef.current;
     if (node === null || typeof ResizeObserver > "u") return;
     let observer = new ResizeObserver((entries) => {
@@ -5244,7 +5562,7 @@ function AtTerminalSessionBody(props = {}) {
       observer.disconnect();
     };
   }, []);
-  let [confirm, setConfirm] = import_react6.default.useState(null);
+  let [confirm, setConfirm] = import_react7.default.useState(null);
   function requestConfirm(request) {
     return new Promise((resolve) => setConfirm({ request, resolve }));
   }
@@ -5252,9 +5570,13 @@ function AtTerminalSessionBody(props = {}) {
     let pending3 = confirm;
     pending3 !== null && (setConfirm(null), pending3.resolve(answer));
   }
-  let sftpMenuFocus = useMenuFocus(sftpMenu !== null, () => setSftpMenu(null)), sftpScope = import_react6.default.useMemo(
-    () => ({ terminalId: session.hostTerminalId, revision: sftpRevision }),
-    [session.hostTerminalId, sftpRevision]
+  let sftpMenuFocus = useMenuFocus(sftpMenu !== null, () => setSftpMenu(null)), sftpScope = import_react7.default.useMemo(
+    () => ({
+      terminalId: session.hostTerminalId,
+      revision: sftpRevision,
+      ...sftpBrowsePath === null ? {} : { path: sftpBrowsePath }
+    }),
+    [session.hostTerminalId, sftpRevision, sftpBrowsePath]
   ), sftpState = useHostRead("sftp.list", sftpRevision, sftpVisited, sftpScope), sftpList = sftpState.kind === "ok" ? sftpListing(sftpState.result) : null;
   async function fetchSftpChildren(path) {
     let terminalId = session.hostTerminalId;
@@ -5274,20 +5596,20 @@ function AtTerminalSessionBody(props = {}) {
     let isOpen = sftpExpanded.includes(path);
     setSftpExpanded(isOpen ? sftpExpanded.filter((value) => value !== path) : [...sftpExpanded, path]), !isOpen && sftpChildren[path] === void 0 && fetchSftpChildren(path);
   }
-  let sftpScrollTopRef = import_react6.default.useRef(readSftpState(key)?.scrollTop ?? 0), sftpScrollRef = import_react6.default.useRef(null);
-  import_react6.default.useEffect(() => {
+  let sftpScrollTopRef = import_react7.default.useRef(readSftpState(key)?.scrollTop ?? 0), sftpScrollRef = import_react7.default.useRef(null);
+  import_react7.default.useEffect(() => {
     saveSftpState(key, { expanded: sftpExpanded, scrollTop: sftpScrollTopRef.current });
-  }, [key, sftpExpanded]), import_react6.default.useEffect(() => {
+  }, [key, sftpExpanded]), import_react7.default.useEffect(() => {
     if (sftpState.kind === "ok")
       for (let path of sftpExpanded)
         sftpChildren[path] === void 0 && fetchSftpChildren(path);
-  }, [sftpState.kind, sftpRevision, sftpExpanded]), import_react6.default.useEffect(() => {
+  }, [sftpState.kind, sftpRevision, sftpExpanded]), import_react7.default.useEffect(() => {
     if (sftpState.kind !== "ok") return;
     let node = sftpScrollRef.current;
     node !== null && (node.scrollTop = sftpScrollTopRef.current);
   }, [sftpState.kind]);
-  let sftpFileRestoredRef = import_react6.default.useRef(!1);
-  import_react6.default.useEffect(() => {
+  let sftpFileRestoredRef = import_react7.default.useRef(!1);
+  import_react7.default.useEffect(() => {
     if (sftpFileRestoredRef.current || (sftpFileRestoredRef.current = !0, session.page !== "sftp" || sftpFile !== null)) return;
     let remembered = rememberedSftpFiles.get(key);
     remembered !== void 0 && openSftpFile(remembered.path, remembered.mode);
@@ -5298,7 +5620,19 @@ function AtTerminalSessionBody(props = {}) {
     ), setSftpFailure(null), setSftpNotice(null), setSftpChildren({}), setSftpRevision((value) => value + 1);
   }
   function openSftpFile(path, mode) {
-    setSftpSelected(path), setSftpFailure(null), rememberedSftpFiles.set(key, { path, mode }), setSftpFile({ kind: "pending", path, mode }), callRpc("sftp.readFile", { path, terminalId: session.hostTerminalId }).then(
+    if (setSftpSelected(path), setSftpFailure(null), openFileTab !== void 0) {
+      let serverLabel = chosen === void 0 ? session.serverId : chosen.label === "" ? chosen.host : chosen.label;
+      openFileTab({
+        sessionId: key,
+        hostTerminalId: session.hostTerminalId,
+        serverId: session.serverId,
+        serverLabel,
+        path,
+        mode
+      });
+      return;
+    }
+    rememberedSftpFiles.set(key, { path, mode }), setSftpFile({ kind: "pending", path, mode }), callRpc("sftp.readFile", { path, terminalId: session.hostTerminalId }).then(
       (result) => {
         let file = sftpFileText(result);
         setSftpFile((current) => current === null || current.kind !== "pending" || current.path !== path ? current : (postDiagnostic("info", `sftp preview opened: ${path} (${mode}, ${file.text.length} chars) at panel ${Math.round(sftpPanelWidth)}px -> ${sftpPanelWidth >= 560 ? "split tree+preview" : "single column"}`, "sftp-preview", null, null), { kind: "ready", path, mode, file, draft: file.text, dirty: !1, save: { kind: "idle" } }));
@@ -5330,7 +5664,7 @@ function AtTerminalSessionBody(props = {}) {
       danger: !0
     }) || (rememberedSftpFiles.delete(key), setSftpFile(null)))();
   }
-  import_react6.default.useEffect(() => {
+  import_react7.default.useEffect(() => {
     if (sftpFile === null || session.page !== "sftp" || typeof document > "u") return;
     let onKeyDown = (event) => {
       event.key !== "Escape" || event.defaultPrevented || confirm !== null || newFileDialog !== null || sftpMenu !== null || (event.preventDefault(), closeSftpFile());
@@ -5346,9 +5680,11 @@ function AtTerminalSessionBody(props = {}) {
   }
   function saveSftpFile(overwrite) {
     let pane = sftpFile;
-    pane === null || pane.kind !== "ready" || (setSftpFile({ ...pane, save: { kind: "pending" } }), callRpc("sftp.writeFile", {
+    if (pane === null || pane.kind !== "ready") return;
+    let savedDraft = pane.draft;
+    setSftpFile({ ...pane, save: { kind: "pending" } }), callRpc("sftp.writeFile", {
       path: pane.path,
-      text: pane.draft,
+      text: savedDraft,
       eol: pane.file.eol,
       expectedSize: pane.file.size,
       expectedModifiedAt: pane.file.modifiedAt,
@@ -5363,8 +5699,8 @@ function AtTerminalSessionBody(props = {}) {
             // The stat the *server* reported, not the size of the buffer: a CRLF file
             // written back is larger than the LF-only text that produced it, and the
             // next save must be checked against what is really there.
-            file: { ...current.file, text: current.draft, size: written.size, modifiedAt: written.modifiedAt },
-            dirty: !1,
+            file: { ...current.file, text: savedDraft, size: written.size, modifiedAt: written.modifiedAt },
+            dirty: current.draft !== savedDraft,
             save: { kind: "saved", size: written.size }
           }
         ), setSftpRevision((value) => value + 1);
@@ -5378,9 +5714,9 @@ function AtTerminalSessionBody(props = {}) {
           }
         );
       }
-    ));
+    );
   }
-  function base64Blob(base64) {
+  function base64Blob2(base64) {
     let bytes;
     if (typeof Uint8Array.fromBase64 == "function")
       bytes = Uint8Array.fromBase64(base64);
@@ -5389,7 +5725,7 @@ function AtTerminalSessionBody(props = {}) {
       bytes = new Uint8Array(binary.length);
       for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
     }
-    return new Blob([bytes], { type: "application/octet-stream" });
+    return new Blob([bytes], { type: "application/x-at-terminal-file" });
   }
   async function saveRemoteBytes(name, base64) {
     let fileActions = fileActionsFrom(props);
@@ -5398,9 +5734,9 @@ function AtTerminalSessionBody(props = {}) {
     try {
       let result = await fileActions.save(
         {
-          read: async () => base64Blob(base64),
+          read: async () => base64Blob2(base64),
           name,
-          mediaType: "application/octet-stream"
+          mediaType: "application/x-at-terminal-file"
         },
         "download"
       );
@@ -5416,7 +5752,7 @@ function AtTerminalSessionBody(props = {}) {
     }
   }
   function downloadSftpFile(path) {
-    let fileName = path.split("/").filter(Boolean).pop() || "remote-file";
+    let fileName = path.split("/").filter(Boolean).pop() || "remote-file", transferId = `sftp-dl-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     setSftpDownloading(!0), setSftpFailure(null), setSftpTransferProgress({
       kind: "download",
       name: fileName,
@@ -5424,24 +5760,24 @@ function AtTerminalSessionBody(props = {}) {
       total: 0,
       percent: 0,
       detail: t("sftp.downloading")
-    }), callRpc(
+    });
+    let stopProgress = listenSftpProgress(transferId, ({ loaded, total, percent }) => {
+      let detail = total > 0 ? `${formatFileSize(loaded)} / ${formatFileSize(total)}` : formatFileSize(loaded);
+      setSftpTransferProgress({
+        kind: "download",
+        name: fileName,
+        loaded,
+        total,
+        percent,
+        detail
+      });
+    });
+    callRpc(
       "sftp.download",
-      { path, terminalId: session.hostTerminalId },
-      {
-        onDownloadProgress: ({ loaded, total, percent }) => {
-          let detail = total > 0 ? `${formatFileSize(loaded)} / ${formatFileSize(total)}` : formatFileSize(loaded);
-          setSftpTransferProgress({
-            kind: "download",
-            name: fileName,
-            loaded,
-            total,
-            percent,
-            detail
-          });
-        }
-      }
+      { path, terminalId: session.hostTerminalId, transferId }
     ).then(
       async (result) => {
+        stopProgress();
         let payload = result ?? {}, name = typeof payload.name == "string" && payload.name !== "" ? payload.name : fileName, size = typeof payload.size == "number" ? payload.size : 0;
         try {
           let outcome = await saveRemoteBytes(
@@ -5471,7 +5807,7 @@ function AtTerminalSessionBody(props = {}) {
         }
       },
       (error) => {
-        setSftpTransferProgress(null), setSftpDownloading(!1), setSftpFailure(asFailure(error));
+        stopProgress(), setSftpTransferProgress(null), setSftpDownloading(!1), setSftpFailure(asFailure(error));
       }
     );
   }
@@ -5494,23 +5830,27 @@ function AtTerminalSessionBody(props = {}) {
       } catch (error) {
         return `${file.name}: ${asFailure(error).message}`;
       }
-      let send = (overwrite) => callRpc(
-        "sftp.upload",
-        { path: target, base64, terminalId: session.hostTerminalId, overwrite },
-        {
-          onUploadProgress: ({ loaded, total, percent }) => {
-            let fileLoaded = Math.min(file.size, Math.round(loaded / total * file.size)), detail = `${totalFiles > 1 ? `(${fileIndex + 1}/${totalFiles}) ` : ""}${formatFileSize(fileLoaded)} / ${formatFileSize(file.size)}`;
-            setSftpTransferProgress({
-              kind: "upload",
-              name: file.name,
-              loaded: fileLoaded,
-              total: file.size,
-              percent,
-              detail
-            });
-          }
+      let send = async (overwrite) => {
+        let transferId = `sftp-ul-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`, stopProgress = listenSftpProgress(transferId, ({ loaded, total, percent }) => {
+          let effectiveTotal = total > 0 ? total : file.size, fileLoaded = effectiveTotal > 0 ? Math.min(file.size, Math.round(loaded / effectiveTotal * file.size)) : file.size, detail = `${totalFiles > 1 ? `(${fileIndex + 1}/${totalFiles}) ` : ""}${formatFileSize(fileLoaded)} / ${formatFileSize(file.size)}`;
+          setSftpTransferProgress({
+            kind: "upload",
+            name: file.name,
+            loaded: fileLoaded,
+            total: file.size,
+            percent,
+            detail
+          });
+        });
+        try {
+          return await callRpc(
+            "sftp.upload",
+            { path: target, base64, terminalId: session.hostTerminalId, overwrite, transferId }
+          );
+        } finally {
+          stopProgress();
         }
-      );
+      };
       try {
         return await send(!1), null;
       } catch (error) {
@@ -5540,9 +5880,17 @@ function AtTerminalSessionBody(props = {}) {
       );
     })();
   }
+  function navigateSftp(path) {
+    setSftpFailure(null), setSftpExpanded([]), setSftpChildren({}), setSftpBrowsePath(path), setSftpRevision((value) => value + 1);
+  }
   async function goUpSftp() {
     setSftpBusy(!0), setSftpFailure(null);
     try {
+      if (sftpBrowsePath !== null) {
+        let current = sftpList?.path || sftpBrowsePath, parent = dirname(current);
+        setSftpExpanded([]), setSftpChildren({}), setSftpBrowsePath(parent === current || parent === "" ? "/" : parent), setSftpRevision((value) => value + 1);
+        return;
+      }
       await callRpc("sftp.goUp", { terminalId: session.hostTerminalId }), setSftpExpanded([]), setSftpChildren({}), setSftpRevision((value) => value + 1);
     } catch (error) {
       setSftpFailure(asFailure(error));
@@ -5557,7 +5905,7 @@ function AtTerminalSessionBody(props = {}) {
     }), setSftpNotice(t("sftp.copiedPath", { path }));
   }
   function sftpTargetFor(row) {
-    let root = sftpList?.rootPath ?? "";
+    let root = sftpList === null ? "" : sftpList.path || sftpList.rootPath;
     if (row.kind === "parent")
       return {
         kind: SFTP_ENTRY_MENU_TARGET,
@@ -5621,7 +5969,7 @@ function AtTerminalSessionBody(props = {}) {
     ];
     return listing.rootPath !== "" && listing.rootPath !== "/" && actions.push({ id: "up", label: t("sftp.goUp"), run: () => void goUpSftp() }), actions.push({ id: "refresh", label: t("toolbar.refresh"), run: () => reloadSftp(!0) }), actions;
   }
-  import_react6.default.useEffect(() => {
+  import_react7.default.useEffect(() => {
     if (hostMenu)
       return setSftpMenuBuilder(key, sftpMenuActions);
   });
@@ -5678,14 +6026,14 @@ function AtTerminalSessionBody(props = {}) {
     let remembered = rememberedSftpFiles.get(key);
     remembered !== void 0 && sftpFile === null && openSftpFile(remembered.path, remembered.mode);
   }
-  let inputHandlerRef = import_react6.default.useRef(() => {
-  }), resizeHandlerRef = import_react6.default.useRef(() => {
-  }), hooksRef = import_react6.default.useRef(null), hooks = hooksRef.current;
+  let inputHandlerRef = import_react7.default.useRef(() => {
+  }), resizeHandlerRef = import_react7.default.useRef(() => {
+  }), hooksRef = import_react7.default.useRef(null), hooks = hooksRef.current;
   hooks === null && (hooks = {
     onInput: (data) => inputHandlerRef.current(data),
     onResize: (rows, cols) => resizeHandlerRef.current(rows, cols)
   }, hooksRef.current = hooks), inputHandlerRef.current = (data) => sendSessionInput(session, data), resizeHandlerRef.current = (rows, cols) => sendSessionResize(session, rows, cols);
-  let engineRef = import_react6.default.useRef(null);
+  let engineRef = import_react7.default.useRef(null);
   function onEngine(engine) {
     let previous = engineRef.current;
     if (engineRef.current = engine, engine === null) {
@@ -5694,7 +6042,7 @@ function AtTerminalSessionBody(props = {}) {
     }
     engine.setEncoding(chosen?.encoding), attachEngine(session, engine);
   }
-  let [trustPending, setTrustPending] = import_react6.default.useState(!1), refusal = refusedHostKey(session);
+  let [trustPending, setTrustPending] = import_react7.default.useState(!1), refusal = refusedHostKey(session);
   function runTrust(action) {
     trustPending || (setTrustPending(!0), action(session).then(
       () => setTrustPending(!1),
@@ -5765,7 +6113,7 @@ function AtTerminalSessionBody(props = {}) {
       t("terminal.closed", { reason: session.reason })
     )
   );
-  let children = [], uploadTarget = sftpList === null ? "" : sftpList.rootPath, sftpSplit = sftpFile !== null && session.page === "sftp" && sftpPanelWidth >= 560, sftpTreeElement = renderSftpView({
+  let children = [], uploadTarget = sftpList === null ? "" : sftpList.path || sftpList.rootPath, sftpSplit = sftpFile !== null && session.page === "sftp" && sftpPanelWidth >= 560, sftpTreeElement = renderSftpView({
     t,
     // With no file open this is the normal page; with one open in the wide layout it is the
     // compact left column. The narrow layout keeps the old "hidden page + full file pane".
@@ -5778,7 +6126,7 @@ function AtTerminalSessionBody(props = {}) {
     // The rows are computed here rather than in the view because the recursion lives in
     // `flattenSftpTree`, which is unit-tested without a DOM; the view only maps rows.
     rows: flattenSftpTree({
-      rootPath: sftpList === null ? "" : sftpList.rootPath,
+      rootPath: sftpList === null ? "" : sftpList.path || sftpList.rootPath,
       entries: sftpList === null ? [] : sftpList.entries,
       expanded: sftpExpanded,
       children: sftpChildren,
@@ -5794,6 +6142,7 @@ function AtTerminalSessionBody(props = {}) {
     },
     onToggle: toggleSftpDirectory,
     onGoUp: () => void goUpSftp(),
+    onNavigate: navigateSftp,
     onRefresh: () => reloadSftp(!0),
     selectedPath: sftpSelected,
     onSelect: setSftpSelected,
@@ -5814,7 +6163,7 @@ function AtTerminalSessionBody(props = {}) {
     onRowContextMenu: (event, row) => {
       let listing = sftpList;
       if (listing === null || listing.kind !== "active") return;
-      let targetDir = listing.rootPath;
+      let targetDir = listing.path || listing.rootPath;
       if (row.kind === "entry") {
         let entry = row.entry;
         entry.type === "directory" ? targetDir = entry.path : (targetDir = dirname(entry.path), setSftpSelected(entry.path));
@@ -5831,7 +6180,7 @@ function AtTerminalSessionBody(props = {}) {
       listing === null || listing.kind !== "active" || setSftpMenu({
         x: event.clientX,
         y: event.clientY,
-        targetDir: listing.rootPath
+        targetDir: listing.path || listing.rootPath
       });
     }
   });
@@ -5902,7 +6251,7 @@ function AtTerminalSessionBody(props = {}) {
           menuItem("delete", t("sftp.delete"), () => deleteRemoteItem(entry.path, entry.name), !0)
         );
       } else {
-        let canGoUp = sftpList !== null && sftpList.rootPath !== "" && sftpList.rootPath !== "/";
+        let currentDir = sftpList === null ? "" : sftpList.path || sftpList.rootPath, canGoUp = currentDir !== "" && currentDir !== "/";
         menuItems.push(
           menuItem("new-file", t("sftp.newFile"), () => openNewFileDialog(sftpMenu.targetDir)),
           menuItem("upload", t("sftp.upload"), () => triggerUpload(sftpMenu.targetDir))
@@ -6028,6 +6377,8 @@ function AtTerminalSessionBody(props = {}) {
       // this exact function (see the document listener above).
       onClose: closeSftpFile,
       onDownload: () => downloadSftpFile(sftpFile.path),
+      downloading: sftpDownloading,
+      downloadPercent: sftpTransferProgress?.kind === "download" ? sftpTransferProgress.percent : void 0,
       // Wide layout: the tree node built above is rendered as the left column. Narrow:
       // `null`, so the file pane keeps the page to itself exactly as before U3.
       tree: sftpSplit ? sftpTreeElement : null,
@@ -6067,11 +6418,11 @@ function AtTerminalSessionBody(props = {}) {
       onConfirm: () => answerConfirm(!0),
       onClose: () => answerConfirm(!1)
     })
-  ), import_react6.default.useEffect(() => {
+  ), import_react7.default.useEffect(() => {
     postBodyRendered(key, session.page);
   }, [key, session.page]), h(
     "div",
-    { className: "att-root", "data-at-terminal-body": session.page, ref: sftpRootRef },
+    { className: "att-root att-workspace-surface", "data-at-terminal-body": session.page, ref: sftpRootRef },
     children
   );
 }
@@ -6079,18 +6430,209 @@ function postBodyRendered(key, page) {
   postDiagnostic("info", `at-terminal body rendered tab=${key} page=${page}`, "body", null, null);
 }
 
-// src/platform/dsh/client/views/monitorPane.ts
-var import_react9 = require("react");
+// src/platform/dsh/client/views/toolCall.ts
+var import_react8 = require("react");
+var TOOL_RUN_REMOTE_COMMAND = "at_terminal_run_remote_command";
+function asLoose(value) {
+  return typeof value == "object" && value !== null ? value : null;
+}
+function readString(source, key) {
+  let value = source?.[key];
+  return typeof value == "string" ? value : "";
+}
+function resultText(block) {
+  let content = asLoose(block)?.content;
+  if (!Array.isArray(content)) return "";
+  let parts = [];
+  for (let entry of content) {
+    let item = asLoose(entry);
+    item?.type === "text" && typeof item.text == "string" && parts.push(item.text);
+  }
+  return parts.join(`
+`);
+}
+function parseStructuredResult(text2) {
+  let trimmed = text2.trim();
+  if (!trimmed.startsWith("{")) return null;
+  let value;
+  try {
+    value = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  let source = asLoose(value);
+  return source === null || !(typeof source.command == "string" || typeof source.stdout == "string" || typeof source.exitCode == "number" || typeof source.durationMs == "number") ? null : {
+    serverId: readString(source, "serverId") || readString(source, "serverLabel"),
+    command: readString(source, "command"),
+    exitCode: typeof source.exitCode == "number" ? source.exitCode : null,
+    signal: typeof source.signal == "string" ? source.signal : null,
+    durationMs: typeof source.durationMs == "number" ? source.durationMs : null,
+    timedOut: source.timedOut === !0,
+    truncated: source.truncated === !0,
+    stdout: readString(source, "stdout"),
+    stderr: readString(source, "stderr")
+  };
+}
+var HEADER = /^\[([^\]]*)\]\s+(?:exit\s+(-?\d+)|signal\s+(\S+))\s+\((\d+)ms\)([^:]*)/, FENCE_LINE = /^\s*```[^\n]*$/;
+function splitOutput(body) {
+  let lines = body.split(`
+`);
+  lines.length > 0 && FENCE_LINE.test(lines[0]) && lines.shift(), lines.length > 0 && FENCE_LINE.test(lines[lines.length - 1]) && lines.pop();
+  let at = lines.indexOf("[stderr]");
+  return at === -1 ? { stdout: lines.join(`
+`), stderr: "" } : { stdout: lines.slice(0, at).join(`
+`), stderr: lines.slice(at + 1).join(`
+`) };
+}
+function parseRemoteCommandOutput(text2) {
+  if (typeof text2 != "string" || text2 === "") return null;
+  let structured = parseStructuredResult(text2);
+  if (structured !== null) return structured;
+  let nl = text2.indexOf(`
+`), head = (nl === -1 ? text2 : text2.slice(0, nl)).trim(), body = nl === -1 ? "" : text2.slice(nl + 1), matched = HEADER.exec(head);
+  if (matched === null) return null;
+  let flags = matched[5] ?? "";
+  return {
+    serverId: matched[1] ?? "",
+    command: "",
+    exitCode: matched[2] === void 0 ? null : Number(matched[2]),
+    signal: matched[3] === void 0 ? null : matched[3],
+    durationMs: matched[4] === void 0 ? null : Number(matched[4]),
+    timedOut: /\btimed_out\b/.test(flags),
+    truncated: /\btruncated\b/.test(flags),
+    ...splitOutput(body)
+  };
+}
+function rawArgs(block) {
+  let source = asLoose(block);
+  if (source === null) return null;
+  let raw = "kind" in source ? source.call?.argsRaw : source.argsRaw;
+  return typeof raw == "string" ? raw : null;
+}
+function argsOf(block) {
+  let raw = rawArgs(block);
+  if (raw === null) return null;
+  let value;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  let source = asLoose(value);
+  return source === null || Array.isArray(value) ? null : source;
+}
+function commandOf(args, output) {
+  let fromArgs = args === null ? "" : readString(args, "command");
+  return fromArgs !== "" ? fromArgs : output === null ? "" : output.command;
+}
+function serverOf(args, output) {
+  return output !== null && output.serverId !== "" ? output.serverId : args === null ? "" : readString(args, "serverId");
+}
+var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function displayServer(id) {
+  return id === "" ? "" : UUID.test(id) ? `${id.slice(0, 8)}\u2026` : id;
+}
+function stateOf(block) {
+  let source = asLoose(block);
+  return source === null ? "preparing" : "kind" in source ? source.error?.code === "interrupted" ? "stopped" : source.isError === !0 ? "error" : "ok" : source.phase === "preparing" ? "preparing" : "running";
+}
+function formatDuration(ms) {
+  if (ms === null || !Number.isFinite(ms)) return "";
+  if (ms < 1e3) return `${Math.round(ms)}ms`;
+  let seconds = ms / 1e3;
+  return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)}s`;
+}
+function statusText(t, state) {
+  return t(state === "preparing" ? "tool.command.statusPreparing" : state === "running" ? "tool.command.statusRunning" : state === "error" ? "tool.command.statusError" : state === "stopped" ? "tool.command.statusStopped" : "tool.command.statusOk");
+}
+function exitLabel(t, output) {
+  return output === null ? "" : output.exitCode !== null ? t("tool.command.exit", { code: String(output.exitCode) }) : output.signal !== null ? t("tool.command.signal", { signal: output.signal }) : "";
+}
+function AtTerminalCommandRow(props) {
+  let { t } = props, block = props.block ?? null, state = stateOf(block), text2 = resultText(block), output = parseRemoteCommandOutput(text2), args = argsOf(block), command = commandOf(args, output), server = displayServer(serverOf(args, output)) || t("tool.command.noServer"), live = state === "preparing" || state === "running", expandable = !live && (output !== null || text2 !== "" || command !== ""), useDisclosure = props.useDisclosure ?? (() => ({ expanded: !1, toggle: () => {
+  } })), { expanded, toggle } = useDisclosure(), [copied, setCopied] = (0, import_react8.useState)(!1), open = expandable && expanded, onKeyDown = (event) => {
+    event.key !== "Enter" && event.key !== " " && event.key !== "Spacebar" || (event.preventDefault?.(), toggle());
+  }, leading = open ? chevronUpRegular({ className: "att-tool-chevron", size: 14 }) : expandable ? chevronDownRegular({ className: "att-tool-chevron", size: 14 }) : terminalRegular({ className: "att-tool-icon", size: 14 }), summary = live ? t(state === "preparing" ? "tool.command.preparing" : "tool.command.running") : command === "" ? t("tool.command.noCommand") : `$ ${command}`, label = exitLabel(t, output), duration = formatDuration(output === null ? null : output.durationMs), stdout = output === null ? "" : output.stdout, stderr = output === null ? "" : output.stderr, onCopy = () => {
+    let payload = [stdout, stderr].filter((part) => part !== "").join(`
+`), clipboard = globalThis.navigator?.clipboard;
+    typeof clipboard?.writeText == "function" && (clipboard.writeText(payload), setCopied(!0), typeof window < "u" && window.setTimeout(() => setCopied(!1), 1200));
+  }, flags = [];
+  output !== null && output.timedOut && flags.push(h("div", { key: "timedOut", className: "att-tool-flag" }, t("tool.command.timedOut"))), output !== null && output.truncated && flags.push(h("div", { key: "truncated", className: "att-tool-flag" }, t("tool.command.truncated")));
+  let stream = (key, name, body, isError) => h(
+    "div",
+    { key, className: "att-tool-section" },
+    h("span", { className: "att-tool-label" }, t(name)),
+    h(
+      "pre",
+      { className: "att-tool-out", "data-error": isError ? "true" : "false" },
+      body === "" ? t("tool.command.noOutput") : body
+    )
+  );
+  return h(
+    "div",
+    { className: "att-tool-card", "data-at-terminal-tool": TOOL_RUN_REMOTE_COMMAND, "data-state": state },
+    h(
+      "div",
+      {
+        className: "att-tool-row",
+        "data-expandable": expandable ? "true" : "false",
+        role: expandable ? "button" : void 0,
+        tabIndex: expandable ? 0 : void 0,
+        "aria-expanded": expandable ? open : void 0,
+        onClick: expandable ? toggle : void 0,
+        onKeyDown: expandable ? onKeyDown : void 0
+      },
+      h("span", { className: "att-tool-leading" }, leading),
+      // The colour and the chevron are the only other carriers of this, and both are decorative
+      // to a screen reader — so the state is a real, hidden word rather than a title attribute.
+      h("span", { className: "att-tool-sr" }, statusText(t, state)),
+      h("span", { className: "att-tool-server" }, server),
+      h("span", { className: "att-tool-sep", "aria-hidden": "true" }),
+      h("span", { className: "att-tool-summary" }, summary),
+      label === "" ? null : h("span", { className: "att-tool-badge", "data-error": state === "error" || state === "stopped" ? "true" : "false" }, label),
+      duration === "" ? null : h("span", { className: "att-tool-duration" }, duration)
+    ),
+    open ? h(
+      "div",
+      { className: "att-tool-body" },
+      flags.length === 0 ? null : h("div", { className: "att-tool-flags" }, ...flags),
+      // A result that parsed is shown as its two streams. One that did not is shown as the
+      // text the Host holds — the fallback is never a blank body, because a card that opens
+      // onto nothing is more alarming than the flattened JSON it replaced.
+      output === null ? stream("raw", "tool.command.raw", text2, state === "error") : [
+        stream("stdout", "tool.command.stdout", stdout, !1),
+        ...stderr === "" ? [] : [stream("stderr", "tool.command.stderr", stderr, !0)]
+      ],
+      h(
+        "div",
+        { className: "att-tool-actions" },
+        h(
+          "button",
+          {
+            type: "button",
+            className: "att-btn att-tool-copy",
+            onClick: onCopy,
+            "data-at-terminal-action": "tool-copy"
+          },
+          t(copied ? "tool.command.copied" : "tool.command.copy")
+        )
+      )
+    ) : null
+  );
+}
+
+// src/platform/dsh/client/views/monitorHud.ts
+var import_react11 = require("react");
 
 // src/platform/dsh/client/views/monitorHardware.ts
-var import_react7 = require("react");
+var import_react9 = require("react");
 function HardwareMonitorView(props) {
-  let { t, metrics, loading, onRefresh } = props, [expandedMount, setExpandedMount] = (0, import_react7.useState)(null);
+  let { t, metrics, loading, onRefresh } = props, [expandedMount, setExpandedMount] = (0, import_react9.useState)(null);
   if (!metrics && loading)
     return h(
       "div",
       { className: "att-monitor-card", role: "region", "aria-label": t("monitor.tab.hardware") },
-      h("div", null, t("servers.pending"))
+      h("div", null, t("monitor.pending"))
     );
   let cpu = metrics?.cpu ?? { usagePercent: 0, cores: [0], loadAvg: [0, 0, 0] }, memory = metrics?.memory ?? { totalBytes: 0, usedBytes: 0, freeBytes: 0 }, disk = metrics?.disk ?? { mounts: [] }, network = metrics?.network ?? { rxBytesPerSec: 0, txBytesPerSec: 0 }, processes = metrics?.processes ?? [], memUsedPercent = memory.totalBytes > 0 ? Math.min(100, Math.round(memory.usedBytes / memory.totalBytes * 100)) : 0, cpuWarnLevel = cpu.usagePercent > 85 ? "error" : cpu.usagePercent > 70 ? "warn" : "normal", memWarnLevel = memUsedPercent > 85 ? "error" : memUsedPercent > 70 ? "warn" : "normal", staleNote = metrics?.stale === !0 ? h(
     "div",
@@ -6256,6 +6798,15 @@ function HardwareMonitorView(props) {
         "table",
         { className: "att-monitor-table", "aria-label": t("monitor.ps.title") },
         h(
+          "colgroup",
+          null,
+          h("col", { style: { width: "10%" } }),
+          h("col", { style: { width: "14%" } }),
+          h("col", { style: { width: "12%" } }),
+          h("col", { style: { width: "12%" } }),
+          h("col", { style: { width: "52%" } })
+        ),
+        h(
           "thead",
           null,
           h(
@@ -6279,7 +6830,11 @@ function HardwareMonitorView(props) {
               h("td", null, proc.user),
               h("td", null, `${proc.cpuPercent.toFixed(1)}%`),
               h("td", null, `${proc.memPercent.toFixed(1)}%`),
-              h("td", { style: { fontFamily: "monospace" } }, proc.command)
+              h(
+                "td",
+                { style: { fontFamily: "monospace", minWidth: 0 } },
+                h("span", { className: "att-clip-line", title: proc.command }, proc.command)
+              )
             )
           )
         )
@@ -6289,7 +6844,7 @@ function HardwareMonitorView(props) {
 }
 
 // src/platform/dsh/client/views/monitorAgent.ts
-var import_react8 = require("react");
+var import_react10 = require("react");
 
 // src/platform/dsh/client/localeFormat.ts
 var hostLocale;
@@ -6331,7 +6886,7 @@ function actionStatusBadge(t, status) {
     {
       className: `att-monitor-badge ${status === "running" ? "att-monitor-badge-running" : status === "confirmation_waiting" ? "att-monitor-badge-waiting" : status === "success" ? "att-monitor-badge-success" : "att-monitor-badge-denied"}`
     },
-    status === "running" && h("span", { className: "att-monitor-badge-pulse-dot" }),
+    (status === "running" || status === "confirmation_waiting") && h("span", { className: "att-monitor-badge-pulse-dot" }),
     t(`monitor.status.${status === "confirmation_waiting" ? "waiting" : status}`)
   );
 }
@@ -6361,12 +6916,12 @@ function needsCommandDisclosure(command) {
   return needsTextDisclosure(command, 24);
 }
 function AgentMonitorView(props) {
-  let { t, snapshot, loading, onRefresh, history } = props, [showHistory, setShowHistory] = (0, import_react8.useState)(!1), [expandedAuditId, setExpandedAuditId] = (0, import_react8.useState)(null);
+  let { t, snapshot, loading, onRefresh, history } = props, [showHistory, setShowHistory] = (0, import_react10.useState)(!1), [expandedAuditId, setExpandedAuditId] = (0, import_react10.useState)(null);
   if (!snapshot && loading)
     return h(
       "div",
       { className: "att-monitor-card", role: "region", "aria-label": t("monitor.tab.agent") },
-      h("div", null, t("servers.pending"))
+      h("div", null, t("monitor.pending"))
     );
   let current = snapshot?.currentAction, recentAudits = snapshot?.recentAudits ?? [], activeTransfers = snapshot?.activeTransfers ?? [], audits = selectAuditRows(recentAudits, history, showHistory), hasHistory = !!(history && history.length > RECENT_AUDIT_ROWS), activeActions = snapshot?.activeActions ?? [];
   return h(
@@ -6440,7 +6995,7 @@ function AgentMonitorView(props) {
               "div",
               { style: { display: "flex", justifyContent: "space-between", fontSize: "11px" } },
               h("span", null, `[${tx.type.toUpperCase()}] ${tx.filename}`),
-              h("span", { color: "var(--dsw-alias-label-secondary)" }, `${tx.progressPercent}% (${formatThroughput(tx.bytesPerSec)})`)
+              h("span", { style: { color: "var(--dsw-alias-label-secondary)" } }, `${tx.progressPercent}% (${formatThroughput(tx.bytesPerSec)})`)
             ),
             h(
               "div",
@@ -6570,376 +7125,7 @@ function AgentMonitorView(props) {
   );
 }
 
-// src/platform/dsh/client/views/monitorPane.ts
-function AtTerminalMonitorBody(props) {
-  let { t, useTabInfo } = props, tabInfo = useTabInfo ? useTabInfo() : void 0, initialTarget = tabInfo?.tab?.navigation?.params?.target ?? "hardware", initialServerId = tabInfo?.tab?.navigation?.params?.serverId ?? "", [activeTab, setActiveTab] = (0, import_react9.useState)(initialTarget), [servers, setServers] = (0, import_react9.useState)([]), [selectedServerId, setSelectedServerId] = (0, import_react9.useState)(initialServerId), [metrics, setMetrics] = (0, import_react9.useState)(null), [snapshot, setSnapshot] = (0, import_react9.useState)(null), [loading, setLoading] = (0, import_react9.useState)(!0), hud = props.hud, [hudVisible, setHudVisible] = (0, import_react9.useState)(() => hud?.isVisible() ?? !1);
-  (0, import_react9.useEffect)(() => {
-    if (hud)
-      return setHudVisible(hud.isVisible()), hud.subscribe(setHudVisible);
-  }, [hud]), (0, import_react9.useEffect)(() => {
-    let unmounted = !1;
-    return callRpc("servers.list", {}).then((res) => {
-      if (!unmounted && res?.servers) {
-        let list = res.servers;
-        if (setServers(list), !selectedServerId) {
-          let connected = list.find((entry) => entry.connected === !0);
-          setSelectedServerId(connected?.id ?? "");
-        }
-      }
-    }).catch(() => {
-    }), () => {
-      unmounted = !0;
-    };
-  }, []), (0, import_react9.useEffect)(() => {
-    let navTarget = tabInfo?.tab?.navigation?.params?.target;
-    (navTarget === "hardware" || navTarget === "agent_execution") && setActiveTab(navTarget);
-    let navServerId = tabInfo?.tab?.navigation?.params?.serverId;
-    navServerId && setSelectedServerId(navServerId);
-  }, [tabInfo?.tab?.navigation?.params?.target, tabInfo?.tab?.navigation?.params?.serverId]);
-  let refresh = async () => {
-    !metrics && !snapshot && setLoading(!0);
-    try {
-      let [m, s] = await Promise.all([
-        getHardwareMetricsRpc(selectedServerId || void 0).catch(() => null),
-        getAgentExecutionStatusRpc(10).catch(() => null)
-      ]);
-      setMetrics(m), setSnapshot(s);
-    } finally {
-      setLoading(!1);
-    }
-  };
-  (0, import_react9.useEffect)(() => {
-    refresh();
-    let timer = setInterval(() => {
-      refresh();
-    }, 3e3);
-    return () => {
-      clearInterval(timer);
-    };
-  }, [selectedServerId]);
-  let onTabKeyDown = (e) => {
-    let at = activeTab === "hardware" ? 0 : 1, next = e.key === "ArrowRight" ? (at + 1) % 2 : e.key === "ArrowLeft" ? (at + 2 - 1) % 2 : e.key === "Home" ? 0 : e.key === "End" ? 1 : null;
-    if (next === null) return;
-    e.preventDefault(), setActiveTab(next === 0 ? "hardware" : "agent_execution");
-    let el = document.getElementById(next === 0 ? "att-monitor-tab-hardware" : "att-monitor-tab-agent");
-    el !== null && el.focus();
-  };
-  return h(
-    "div",
-    {
-      className: "att-monitor-container",
-      role: "region",
-      "aria-label": t("monitor.title")
-    },
-    // Toolbar Header
-    h(
-      "div",
-      { className: "att-monitor-header" },
-      h(
-        "div",
-        { className: "att-monitor-nav", role: "tablist", "aria-label": t("monitor.title") },
-        h(
-          "button",
-          {
-            id: "att-monitor-tab-hardware",
-            type: "button",
-            className: "att-monitor-tab-btn",
-            role: "tab",
-            "aria-selected": activeTab === "hardware",
-            "aria-controls": "att-monitor-tabpanel",
-            tabIndex: activeTab === "hardware" ? 0 : -1,
-            "data-active": activeTab === "hardware" ? "true" : "false",
-            onClick: () => setActiveTab("hardware"),
-            onKeyDown: onTabKeyDown
-          },
-          gaugeRegular({ size: 14 }),
-          t("monitor.tab.hardware")
-        ),
-        h(
-          "button",
-          {
-            id: "att-monitor-tab-agent",
-            type: "button",
-            className: "att-monitor-tab-btn",
-            role: "tab",
-            "aria-selected": activeTab === "agent_execution",
-            "aria-controls": "att-monitor-tabpanel",
-            tabIndex: activeTab === "agent_execution" ? 0 : -1,
-            "data-active": activeTab === "agent_execution" ? "true" : "false",
-            onClick: () => setActiveTab("agent_execution"),
-            onKeyDown: onTabKeyDown
-          },
-          boltRegular({ size: 14 }),
-          t("monitor.tab.agent")
-        )
-      ),
-      h(
-        "div",
-        { style: { display: "flex", alignItems: "center", gap: "8px" } },
-        activeTab === "hardware" && h(
-          "label",
-          { style: { fontSize: "12px", display: "flex", alignItems: "center", gap: "4px" } },
-          t("monitor.server"),
-          h(
-            "select",
-            {
-              className: "att-select",
-              style: { padding: "2px 6px", fontSize: "12px" },
-              value: selectedServerId,
-              onChange: (e) => setSelectedServerId(e.target.value)
-            },
-            // `''` is the local machine. It is first and always present so a user with no live
-            // terminal has somewhere to land, and so the local view is reachable deliberately
-            // even while remote servers exist.
-            h("option", { value: "" }, t("monitor.hud.local")),
-            ...servers.map((s) => h("option", { key: s.id, value: s.id }, s.label || s.host))
-          )
-        ),
-        h(
-          "button",
-          {
-            className: "att-nav-btn att-icon-btn",
-            title: t("monitor.refresh"),
-            "aria-label": t("monitor.refresh"),
-            onClick: () => void refresh()
-          },
-          refreshRegular({ size: 16 })
-        ),
-        /**
-         * The floating window, on or off.
-         *
-         * `aria-pressed` rather than a changing label alone: screen readers announce the state, and
-         * the title says what the click will do — both, because a tooltip that only appears on
-         * hover is not a state.
-         */
-        hud && h(
-          "button",
-          {
-            className: `att-nav-btn att-icon-btn${hudVisible ? " is-active" : ""}`,
-            title: t(hudVisible ? "monitor.hud.paneHide" : "monitor.hud.paneShow"),
-            "aria-label": t(hudVisible ? "monitor.hud.paneHide" : "monitor.hud.paneShow"),
-            "aria-pressed": hudVisible ? "true" : "false",
-            onClick: () => hud.toggle()
-          },
-          gaugeRegular({ size: 16 })
-        )
-      )
-    ),
-    // Tab Body Content
-    h(
-      "div",
-      {
-        id: "att-monitor-tabpanel",
-        role: "tabpanel",
-        "aria-labelledby": activeTab === "hardware" ? "att-monitor-tab-hardware" : "att-monitor-tab-agent"
-      },
-      activeTab === "hardware" ? h(HardwareMonitorView, { t, metrics, loading, onRefresh: refresh }) : h(AgentMonitorView, { t, snapshot, loading, onRefresh: refresh })
-    )
-  );
-}
-function AtTerminalMonitorTitle(props) {
-  let { t } = props;
-  return h(
-    "span",
-    { className: "att-tab-title" },
-    gaugeRegular({ size: 14 }),
-    h("span", { className: "att-tab-title-text" }, t("monitor.title"))
-  );
-}
-
-// src/platform/dsh/client/views/toolCall.ts
-var import_react10 = require("react");
-var TOOL_RUN_REMOTE_COMMAND = "at_terminal_run_remote_command";
-function asLoose(value) {
-  return typeof value == "object" && value !== null ? value : null;
-}
-function readString(source, key) {
-  let value = source?.[key];
-  return typeof value == "string" ? value : "";
-}
-function resultText(block) {
-  let content = asLoose(block)?.content;
-  if (!Array.isArray(content)) return "";
-  let parts = [];
-  for (let entry of content) {
-    let item = asLoose(entry);
-    item?.type === "text" && typeof item.text == "string" && parts.push(item.text);
-  }
-  return parts.join(`
-`);
-}
-function parseStructuredResult(text2) {
-  let trimmed = text2.trim();
-  if (!trimmed.startsWith("{")) return null;
-  let value;
-  try {
-    value = JSON.parse(trimmed);
-  } catch {
-    return null;
-  }
-  let source = asLoose(value);
-  return source === null || !(typeof source.command == "string" || typeof source.stdout == "string" || typeof source.exitCode == "number" || typeof source.durationMs == "number") ? null : {
-    serverId: readString(source, "serverId") || readString(source, "serverLabel"),
-    command: readString(source, "command"),
-    exitCode: typeof source.exitCode == "number" ? source.exitCode : null,
-    signal: typeof source.signal == "string" ? source.signal : null,
-    durationMs: typeof source.durationMs == "number" ? source.durationMs : null,
-    timedOut: source.timedOut === !0,
-    truncated: source.truncated === !0,
-    stdout: readString(source, "stdout"),
-    stderr: readString(source, "stderr")
-  };
-}
-var HEADER = /^\[([^\]]*)\]\s+(?:exit\s+(-?\d+)|signal\s+(\S+))\s+\((\d+)ms\)([^:]*)/, FENCE_LINE = /^\s*```[^\n]*$/;
-function splitOutput(body) {
-  let lines = body.split(`
-`);
-  lines.length > 0 && FENCE_LINE.test(lines[0]) && lines.shift(), lines.length > 0 && FENCE_LINE.test(lines[lines.length - 1]) && lines.pop();
-  let at = lines.indexOf("[stderr]");
-  return at === -1 ? { stdout: lines.join(`
-`), stderr: "" } : { stdout: lines.slice(0, at).join(`
-`), stderr: lines.slice(at + 1).join(`
-`) };
-}
-function parseRemoteCommandOutput(text2) {
-  if (typeof text2 != "string" || text2 === "") return null;
-  let structured = parseStructuredResult(text2);
-  if (structured !== null) return structured;
-  let nl = text2.indexOf(`
-`), head = (nl === -1 ? text2 : text2.slice(0, nl)).trim(), body = nl === -1 ? "" : text2.slice(nl + 1), matched = HEADER.exec(head);
-  if (matched === null) return null;
-  let flags = matched[5] ?? "";
-  return {
-    serverId: matched[1] ?? "",
-    command: "",
-    exitCode: matched[2] === void 0 ? null : Number(matched[2]),
-    signal: matched[3] === void 0 ? null : matched[3],
-    durationMs: matched[4] === void 0 ? null : Number(matched[4]),
-    timedOut: /\btimed_out\b/.test(flags),
-    truncated: /\btruncated\b/.test(flags),
-    ...splitOutput(body)
-  };
-}
-function rawArgs(block) {
-  let source = asLoose(block);
-  if (source === null) return null;
-  let raw = "kind" in source ? source.call?.argsRaw : source.argsRaw;
-  return typeof raw == "string" ? raw : null;
-}
-function argsOf(block) {
-  let raw = rawArgs(block);
-  if (raw === null) return null;
-  let value;
-  try {
-    value = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  let source = asLoose(value);
-  return source === null || Array.isArray(value) ? null : source;
-}
-function commandOf(args, output) {
-  let fromArgs = args === null ? "" : readString(args, "command");
-  return fromArgs !== "" ? fromArgs : output === null ? "" : output.command;
-}
-function serverOf(args, output) {
-  return output !== null && output.serverId !== "" ? output.serverId : args === null ? "" : readString(args, "serverId");
-}
-var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-function displayServer(id) {
-  return id === "" ? "" : UUID.test(id) ? `${id.slice(0, 8)}\u2026` : id;
-}
-function stateOf(block) {
-  let source = asLoose(block);
-  return source === null ? "preparing" : "kind" in source ? source.error?.code === "interrupted" ? "stopped" : source.isError === !0 ? "error" : "ok" : source.phase === "preparing" ? "preparing" : "running";
-}
-function formatDuration(ms) {
-  if (ms === null || !Number.isFinite(ms)) return "";
-  if (ms < 1e3) return `${Math.round(ms)}ms`;
-  let seconds = ms / 1e3;
-  return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)}s`;
-}
-function statusText(t, state) {
-  return t(state === "preparing" ? "tool.command.statusPreparing" : state === "running" ? "tool.command.statusRunning" : state === "error" ? "tool.command.statusError" : state === "stopped" ? "tool.command.statusStopped" : "tool.command.statusOk");
-}
-function exitLabel(t, output) {
-  return output === null ? "" : output.exitCode !== null ? t("tool.command.exit", { code: String(output.exitCode) }) : output.signal !== null ? t("tool.command.signal", { signal: output.signal }) : "";
-}
-function AtTerminalCommandRow(props) {
-  let { t } = props, block = props.block ?? null, state = stateOf(block), text2 = resultText(block), output = parseRemoteCommandOutput(text2), args = argsOf(block), command = commandOf(args, output), server = displayServer(serverOf(args, output)) || t("tool.command.noServer"), live = state === "preparing" || state === "running", expandable = !live && (output !== null || text2 !== "" || command !== ""), useDisclosure = props.useDisclosure ?? (() => ({ expanded: !1, toggle: () => {
-  } })), { expanded, toggle } = useDisclosure(), [copied, setCopied] = (0, import_react10.useState)(!1), open = expandable && expanded, onKeyDown = (event) => {
-    event.key !== "Enter" && event.key !== " " && event.key !== "Spacebar" || (event.preventDefault?.(), toggle());
-  }, leading = open ? chevronUpRegular({ className: "att-tool-chevron", size: 14 }) : expandable ? chevronDownRegular({ className: "att-tool-chevron", size: 14 }) : terminalRegular({ className: "att-tool-icon", size: 14 }), summary = live ? t(state === "preparing" ? "tool.command.preparing" : "tool.command.running") : command === "" ? t("tool.command.noCommand") : `$ ${command}`, label = exitLabel(t, output), duration = formatDuration(output === null ? null : output.durationMs), stdout = output === null ? "" : output.stdout, stderr = output === null ? "" : output.stderr, onCopy = () => {
-    let payload = [stdout, stderr].filter((part) => part !== "").join(`
-`), clipboard = globalThis.navigator?.clipboard;
-    typeof clipboard?.writeText == "function" && (clipboard.writeText(payload), setCopied(!0), typeof window < "u" && window.setTimeout(() => setCopied(!1), 1200));
-  }, flags = [];
-  output !== null && output.timedOut && flags.push(h("div", { key: "timedOut", className: "att-tool-flag" }, t("tool.command.timedOut"))), output !== null && output.truncated && flags.push(h("div", { key: "truncated", className: "att-tool-flag" }, t("tool.command.truncated")));
-  let stream = (key, name, body, isError) => h(
-    "div",
-    { key, className: "att-tool-section" },
-    h("span", { className: "att-tool-label" }, t(name)),
-    h(
-      "pre",
-      { className: "att-tool-out", "data-error": isError ? "true" : "false" },
-      body === "" ? t("tool.command.noOutput") : body
-    )
-  );
-  return h(
-    "div",
-    { className: "att-tool-card", "data-at-terminal-tool": TOOL_RUN_REMOTE_COMMAND, "data-state": state },
-    h(
-      "div",
-      {
-        className: "att-tool-row",
-        "data-expandable": expandable ? "true" : "false",
-        role: expandable ? "button" : void 0,
-        tabIndex: expandable ? 0 : void 0,
-        "aria-expanded": expandable ? open : void 0,
-        onClick: expandable ? toggle : void 0,
-        onKeyDown: expandable ? onKeyDown : void 0
-      },
-      h("span", { className: "att-tool-leading" }, leading),
-      // The colour and the chevron are the only other carriers of this, and both are decorative
-      // to a screen reader — so the state is a real, hidden word rather than a title attribute.
-      h("span", { className: "att-tool-sr" }, statusText(t, state)),
-      h("span", { className: "att-tool-server" }, server),
-      h("span", { className: "att-tool-sep", "aria-hidden": "true" }),
-      h("span", { className: "att-tool-summary" }, summary),
-      label === "" ? null : h("span", { className: "att-tool-badge", "data-error": state === "error" || state === "stopped" ? "true" : "false" }, label),
-      duration === "" ? null : h("span", { className: "att-tool-duration" }, duration)
-    ),
-    open ? h(
-      "div",
-      { className: "att-tool-body" },
-      flags.length === 0 ? null : h("div", { className: "att-tool-flags" }, ...flags),
-      // A result that parsed is shown as its two streams. One that did not is shown as the
-      // text the Host holds — the fallback is never a blank body, because a card that opens
-      // onto nothing is more alarming than the flattened JSON it replaced.
-      output === null ? stream("raw", "tool.command.raw", text2, state === "error") : [
-        stream("stdout", "tool.command.stdout", stdout, !1),
-        ...stderr === "" ? [] : [stream("stderr", "tool.command.stderr", stderr, !0)]
-      ],
-      h(
-        "div",
-        { className: "att-tool-actions" },
-        h(
-          "button",
-          {
-            type: "button",
-            className: "att-btn att-tool-copy",
-            onClick: onCopy,
-            "data-at-terminal-action": "tool-copy"
-          },
-          t(copied ? "tool.command.copied" : "tool.command.copy")
-        )
-      )
-    ) : null
-  );
-}
-
 // src/platform/dsh/client/views/monitorHud.ts
-var import_react11 = require("react");
 var STORAGE_KEY = "dsh.at-terminal.monitor.hud.pos";
 function clampPosition(x, y, width, height) {
   let winW = typeof window < "u" && window.innerWidth > 0 ? window.innerWidth : 1200, winH = typeof window < "u" && window.innerHeight > 0 ? window.innerHeight : 800, boxW = Math.min(width, Math.max(0, winW - 16)), boxH = Math.min(height, Math.max(0, winH - 16)), maxX = Math.max(8, winW - boxW - 8), maxY = Math.max(8, winH - boxH - 8), minY = Math.min(56, maxY);
@@ -6949,8 +7135,8 @@ function clampPosition(x, y, width, height) {
   };
 }
 function loadSavedPosition() {
-  let storage = typeof window < "u" && window.localStorage ? window.localStorage : typeof localStorage < "u" ? localStorage : null;
-  if (!storage) return { x: 800, y: 56 };
+  let storage = typeof window < "u" && window.localStorage ? window.localStorage : typeof localStorage < "u" ? localStorage : null, winW = typeof window < "u" && window.innerWidth ? window.innerWidth : 1200, winH = typeof window < "u" && window.innerHeight ? window.innerHeight : 800;
+  if (!storage) return clampPosition(winW - 436, winH - 56, 420, 40);
   try {
     let raw = storage.getItem(STORAGE_KEY);
     if (raw) {
@@ -6960,8 +7146,7 @@ function loadSavedPosition() {
     }
   } catch {
   }
-  let fallbackX = typeof window < "u" && window.innerWidth ? window.innerWidth - 320 : 800;
-  return clampPosition(fallbackX, 56, 420, 40);
+  return clampPosition(winW - 436, winH - 56, 420, 40);
 }
 function savePosition(pos) {
   let storage = typeof window < "u" && window.localStorage ? window.localStorage : typeof localStorage < "u" ? localStorage : null;
@@ -7160,6 +7345,7 @@ function MonitorHudWidget(props) {
           type: "button",
           className: "att-hud-pill-chip",
           title: t("monitor.tab.hardware"),
+          "data-level": cpuLevel,
           "aria-label": t("monitor.hud.cpuChip", { percent: cpuText }),
           onClick: () => openExpanded("hardware")
         },
@@ -7171,6 +7357,7 @@ function MonitorHudWidget(props) {
           type: "button",
           className: "att-hud-pill-chip",
           title: t("monitor.tab.hardware"),
+          "data-level": memLevel,
           "aria-label": t("monitor.hud.memChip", { percent: memText }),
           onClick: () => openExpanded("hardware")
         },
@@ -7189,7 +7376,7 @@ function MonitorHudWidget(props) {
         h("span", { className: "att-monitor-badge-pulse-dot", "aria-hidden": !0 }),
         agentShort
       ) : h("span", {
-        className: "att-monitor-badge-pulse-dot",
+        className: "att-monitor-badge-static-dot",
         "aria-hidden": !0,
         style: { color: "var(--dsw-alias-state-success-primary)" }
       }),
@@ -7495,7 +7682,7 @@ function MonitorHudWidget(props) {
               ) : h(
                 "span",
                 { style: { fontSize: "11px", color: "var(--dsw-alias-state-success-primary)" } },
-                h("span", { className: "att-monitor-badge-pulse-dot", "aria-hidden": !0, style: { marginRight: "4px" } }),
+                h("span", { className: "att-monitor-badge-static-dot", "aria-hidden": !0, style: { marginRight: "4px" } }),
                 t("monitor.agent.ready")
               )
             ),
@@ -7543,8 +7730,194 @@ function MonitorHudWidget(props) {
   );
 }
 
+// src/platform/dsh/client/views/monitorPane.ts
+var import_react12 = __toESM(require("react"), 1);
+function startVisibilityAwarePolling(tick, intervalMs, doc = typeof document > "u" ? null : document) {
+  let timer = null, stopTimer = () => {
+    timer !== null && (clearInterval(timer), timer = null);
+  }, schedule = () => {
+    stopTimer(), timer = setInterval(tick, intervalMs);
+  }, onVisibilityChange = () => {
+    if (doc?.hidden === !0) {
+      stopTimer();
+      return;
+    }
+    tick(), schedule();
+  };
+  return doc?.hidden !== !0 && (tick(), schedule()), doc?.addEventListener("visibilitychange", onVisibilityChange), () => {
+    doc?.removeEventListener("visibilitychange", onVisibilityChange), stopTimer();
+  };
+}
+function AtTerminalMonitorBody(props) {
+  let { t } = props, initialTarget = props.initialTarget ?? "hardware", initialServerId = props.initialServerId ?? "", [activeTab, setActiveTab] = (0, import_react12.useState)(initialTarget), [servers, setServers] = (0, import_react12.useState)([]), [selectedServerId, setSelectedServerId] = (0, import_react12.useState)(initialServerId), [metrics, setMetrics] = (0, import_react12.useState)(null), [snapshot, setSnapshot] = (0, import_react12.useState)(null), [loading, setLoading] = (0, import_react12.useState)(!0), hasDataRef = import_react12.default.useRef(!1);
+  hasDataRef.current = metrics !== null || snapshot !== null;
+  let userSelectedRef = import_react12.default.useRef(!1), pollGenerationRef = import_react12.default.useRef(0), prevServerIdRef = import_react12.default.useRef(selectedServerId), hud = props.hud, [hudVisible, setHudVisible] = (0, import_react12.useState)(() => hud?.isVisible() ?? !1);
+  (0, import_react12.useEffect)(() => {
+    if (hud)
+      return setHudVisible(hud.isVisible()), hud.subscribe(setHudVisible);
+  }, [hud]), (0, import_react12.useEffect)(() => {
+    let unmounted = !1;
+    return callRpc("servers.list", {}).then((res) => {
+      if (!unmounted && res?.servers) {
+        let list = res.servers;
+        if (setServers(list), !userSelectedRef.current && initialServerId === "") {
+          let connected = list.find((entry) => entry.connected === !0);
+          setSelectedServerId(connected?.id ?? "");
+        }
+      }
+    }).catch(() => {
+    }), () => {
+      unmounted = !0;
+    };
+  }, []), (0, import_react12.useEffect)(() => {
+    (props.initialTarget === "hardware" || props.initialTarget === "agent_execution") && setActiveTab(props.initialTarget);
+  }, [props.initialTarget]), (0, import_react12.useEffect)(() => {
+    props.initialServerId !== void 0 && (userSelectedRef.current = !1, setSelectedServerId(props.initialServerId));
+  }, [props.initialServerId]);
+  let refresh = async (generation = pollGenerationRef.current) => {
+    hasDataRef.current || setLoading(!0);
+    try {
+      let [m, s] = await Promise.all([
+        getHardwareMetricsRpc(selectedServerId || void 0).catch(() => null),
+        getAgentExecutionStatusRpc(10).catch(() => null)
+      ]);
+      if (pollGenerationRef.current !== generation) return;
+      m !== null && setMetrics(m), s !== null && setSnapshot(s);
+    } finally {
+      pollGenerationRef.current === generation && setLoading(!1);
+    }
+  };
+  (0, import_react12.useEffect)(() => {
+    let generation = pollGenerationRef.current + 1;
+    return pollGenerationRef.current = generation, prevServerIdRef.current !== selectedServerId && (prevServerIdRef.current = selectedServerId, setMetrics(null), setLoading(!0)), startVisibilityAwarePolling(() => {
+      refresh();
+    }, 3e3);
+  }, [selectedServerId]);
+  let onTabKeyDown2 = (e) => {
+    let at = activeTab === "hardware" ? 0 : 1, next = e.key === "ArrowRight" ? (at + 1) % 2 : e.key === "ArrowLeft" ? (at + 2 - 1) % 2 : e.key === "Home" ? 0 : e.key === "End" ? 1 : null;
+    if (next === null) return;
+    e.preventDefault(), setActiveTab(next === 0 ? "hardware" : "agent_execution");
+    let el = document.getElementById(next === 0 ? "att-monitor-tab-hardware" : "att-monitor-tab-agent");
+    el !== null && el.focus();
+  };
+  return h(
+    "div",
+    {
+      className: "att-monitor-container",
+      role: "region",
+      "aria-label": t("monitor.title")
+    },
+    // Toolbar Header
+    h(
+      "div",
+      { className: "att-monitor-header" },
+      h(
+        "div",
+        { className: "att-monitor-nav", role: "tablist", "aria-label": t("monitor.title") },
+        h(
+          "button",
+          {
+            id: "att-monitor-tab-hardware",
+            type: "button",
+            className: "att-monitor-tab-btn",
+            role: "tab",
+            "aria-selected": activeTab === "hardware",
+            "aria-controls": "att-monitor-tabpanel",
+            tabIndex: activeTab === "hardware" ? 0 : -1,
+            "data-active": activeTab === "hardware" ? "true" : "false",
+            onClick: () => setActiveTab("hardware"),
+            onKeyDown: onTabKeyDown2
+          },
+          gaugeRegular({ size: 14 }),
+          t("monitor.tab.hardware")
+        ),
+        h(
+          "button",
+          {
+            id: "att-monitor-tab-agent",
+            type: "button",
+            className: "att-monitor-tab-btn",
+            role: "tab",
+            "aria-selected": activeTab === "agent_execution",
+            "aria-controls": "att-monitor-tabpanel",
+            tabIndex: activeTab === "agent_execution" ? 0 : -1,
+            "data-active": activeTab === "agent_execution" ? "true" : "false",
+            onClick: () => setActiveTab("agent_execution"),
+            onKeyDown: onTabKeyDown2
+          },
+          boltRegular({ size: 14 }),
+          t("monitor.tab.agent")
+        )
+      ),
+      h(
+        "div",
+        { style: { display: "flex", alignItems: "center", gap: "8px" } },
+        activeTab === "hardware" && h(
+          "label",
+          { style: { fontSize: "12px", display: "flex", alignItems: "center", gap: "4px" } },
+          t("monitor.server"),
+          h(
+            "select",
+            {
+              className: "att-select",
+              style: { padding: "2px 6px", fontSize: "12px" },
+              value: selectedServerId,
+              onChange: (e) => {
+                userSelectedRef.current = !0, setSelectedServerId(e.target.value);
+              }
+            },
+            // `''` is the local machine. It is first and always present so a user with no live
+            // terminal has somewhere to land, and so the local view is reachable deliberately
+            // even while remote servers exist.
+            h("option", { value: "" }, t("monitor.hud.local")),
+            ...servers.map((s) => h("option", { key: s.id, value: s.id }, s.label || s.host))
+          )
+        ),
+        h(
+          "button",
+          {
+            className: "att-nav-btn att-icon-btn",
+            title: t("monitor.refresh"),
+            "aria-label": t("monitor.refresh"),
+            onClick: () => void refresh()
+          },
+          refreshRegular({ size: 16 })
+        ),
+        /**
+         * The floating window, on or off.
+         *
+         * `aria-pressed` rather than a changing label alone: screen readers announce the state, and
+         * the title says what the click will do — both, because a tooltip that only appears on
+         * hover is not a state.
+         */
+        hud && h(
+          "button",
+          {
+            className: `att-nav-btn att-icon-btn${hudVisible ? " is-active" : ""}`,
+            title: t(hudVisible ? "monitor.hud.paneHide" : "monitor.hud.paneShow"),
+            "aria-label": t(hudVisible ? "monitor.hud.paneHide" : "monitor.hud.paneShow"),
+            "aria-pressed": hudVisible ? "true" : "false",
+            onClick: () => hud.toggle()
+          },
+          gaugeRegular({ size: 16 })
+        )
+      )
+    ),
+    // Tab Body Content
+    h(
+      "div",
+      {
+        id: "att-monitor-tabpanel",
+        role: "tabpanel",
+        "aria-labelledby": activeTab === "hardware" ? "att-monitor-tab-hardware" : "att-monitor-tab-agent"
+      },
+      activeTab === "hardware" ? h(HardwareMonitorView, { t, metrics, loading, onRefresh: refresh }) : h(AgentMonitorView, { t, snapshot, loading, onRefresh: refresh })
+    )
+  );
+}
+
 // src/platform/dsh/client/stylesGate.ts
-var import_react12 = require("react");
+var import_react13 = require("react");
 var ready = !1, pending2, dispose, failure;
 function ensureStylesLoaded() {
   return ready ? Promise.resolve() : (pending2 ??= loadStylesChunk().then((module2) => {
@@ -7558,8 +7931,8 @@ function disposeStyles() {
 }
 function withStyles(Component) {
   return function(props) {
-    let [settled2, setSettled] = (0, import_react12.useState)(ready);
-    return (0, import_react12.useEffect)(() => {
+    let [settled2, setSettled] = (0, import_react13.useState)(ready);
+    return (0, import_react13.useEffect)(() => {
       if (settled2) return;
       let alive = !0;
       return ensureStylesLoaded().then(() => {
@@ -7572,7 +7945,7 @@ function withStyles(Component) {
 }
 
 // src/platform/dsh/client/views/settingsTab.ts
-var import_react13 = __toESM(require("react"), 1);
+var import_react14 = __toESM(require("react"), 1);
 var pageStyle = {
   display: "flex",
   flexDirection: "column",
@@ -7665,8 +8038,8 @@ function timeOf(timestamp) {
   return [when.getHours(), when.getMinutes(), when.getSeconds()].map((part) => String(part).padStart(2, "0")).join(":");
 }
 function AtTerminalSettingsTab() {
-  let t = import_react13.default.useContext(BodyLocale), decisionLabel = (decision) => t(decision === "allowed" ? "monitor.decision.allowed" : decision === "confirmed" ? "monitor.decision.confirmed" : "monitor.decision.denied"), optionalState = (state) => state.installed ? state.enabled ? state.activation === "failed" ? t("settings.optional.state.failed") : state.activation === "active" ? t("settings.optional.state.enabled", { count: state.rows }) : t("settings.optional.state.unknown") : t("settings.optional.state.disabled") : t("settings.optional.state.missing"), [audits, setAudits] = (0, import_react13.useState)(null), [hostKeys, setHostKeys] = (0, import_react13.useState)(null), [servers, setServers] = (0, import_react13.useState)([]), [optional, setOptional] = (0, import_react13.useState)(null), [optionalBusy, setOptionalBusy] = (0, import_react13.useState)(!1), [optionalError, setOptionalError] = (0, import_react13.useState)(null), [error, setError] = (0, import_react13.useState)(null), [busy, setBusy] = (0, import_react13.useState)(!1), [reloadCount, setReloadCount] = (0, import_react13.useState)(0);
-  (0, import_react13.useEffect)(() => {
+  let t = import_react14.default.useContext(BodyLocale), decisionLabel = (decision) => t(decision === "allowed" ? "monitor.decision.allowed" : decision === "confirmed" ? "monitor.decision.confirmed" : "monitor.decision.denied"), optionalState = (state) => state.installed ? state.enabled ? state.activation === "failed" ? t("settings.optional.state.failed") : state.activation === "active" ? t("settings.optional.state.enabled", { count: state.rows }) : t("settings.optional.state.unknown") : t("settings.optional.state.disabled") : t("settings.optional.state.missing"), [audits, setAudits] = (0, import_react14.useState)(null), [hostKeys, setHostKeys] = (0, import_react14.useState)(null), [servers, setServers] = (0, import_react14.useState)([]), [optional, setOptional] = (0, import_react14.useState)(null), [optionalBusy, setOptionalBusy] = (0, import_react14.useState)(!1), [optionalError, setOptionalError] = (0, import_react14.useState)(null), [error, setError] = (0, import_react14.useState)(null), [busy, setBusy] = (0, import_react14.useState)(!1), [reloadCount, setReloadCount] = (0, import_react14.useState)(0);
+  (0, import_react14.useEffect)(() => {
     let cancelled = !1;
     return setError(null), Promise.all([
       getAgentExecutionStatusRpc(50).catch(() => null),
@@ -7908,9 +8281,2182 @@ function AtTerminalSettingsTab() {
   );
 }
 
+// src/platform/dsh/client/workspace.ts
+var ASSETS_TAB_ID = "assets", MONITOR_TAB_ID = "monitor", WORKSPACE_STORAGE_KEY = "dsh.at-terminal.workspace.v2";
+var generatedId = 0;
+function defaultNewId() {
+  let cryptoApi = typeof crypto < "u" ? crypto : void 0;
+  return cryptoApi !== void 0 && typeof cryptoApi.randomUUID == "function" ? `session-${cryptoApi.randomUUID()}` : (generatedId += 1, `session-${Date.now().toString(36)}-${generatedId.toString(36)}`);
+}
+function defaultStorage() {
+  try {
+    return typeof window < "u" ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+var ASSETS_TAB = Object.freeze({ id: ASSETS_TAB_ID, kind: "assets" });
+function isTabKind(value) {
+  return value === "assets" || value === "session" || value === "file" || value === "asset-form" || value === "monitor";
+}
+function isTab(value) {
+  if (value === null || typeof value != "object") return !1;
+  let record = value;
+  return !(typeof record.id != "string" || record.id === "" || !isTabKind(record.kind) || record.kind === "session" && (typeof record.serverId != "string" || record.serverId === "") || record.kind === "file" && (typeof record.sessionId != "string" || record.sessionId === "" || typeof record.filePath != "string" || record.filePath === "" || record.fileMode !== void 0 && record.fileMode !== "view" && record.fileMode !== "edit") || record.kind === "asset-form" && (record.formServerId !== void 0 && typeof record.formServerId != "string" || record.formServerLabel !== void 0 && typeof record.formServerLabel != "string") || record.kind === "monitor" && (record.target !== void 0 && record.target !== "hardware" && record.target !== "agent_execution" || record.monitorServerId !== void 0 && typeof record.monitorServerId != "string"));
+}
+function normalizeTabs(value) {
+  let tabs = [ASSETS_TAB];
+  if (!Array.isArray(value)) return tabs;
+  let seen = /* @__PURE__ */ new Set([ASSETS_TAB_ID]);
+  for (let candidate of value) {
+    if (!isTab(candidate)) continue;
+    let tab = candidate;
+    if (tab.kind !== "assets" && !(tab.kind === "session" && tab.serverId === void 0) && !seen.has(tab.id) && (seen.add(tab.id), tabs.push(tab), tabs.length >= 32))
+      break;
+  }
+  return tabs;
+}
+function parsePersisted(raw) {
+  if (raw === null || raw === "") return null;
+  try {
+    let parsed = JSON.parse(raw);
+    if (parsed === null || typeof parsed != "object" || parsed.version !== 1) return null;
+    let tabs = normalizeTabs(parsed.tabs), active = typeof parsed.activeTabId == "string" ? parsed.activeTabId : "", activeTabId = tabs.some((tab) => tab.id === active) ? active : ASSETS_TAB_ID, selectedServerId = typeof parsed.selectedServerId == "string" ? parsed.selectedServerId : "";
+    return { tabs, activeTabId, selectedServerId };
+  } catch {
+    return null;
+  }
+}
+function initialSnapshot(storage) {
+  let restored = storage === null ? null : (() => {
+    try {
+      return parsePersisted(storage.getItem(WORKSPACE_STORAGE_KEY));
+    } catch {
+      return null;
+    }
+  })();
+  return restored === null ? { tabs: [ASSETS_TAB], activeTabId: ASSETS_TAB_ID, selectedServerId: "" } : restored;
+}
+function createWorkspaceStore(options = {}) {
+  let storage = options.storage === void 0 ? defaultStorage() : options.storage, newId = options.newId ?? defaultNewId, disposeSessionTab = options.disposeSessionTab, snapshot = initialSnapshot(storage), warnedStorage = !1, listeners = /* @__PURE__ */ new Set(), persist = (next) => {
+    if (storage === null) return;
+    let payload = {
+      version: 1,
+      tabs: next.tabs.map((tab) => ({ ...tab })),
+      activeTabId: next.activeTabId,
+      selectedServerId: next.selectedServerId
+    };
+    try {
+      storage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      warnedStorage || (warnedStorage = !0, console.warn("at-terminal: workspace storage is unavailable; continuing in memory"));
+    }
+  }, commit = (tabs, activeTabId, selectedServerId = snapshot.selectedServerId) => {
+    let next = { tabs: [...tabs], activeTabId, selectedServerId };
+    snapshot = next, persist(next);
+    for (let listener of [...listeners])
+      try {
+        listener();
+      } catch {
+      }
+  }, find = (id) => snapshot.tabs.find((tab) => tab.id === id);
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      return listeners.add(listener), () => {
+        listeners.delete(listener);
+      };
+    },
+    ensureAssets() {
+      if (snapshot.activeTabId === ASSETS_TAB_ID && snapshot.tabs[0]?.id === ASSETS_TAB_ID)
+        return ASSETS_TAB_ID;
+      let rest = snapshot.tabs.filter((tab) => tab.kind !== "assets");
+      return commit([ASSETS_TAB, ...rest], ASSETS_TAB_ID), ASSETS_TAB_ID;
+    },
+    openSession(serverId) {
+      if (serverId === "") return this.ensureAssets();
+      let tab = { id: newId(), kind: "session", serverId };
+      return commit([...snapshot.tabs, tab], tab.id, serverId), tab.id;
+    },
+    openFile(input) {
+      if (input.sessionId === "" || input.path === "") return snapshot.activeTabId;
+      let existing = snapshot.tabs.find(
+        (tab2) => tab2.kind === "file" && tab2.sessionId === input.sessionId && tab2.filePath === input.path
+      );
+      if (existing !== void 0) {
+        let nextMode = input.mode === "edit" ? "edit" : existing.fileMode ?? input.mode, nextHostId = input.hostTerminalId ?? existing.hostTerminalId ?? "", nextLabel = input.serverLabel ?? existing.serverLabel, updated = {
+          ...existing,
+          fileMode: nextMode,
+          hostTerminalId: nextHostId,
+          ...nextLabel !== void 0 ? { serverLabel: nextLabel } : {}
+        }, tabs = snapshot.tabs.map((candidate) => candidate.id === existing.id ? updated : candidate);
+        return commit(tabs, existing.id), existing.id;
+      }
+      let rawId = newId(), tab = {
+        id: rawId.startsWith("session-") ? `file-${rawId.slice(8)}` : `file-${rawId}`,
+        kind: "file",
+        sessionId: input.sessionId,
+        hostTerminalId: input.hostTerminalId ?? "",
+        serverId: input.serverId ?? "",
+        serverLabel: input.serverLabel ?? "",
+        filePath: input.path,
+        fileMode: input.mode
+      };
+      return commit([...snapshot.tabs, tab], tab.id), tab.id;
+    },
+    openAssetForm(input = {}) {
+      let targetId = input.serverId ?? "", existing = snapshot.tabs.find(
+        (tab2) => tab2.kind === "asset-form" && (tab2.formServerId ?? "") === targetId
+      );
+      if (existing !== void 0) {
+        let nextLabel = input.serverLabel ?? existing.formServerLabel ?? "";
+        if (nextLabel !== (existing.formServerLabel ?? "")) {
+          let updated = { ...existing, formServerLabel: nextLabel }, tabs = snapshot.tabs.map((candidate) => candidate.id === existing.id ? updated : candidate);
+          commit(tabs, existing.id, targetId !== "" ? targetId : snapshot.selectedServerId);
+        } else
+          commit(snapshot.tabs, existing.id, targetId !== "" ? targetId : snapshot.selectedServerId);
+        return existing.id;
+      }
+      let rawId = newId(), tab = {
+        id: rawId.startsWith("session-") ? `asset-form-${rawId.slice(8)}` : `asset-form-${rawId}`,
+        kind: "asset-form",
+        formServerId: targetId,
+        formServerLabel: input.serverLabel ?? ""
+      };
+      return commit([...snapshot.tabs, tab], tab.id, targetId !== "" ? targetId : snapshot.selectedServerId), tab.id;
+    },
+    updateFileTab(id, patch) {
+      let existing = find(id);
+      if (existing === void 0 || existing.kind !== "file") return;
+      let next = {
+        ...existing,
+        ...patch.mode !== void 0 ? { fileMode: patch.mode } : {},
+        ...patch.hostTerminalId !== void 0 ? { hostTerminalId: patch.hostTerminalId } : {}
+      };
+      if (next.fileMode === existing.fileMode && next.hostTerminalId === existing.hostTerminalId) return;
+      let tabs = snapshot.tabs.map((candidate) => candidate.id === id ? next : candidate);
+      commit(tabs, snapshot.activeTabId);
+    },
+    closeTabsForAsset(serverId) {
+      if (serverId === "") return;
+      let matching = snapshot.tabs.filter(
+        (tab) => tab.kind === "asset-form" && tab.formServerId === serverId
+      );
+      for (let tab of matching)
+        this.closeTab(tab.id);
+    },
+    openMonitor(input) {
+      let existing = snapshot.tabs.find((tab2) => tab2.kind === "monitor"), tab = {
+        id: existing?.id ?? MONITOR_TAB_ID,
+        kind: "monitor",
+        target: input.target,
+        monitorServerId: input.serverId ?? ""
+      }, tabs = existing === void 0 ? [...snapshot.tabs, tab] : snapshot.tabs.map((candidate) => candidate.id === existing.id ? tab : candidate);
+      return commit(tabs, tab.id, input.serverId ?? snapshot.selectedServerId), tab.id;
+    },
+    selectServer(id) {
+      snapshot.selectedServerId !== id && commit(snapshot.tabs, snapshot.activeTabId, id);
+    },
+    selectTab(id) {
+      find(id) === void 0 || snapshot.activeTabId === id || commit(snapshot.tabs, id);
+    },
+    closeTab(id) {
+      let tab = find(id);
+      if (tab === void 0 || tab.kind === "assets") return;
+      disposeSessionTab?.(tab);
+      let remaining = snapshot.tabs.filter((candidate) => candidate.id !== id), active = snapshot.activeTabId;
+      if (active === id) {
+        let index = snapshot.tabs.findIndex((candidate) => candidate.id === id), fallback = snapshot.tabs[index + 1] ?? snapshot.tabs[index - 1] ?? ASSETS_TAB;
+        active = fallback.kind === "assets" ? ASSETS_TAB_ID : fallback.id;
+      }
+      if (remaining.length === 0) {
+        commit([ASSETS_TAB], ASSETS_TAB_ID);
+        return;
+      }
+      commit(remaining, active);
+    }
+  };
+}
+function activeWorkspaceTab(snapshot) {
+  return snapshot.tabs.find((tab) => tab.id === snapshot.activeTabId) ?? ASSETS_TAB;
+}
+
+// src/platform/dsh/client/chatSession.ts
+var OPS_WORKSPACE_TITLE = "at\u8FD0\u7EF4", OPS_AGENT_PRESET = "at-ops";
+function sameSessionList(left, right) {
+  return left.length === right.length && left.every((item, index) => {
+    let other = right[index];
+    return other !== void 0 && item.id === other.id && item.title === other.title && item.blank === other.blank && item.updatedAt === other.updatedAt && item.agentPreset === other.agentPreset;
+  });
+}
+function createChatSessionController(initialSessions, initialWorkspaces, initialUiWorkspace) {
+  let sessions2 = initialSessions, workspaces = initialWorkspaces, uiWorkspace = initialUiWorkspace, snapshot = {
+    status: sessions2 === null || workspaces === null || uiWorkspace === null ? "unavailable" : "loading",
+    sessionId: null,
+    reference: null,
+    agentPreset: null,
+    sessions: []
+  }, listeners = /* @__PURE__ */ new Set(), unsubscribeSessions = null, unsubscribeWorkspaces = null, ownedSessionId = null, pendingCreatedSessionId = null, activeWorkspaceId = null, creatingForWorkspace = null, retaining = !1, disposed = !1, releaseCurrent = () => {
+    let ref = snapshot.reference;
+    if (ref !== null) {
+      snapshot = { ...snapshot, reference: null };
+      try {
+        ref.release();
+      } catch {
+      }
+    }
+  }, publish = (next) => {
+    let full = { ...next, sessions: next.sessions ?? snapshot.sessions };
+    if (!(full.status === snapshot.status && full.sessionId === snapshot.sessionId && full.reference === snapshot.reference && full.agentPreset === snapshot.agentPreset && full.sessions.length === snapshot.sessions.length && full.sessions.every((item, index) => item.id === snapshot.sessions[index]?.id && item.title === snapshot.sessions[index]?.title && item.blank === snapshot.sessions[index]?.blank && item.updatedAt === snapshot.sessions[index]?.updatedAt && item.agentPreset === snapshot.sessions[index]?.agentPreset))) {
+      snapshot = full;
+      for (let listener of [...listeners])
+        try {
+          listener();
+        } catch {
+        }
+    }
+  }, attach = (id, sessionsForView = snapshot.sessions) => {
+    if (!disposed) {
+      if (id === snapshot.sessionId && (id === null || snapshot.status === "ready")) {
+        sameSessionList(snapshot.sessions, sessionsForView) || publish({ ...snapshot, sessions: sessionsForView });
+        return;
+      }
+      if (!retaining) {
+        if (retaining = !0, releaseCurrent(), id === null) {
+          retaining = !1, publish({ status: "empty", sessionId: null, reference: null, agentPreset: null, sessions: sessionsForView });
+          return;
+        }
+        try {
+          let recorded = sessions2?.list.getSnapshot().byId[id]?.projectionValues?.agentPreset, agentPreset = typeof recorded == "string" ? recorded : OPS_AGENT_PRESET, reference = sessions2?.retain(id, { source: "at-terminal-chat", facets: { conversation: !0 } }) ?? null;
+          if (disposed) {
+            try {
+              reference?.release();
+            } catch {
+            }
+            return;
+          }
+          publish(reference === null ? { status: "empty", sessionId: null, reference: null, agentPreset, sessions: sessionsForView } : { status: "ready", sessionId: id, reference, agentPreset, sessions: sessionsForView });
+        } catch {
+          publish({ status: "empty", sessionId: null, reference: null, agentPreset: null, sessions: sessionsForView });
+        } finally {
+          retaining = !1;
+        }
+      }
+    }
+  }, sessionList = (workspace) => {
+    let rows = sessions2?.list.getSnapshot().byId ?? {};
+    return (workspace.sessionIds ?? []).flatMap((id) => {
+      let row = rows[id], preset = typeof row?.projectionValues?.agentPreset == "string" ? row.projectionValues.agentPreset : OPS_AGENT_PRESET;
+      return preset !== OPS_AGENT_PRESET ? [] : [{
+        id,
+        title: row?.displayTitle ?? row?.title ?? id,
+        blank: row?.blank === !0,
+        updatedAt: row?.updatedAt ?? 0,
+        agentPreset: preset
+      }];
+    });
+  }, sync = () => {
+    if (disposed || sessions2 === null || workspaces === null || uiWorkspace === null) return;
+    let workspace;
+    try {
+      workspace = workspaces.list.getSnapshot().items.find(
+        (item) => item.title === OPS_WORKSPACE_TITLE || item.path?.endsWith("/at-ops") === !0
+      );
+    } catch {
+      releaseCurrent(), publish({ status: "unavailable", sessionId: null, reference: null, agentPreset: null });
+      return;
+    }
+    if (workspace === void 0) {
+      ownedSessionId = null, pendingCreatedSessionId = null, activeWorkspaceId = null, releaseCurrent(), publish({ status: "empty", sessionId: null, reference: null, agentPreset: null, sessions: [] });
+      return;
+    }
+    let workspaceId = workspace.workspaceId ?? workspace.id;
+    if (workspaceId === void 0 || workspaceId === "") {
+      releaseCurrent(), publish({ status: "empty", sessionId: null, reference: null, agentPreset: null, sessions: [] });
+      return;
+    }
+    activeWorkspaceId = workspaceId;
+    let nextSessions = sessionList(workspace), atOps = nextSessions.map((item) => item.id);
+    if (pendingCreatedSessionId !== null && atOps.includes(pendingCreatedSessionId) && (pendingCreatedSessionId = null), creatingForWorkspace === workspaceId) {
+      sameSessionList(snapshot.sessions, nextSessions) || publish({ ...snapshot, sessions: nextSessions });
+      return;
+    }
+    let existing = ownedSessionId !== null && (atOps.includes(ownedSessionId) || ownedSessionId === pendingCreatedSessionId) ? ownedSessionId : atOps[0];
+    if (existing != null && existing !== "") {
+      ownedSessionId = existing, attach(existing, nextSessions);
+      return;
+    }
+    ownedSessionId = null, creatingForWorkspace = workspaceId, releaseCurrent(), publish({ status: "loading", sessionId: null, reference: null, agentPreset: null, sessions: nextSessions }), uiWorkspace.connectWorkspace(workspaceId, { agentPreset: OPS_AGENT_PRESET }).then(
+      (id) => {
+        if (!disposed) {
+          if (id === "") {
+            publish({ status: "empty", sessionId: null, reference: null, agentPreset: null, sessions: nextSessions });
+            return;
+          }
+          ownedSessionId = id, pendingCreatedSessionId = id, attach(id, nextSessions);
+        }
+      },
+      () => {
+        disposed || publish({ status: "empty", sessionId: null, reference: null, agentPreset: null, sessions: nextSessions });
+      }
+    ).finally(() => {
+      creatingForWorkspace = null;
+    });
+  }, subscribe = () => {
+    if (unsubscribeSessions?.(), unsubscribeWorkspaces?.(), unsubscribeSessions = null, unsubscribeWorkspaces = null, !disposed) {
+      if (sessions2 === null || workspaces === null || uiWorkspace === null) {
+        releaseCurrent(), publish({ status: "unavailable", sessionId: null, reference: null, agentPreset: null });
+        return;
+      }
+      try {
+        unsubscribeSessions = sessions2.list.subscribe(sync), unsubscribeWorkspaces = workspaces.list.subscribe(sync), sync();
+      } catch {
+        releaseCurrent(), publish({ status: "unavailable", sessionId: null, reference: null, agentPreset: null });
+      }
+    }
+  };
+  return sessions2 !== null && workspaces !== null && uiWorkspace !== null && subscribe(), {
+    source: {
+      getSnapshot: () => snapshot,
+      subscribe(listener) {
+        return listeners.add(listener), () => {
+          listeners.delete(listener);
+        };
+      }
+    },
+    connect(nextSessions, nextWorkspaces, nextUiWorkspace) {
+      disposed || nextSessions === sessions2 && nextWorkspaces === workspaces && nextUiWorkspace === uiWorkspace || (sessions2 = nextSessions, workspaces = nextWorkspaces, uiWorkspace = nextUiWorkspace, subscribe());
+    },
+    createSession() {
+      disposed || activeWorkspaceId === null || uiWorkspace === null || creatingForWorkspace === activeWorkspaceId || (creatingForWorkspace = activeWorkspaceId, releaseCurrent(), publish({ status: "loading", sessionId: null, reference: null, agentPreset: null }), uiWorkspace.connectWorkspace(activeWorkspaceId, { agentPreset: OPS_AGENT_PRESET }).then(
+        (id) => {
+          if (!disposed) {
+            if (id === "") {
+              publish({ status: "empty", sessionId: null, reference: null, agentPreset: null });
+              return;
+            }
+            ownedSessionId = id, pendingCreatedSessionId = id, attach(id, snapshot.sessions);
+          }
+        },
+        () => {
+          disposed || publish({ status: "empty", sessionId: null, reference: null, agentPreset: null });
+        }
+      ).finally(() => {
+        creatingForWorkspace = null;
+      }));
+    },
+    selectSession(sessionId) {
+      if (disposed || sessionId === "" || sessionId === snapshot.sessionId) return;
+      let recorded = sessions2?.list.getSnapshot().byId[sessionId]?.projectionValues?.agentPreset;
+      typeof recorded == "string" && recorded !== OPS_AGENT_PRESET || (pendingCreatedSessionId = null, ownedSessionId = sessionId, attach(sessionId));
+    },
+    dispose() {
+      disposed = !0, unsubscribeSessions?.(), unsubscribeWorkspaces?.(), unsubscribeSessions = null, unsubscribeWorkspaces = null, sessions2 = null, workspaces = null, uiWorkspace = null, releaseCurrent(), snapshot = { status: "unavailable", sessionId: null, reference: null, agentPreset: null, sessions: [] }, listeners.clear();
+    }
+  };
+}
+
+// src/platform/dsh/client/views/workspace.ts
+var import_react20 = __toESM(require("react"), 1);
+
+// src/platform/dsh/client/views/assetRail.ts
+var import_react15 = __toESM(require("react"), 1);
+var RAIL_MENU_TAB_KEY = "asset-rail";
+function clampMenu2(position, size, limit) {
+  return Math.max(8, Math.min(position, Math.max(8, limit - size)));
+}
+function menuAnchor2(event) {
+  let rect = event.currentTarget?.getBoundingClientRect?.();
+  return rect !== void 0 && (event.clientX === void 0 || event.clientX === 0) ? { clientX: rect.left, clientY: rect.bottom } : { clientX: Number(event.clientX ?? 0), clientY: Number(event.clientY ?? 0) };
+}
+function matches(server, query) {
+  if (query === "") return !0;
+  let needle = query.toLowerCase();
+  return [text(server.label), text(server.host), text(server.username), text(server.group)].join(" ").toLowerCase().includes(needle);
+}
+function railIconButton(key, label, icon, onClick, disabled = !1, action = key) {
+  return h(
+    "button",
+    {
+      key,
+      type: "button",
+      className: "att-rail-icon",
+      title: label,
+      "aria-label": label,
+      disabled,
+      onClick,
+      "data-at-terminal-action": action
+    },
+    icon
+  );
+}
+function railMenuItem(key, label, icon, onClick, disabled = !1, action = key) {
+  return h(
+    "button",
+    {
+      key,
+      type: "button",
+      className: "att-rail-menu-item",
+      role: "menuitem",
+      disabled,
+      onClick: () => {
+        onClick();
+      },
+      "data-at-terminal-action": action
+    },
+    h("span", { className: "att-rail-menu-leading", "aria-hidden": "true" }, icon),
+    label
+  );
+}
+function RailRow(props) {
+  let { t, server, hostMenu } = props, connected = server.connected === !0, target = hostMenu ? props.menuTarget?.(server) ?? null : null, onKeyDown = (event) => {
+    let key = String(event?.key ?? "");
+    if (key === "Enter") {
+      event.preventDefault?.(), props.onOpenSession();
+      return;
+    }
+    if (!hostMenu && (key === "ContextMenu" || key === "F10" && event?.shiftKey === !0)) {
+      event.preventDefault?.(), props.onSelect(), props.onRowMenu({ preventDefault() {
+      }, ...menuAnchor2(event) }, server);
+      return;
+    }
+    if (key === " " || key === "Spacebar") {
+      event.preventDefault?.(), props.onSelect();
+      return;
+    }
+    moveRowFocus(event, "[data-at-terminal-row]");
+  }, handlers = {
+    tabIndex: props.roving ? 0 : -1,
+    onClick: props.onSelect,
+    onDoubleClick: props.onOpenSession,
+    onKeyDown
+  };
+  hostMenu || (handlers.onContextMenu = (event) => props.onRowMenu(event, server));
+  let triggerProps = hostMenu && target !== null && props.getTriggerProps !== void 0 ? props.getTriggerProps(target, handlers) : handlers;
+  return h(
+    "div",
+    {
+      className: "att-rail-row",
+      role: "option",
+      "aria-selected": props.selected,
+      tabIndex: props.roving ? 0 : -1,
+      "data-at-terminal-row": text(server.id),
+      "data-at-terminal-rail-row": text(server.id),
+      ...triggerProps
+    },
+    h("span", { className: `att-rail-status${connected ? " connected" : ""}`, "aria-hidden": "true" }),
+    h(
+      "span",
+      { className: "att-rail-copy" },
+      h("span", { className: "att-rail-name" }, text(server.label)),
+      h("span", { className: "att-rail-address" }, `${text(server.username)}@${text(server.host)}:${count(server.port)}`)
+    ),
+    h("span", { className: "att-rail-auth" }, authLabel(t, server.authType)),
+    h(
+      "span",
+      { className: "att-rail-row-actions" },
+      h(
+        "button",
+        {
+          key: "connect",
+          type: "button",
+          className: "att-row-action",
+          title: t("servers.connect"),
+          "aria-label": `${t("servers.connect")} ${text(server.label)}`,
+          tabIndex: -1,
+          onClick: (event) => {
+            event.stopPropagation(), props.onOpenSession();
+          },
+          "data-at-terminal-action": "row-connect"
+        },
+        terminalRegular({ size: 14 })
+      ),
+      h(
+        "button",
+        {
+          key: "menu",
+          type: "button",
+          className: "att-row-action",
+          title: t("servers.more"),
+          "aria-label": `${t("servers.more")} ${text(server.label)}`,
+          "aria-haspopup": "menu",
+          tabIndex: -1,
+          onClick: (event) => {
+            if (event.stopPropagation(), props.onSelect(), hostMenu && target !== null && props.onOpenMenu !== void 0) {
+              let anchor = menuAnchor2(event);
+              props.onOpenMenu(target, { x: anchor.clientX, y: anchor.clientY });
+            } else
+              props.onRowMenu({ preventDefault() {
+              }, ...menuAnchor2(event) }, server);
+          },
+          "data-at-terminal-action": "row-menu"
+        },
+        overflowRegular({ size: 14 })
+      )
+    )
+  );
+}
+function AtTerminalAssetRail(props) {
+  let { t } = props, [query, setQuery] = import_react15.default.useState(""), [localRevision, setLocalRevision] = import_react15.default.useState(0), revision = props.catalogRevision + localRevision, state = useHostRead("servers.list", revision), summaryState = useHostRead("assets.summary", revision), servers = state.kind === "ok" ? serverViews(state.result) : [], [expandedGroups, setExpandedGroups] = import_react15.default.useState([]), [connectedCollapsed, setConnectedCollapsed] = import_react15.default.useState(!1), [menu, setMenu] = import_react15.default.useState(null), [confirm, setConfirm] = import_react15.default.useState(null), [removal, setRemoval] = import_react15.default.useState({ kind: "idle" }), [dialog, setDialog] = import_react15.default.useState("none"), [headMenuOpen, setHeadMenuOpen] = import_react15.default.useState(!1), [toast, setToast] = import_react15.default.useState(null), toastTimerRef = import_react15.default.useRef(null), [includePasswords, setIncludePasswords] = import_react15.default.useState(!1), [includePrivateKeys, setIncludePrivateKeys] = import_react15.default.useState(!1), [exportPassword, setExportPassword] = import_react15.default.useState(""), [exportState, setExportState] = import_react15.default.useState({ kind: "idle" }), [importFileName, setImportFileName] = import_react15.default.useState(null), [importPassword, setImportPassword] = import_react15.default.useState(""), [importStrategy, setImportStrategy] = import_react15.default.useState("skip"), [importState, setImportState] = import_react15.default.useState({ kind: "idle" }), importReadRef = import_react15.default.useRef(null), contextMenuValue = props.contextMenus, contextMenus = typeof contextMenuValue == "function" ? contextMenuValue() : contextMenuValue !== null && typeof contextMenuValue == "object" ? contextMenuValue : void 0, useContextMenu = props.useContextMenu, getTriggerProps = contextMenus !== void 0 && typeof useContextMenu == "function" ? useContextMenu().getTriggerProps : void 0, hostMenu = contextMenus !== void 0 && typeof getTriggerProps == "function", menuFocus = useMenuFocus(menu !== null, () => setMenu(null)), requestConfirm = (request) => new Promise((resolve) => setConfirm({ request, resolve })), answerConfirm = (answer) => {
+    let pending3 = confirm;
+    pending3 !== null && (setConfirm(null), pending3.resolve(answer));
+  }, showToast = (message) => {
+    setToast(message), !(typeof window > "u") && (toastTimerRef.current !== null && window.clearTimeout(toastTimerRef.current), toastTimerRef.current = window.setTimeout(() => {
+      setToast(null), toastTimerRef.current = null;
+    }, 2500));
+  };
+  import_react15.default.useEffect(
+    () => () => {
+      typeof window < "u" && toastTimerRef.current !== null && window.clearTimeout(toastTimerRef.current);
+    },
+    []
+  ), import_react15.default.useEffect(() => {
+    if (!headMenuOpen || typeof document > "u") return;
+    let onDown = (event) => {
+      let target = event.target;
+      target !== null && typeof target.closest == "function" && target.closest(".att-rail-head") !== null || setHeadMenuOpen(!1);
+    };
+    return document.addEventListener("pointerdown", onDown), () => document.removeEventListener("pointerdown", onDown);
+  }, [headMenuOpen]);
+  let refreshAll = () => {
+    setLocalRevision((value) => value + 1), props.onCatalogChanged();
+  };
+  async function saveExportEnvelope(filename, envelope) {
+    let fileActions = fileActionsFrom(props);
+    if (fileActions === void 0)
+      return saveDownload(filename, envelope), filename;
+    let content = typeof envelope == "string" ? envelope : JSON.stringify(envelope, null, 2);
+    try {
+      let result = await fileActions.save(
+        {
+          read: async () => new Blob([content], { type: "application/json" }),
+          name: filename,
+          mediaType: "application/json"
+        },
+        "download"
+      );
+      return result.status === "cancelled" ? null : result.status === "saved" && result.path !== "" ? result.path : filename;
+    } catch (error) {
+      return postDiagnostic(
+        "warn",
+        `fileActions.save failed; falling back to saveDownload: ${String(error?.message ?? error)}`,
+        "export",
+        null,
+        null
+      ), saveDownload(filename, envelope), filename;
+    }
+  }
+  function runExport() {
+    if (exportState.kind !== "pending") {
+      if (exportPassword === "") {
+        setExportState({ kind: "failed", ...asFailure(rpcError("bad-params", t("export.needPassword"))) });
+        return;
+      }
+      setExportState({ kind: "pending" }), callRpc("assets.export", {
+        includePasswords,
+        includePrivateKeys,
+        packagePassword: exportPassword
+      }).then(
+        async (result) => {
+          let payload = result ?? {}, filename = text(payload.filename) || "at-terminal-assets.at-terminal-assets";
+          try {
+            let shownName = await saveExportEnvelope(filename, payload.envelope);
+            if (shownName === null) {
+              setExportState({ kind: "idle" });
+              return;
+            }
+            setExportState({ kind: "ok", filename: shownName, omissions: count(payload.omissions) });
+          } catch (error) {
+            setExportState({ kind: "failed", ...asFailure(error) });
+          }
+        },
+        (error) => setExportState({ kind: "failed", ...asFailure(error) })
+      );
+    }
+  }
+  function runImport() {
+    if (importState.kind === "pending") return;
+    let read = importReadRef.current;
+    if (read === null) {
+      setImportState({ kind: "failed", ...asFailure(rpcError("bad-params", t("import.needFile"))) });
+      return;
+    }
+    if (importPassword === "") {
+      setImportState({ kind: "failed", ...asFailure(rpcError("bad-params", t("import.needPassword"))) });
+      return;
+    }
+    setImportState({ kind: "pending" }), read().then(
+      (envelope) => callRpc("assets.import", { envelope, packagePassword: importPassword, strategy: importStrategy })
+    ).then(
+      (result) => {
+        setImportState({ kind: "ok", summary: (result ?? {}).summary ?? {} }), refreshAll();
+      },
+      (error) => setImportState({ kind: "failed", ...asFailure(error) })
+    );
+  }
+  function copyAddress(server) {
+    setMenu(null);
+    let target = `${text(server.username)}@${text(server.host)}:${count(server.port)}`, write = typeof navigator < "u" ? navigator.clipboard?.writeText(target) : void 0;
+    write !== void 0 && write.catch(() => {
+    }), showToast(t("menu.copied", { target }));
+  }
+  function runRemove(server) {
+    setMenu(null), (async () => await requestConfirm({
+      title: t("dialog.confirmRemoveTitle"),
+      message: t("servers.removeConfirm", { label: text(server.label) }),
+      confirmLabel: t("menu.remove"),
+      danger: !0
+    }) && (setRemoval({ kind: "pending" }), callRpc("servers.remove", { id: text(server.id) }).then(
+      (result) => {
+        let payload = result ?? {}, id = text(server.id);
+        setRemoval({ kind: "ok", label: text(server.label), removed: payload.removed !== !1 }), showToast(
+          payload.removed === !1 ? t("servers.removeMissing") : t("servers.removed", { label: text(server.label) })
+        ), props.onRemovedServer?.(id), refreshAll();
+      },
+      (error) => setRemoval({ kind: "failed", ...asFailure(error) })
+    )))();
+  }
+  function serverMenuActions(value) {
+    let serverId = text(value.serverId), server = servers.find((entry) => text(entry.id) === serverId);
+    if (server === void 0) return [];
+    let actions = [
+      {
+        id: "connect",
+        label: t("menu.connect"),
+        run: () => props.onOpenSession(serverId)
+      }
+    ];
+    return props.onOpenMonitor !== void 0 && actions.push({
+      id: "monitor",
+      label: t("monitor.title"),
+      run: () => props.onOpenMonitor?.(serverId)
+    }), actions.push(
+      { id: "edit", label: t("menu.edit"), run: () => props.onEditServer(server) },
+      { id: "copy", label: t("menu.copy"), run: () => copyAddress(server) },
+      { id: "remove", label: t("menu.remove"), run: () => runRemove(server), danger: !0 }
+    ), actions;
+  }
+  import_react15.default.useEffect(() => {
+    if (hostMenu)
+      return setServerMenuBuilder(RAIL_MENU_TAB_KEY, serverMenuActions);
+  });
+  let visible = servers.filter((server) => matches(server, query)), groups = groupServers(visible), connected = servers.filter((server) => server.connected === !0).length, sessionTabs = props.sessionTabs.filter((tab) => tab.kind === "session"), connectedRows = sessionTabs.filter((tab) => {
+    let server = servers.find((entry) => text(entry.id) === tab.serverId);
+    return server === void 0 || matches(server, query);
+  }).map((tab) => {
+    let server = servers.find((entry) => text(entry.id) === tab.serverId);
+    return {
+      tab,
+      label: server?.label === void 0 ? tab.serverId ?? "" : text(server.label),
+      address: server === void 0 ? tab.serverId ?? "" : `${text(server.username)}@${text(server.host)}:${count(server.port)}`,
+      ordinal: sessionTabs.filter((candidate) => candidate.serverId === tab.serverId).findIndex((candidate) => candidate.id === tab.id) + 1,
+      auth: server === void 0 ? "" : authLabel(t, server.authType)
+    };
+  }), rovingId = visible.some((server) => text(server.id) === props.selectedServerId) ? props.selectedServerId : text(visible[0]?.id ?? ""), busy = exportState.kind === "pending" || importState.kind === "pending" || removal.kind === "pending", searchActive = query.trim() !== "", summaryDetail = summaryState.kind === "ok" ? [
+    t("summary.servers", { count: count(summaryState.result.servers) }),
+    t("summary.passwords", { count: count(summaryState.result.passwords) }),
+    t("summary.privateKeys", { count: count(summaryState.result.privateKeyFiles) })
+  ].join(" \xB7 ") : "";
+  return h(
+    "aside",
+    { className: "att-asset-rail", "data-at-terminal-asset-rail": "" },
+    h(
+      "header",
+      {
+        className: "att-rail-head",
+        onKeyDown: (event) => {
+          event.key !== "Escape" || !headMenuOpen || (event.preventDefault?.(), setHeadMenuOpen(!1));
+        }
+      },
+      h(
+        "div",
+        { className: "att-rail-title-row" },
+        h("span", { className: "att-rail-title" }, t("servers.title")),
+        h("span", { className: "att-rail-count-pill" }, String(servers.length)),
+        h(
+          "div",
+          { className: "att-rail-head-actions" },
+          railIconButton("new-server", t("toolbar.new"), plusRegular({ size: 14 }), props.onNewServer, busy),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "att-rail-icon",
+              title: t("menu.more"),
+              "aria-label": t("menu.more"),
+              "aria-haspopup": "menu",
+              "aria-expanded": headMenuOpen,
+              disabled: busy,
+              onClick: () => setHeadMenuOpen((value) => !value),
+              "data-at-terminal-action": "rail-more"
+            },
+            overflowRegular({ size: 14 })
+          ),
+          props.onCollapse === void 0 ? null : railIconButton(
+            "collapse-left",
+            t("workspace.toggleLeftHide"),
+            panelLeftRegular({ size: 14 }),
+            props.onCollapse,
+            !1,
+            "rail-collapse-left"
+          )
+        )
+      ),
+      h(
+        "div",
+        { className: "att-rail-head-menu", role: "menu", "aria-label": t("menu.more"), hidden: !headMenuOpen },
+        railMenuItem(
+          "import",
+          t("toolbar.import"),
+          importRegular({ size: 14 }),
+          () => {
+            setHeadMenuOpen(!1), setImportState({ kind: "idle" }), setDialog("import");
+          },
+          busy,
+          "import"
+        ),
+        railMenuItem(
+          "export",
+          t("toolbar.export"),
+          exportRegular({ size: 14 }),
+          () => {
+            setHeadMenuOpen(!1), setExportState({ kind: "idle" }), setDialog("export");
+          },
+          busy,
+          "export"
+        ),
+        railMenuItem("refresh", t("rail.refresh"), refreshRegular({ size: 14 }), () => {
+          setHeadMenuOpen(!1), refreshAll();
+        }, busy, "refresh")
+      ),
+      h(
+        "div",
+        { className: "att-rail-search-box" },
+        h("span", { className: "att-rail-search-icon", "aria-hidden": "true" }, searchRegular({ size: 13 })),
+        h("input", {
+          className: "att-rail-search",
+          type: "search",
+          value: query,
+          placeholder: t("rail.search"),
+          "aria-label": t("rail.search"),
+          "data-at-terminal-search": "servers",
+          onChange: (event) => setQuery(String(event.target?.value ?? ""))
+        }),
+        searchActive ? h("span", { className: "att-rail-search-count", "data-at-terminal-search-count": "" }, `${visible.length}/${servers.length}`) : null
+      )
+    ),
+    removal.kind === "failed" ? h("div", { className: "att-rail-notice-error" }, renderFailure(t, removal)) : null,
+    h(
+      "div",
+      { className: "att-rail-scroll", role: "listbox", "aria-label": t("servers.title") },
+      state.kind === "pending" ? h("div", { className: "att-rail-muted" }, t("servers.pending")) : state.kind === "failed" ? h("div", { className: "att-rail-error", role: "alert" }, t("error.title"), " \xB7 ", state.code) : h(
+        "div",
+        null,
+        connectedRows.length > 0 ? h(
+          "section",
+          { className: "att-rail-group", key: "connected" },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "att-rail-group-head",
+              "aria-expanded": searchActive || !connectedCollapsed,
+              onClick: () => setConnectedCollapsed((prev) => !prev)
+            },
+            searchActive || !connectedCollapsed ? chevronDownRegular({ size: 10, className: "att-rail-chevron" }) : chevronRightRegular({ size: 10, className: "att-rail-chevron" }),
+            h("span", null, t("rail.connected")),
+            h("span", { className: "att-rail-group-count" }, String(connectedRows.length))
+          ),
+          ...connectedCollapsed && !searchActive ? [] : connectedRows.map(
+            (row) => h(
+              "div",
+              {
+                key: row.tab.id,
+                className: "att-rail-row connected",
+                role: "option",
+                "aria-selected": row.tab.id === props.activeTabId,
+                tabIndex: row.tab.id === props.activeTabId ? 0 : -1,
+                "data-at-terminal-rail-session": row.tab.id,
+                onClick: () => props.onSelectTab(row.tab.id)
+              },
+              h("span", { className: "att-rail-status connected" }),
+              h(
+                "span",
+                { className: "att-rail-copy" },
+                h("span", { className: "att-rail-name" }, t("rail.sessionName", { name: row.label, index: row.ordinal })),
+                h("span", { className: "att-rail-address" }, row.address)
+              ),
+              row.auth === "" ? null : h("span", { className: "att-rail-auth" }, row.auth),
+              props.onCloseTab !== void 0 ? h(
+                "span",
+                { className: "att-rail-row-actions" },
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "att-row-action",
+                    title: t("workspace.closeTab", { name: row.label }),
+                    "aria-label": t("workspace.closeTab", { name: row.label }),
+                    tabIndex: -1,
+                    onClick: (event) => {
+                      event.stopPropagation(), props.onCloseTab?.(row.tab.id);
+                    },
+                    "data-at-terminal-action": "rail-session-close"
+                  },
+                  closeRegular({ size: 12 })
+                )
+              ) : null
+            )
+          )
+        ) : null,
+        groups.length === 0 ? h(
+          "div",
+          { className: "att-rail-empty", "data-at-terminal-empty": query.trim() !== "" ? "filtered" : "none" },
+          h("div", { className: "att-empty-icon", "aria-hidden": "true" }, serverRegular({ size: 22 })),
+          h("div", { className: "att-rail-empty-title" }, query.trim() !== "" ? t("servers.noMatch") : t("rail.empty")),
+          h("div", { className: "att-rail-empty-copy" }, query.trim() !== "" ? t("servers.noMatchHint") : t("servers.empty")),
+          query.trim() === "" ? h(
+            "div",
+            { className: "att-rail-empty-actions" },
+            h("button", { type: "button", className: "att-btn primary", onClick: props.onNewServer, "data-at-terminal-action": "empty-new" }, t("toolbar.new")),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "att-btn",
+                onClick: () => {
+                  setImportState({ kind: "idle" }), setDialog("import");
+                },
+                "data-at-terminal-action": "empty-import"
+              },
+              t("toolbar.import")
+            )
+          ) : null
+        ) : groups.map((group) => {
+          let groupKey = group.name ?? "__ungrouped__", isCollapsed = !searchActive && !expandedGroups.includes(groupKey);
+          return h(
+            "section",
+            { key: group.name ?? ":ungrouped", className: "att-rail-group", "data-at-terminal-group-wrap": group.name ?? "" },
+            h(
+              "button",
+              {
+                type: "button",
+                className: "att-rail-group-head",
+                "aria-expanded": !isCollapsed,
+                "data-at-terminal-group": group.name ?? "",
+                onClick: () => setExpandedGroups(
+                  (prev) => prev.includes(groupKey) ? prev.filter((item) => item !== groupKey) : [...prev, groupKey]
+                )
+              },
+              isCollapsed ? chevronRightRegular({ size: 10, className: "att-rail-chevron" }) : chevronDownRegular({ size: 10, className: "att-rail-chevron" }),
+              h("span", null, group.name ?? t("servers.ungrouped")),
+              h("span", { className: "att-rail-group-count" }, String(group.servers.length))
+            ),
+            ...isCollapsed ? [] : group.servers.map(
+              (server) => h(RailRow, {
+                key: text(server.id),
+                t,
+                server,
+                selected: text(server.id) === props.selectedServerId,
+                roving: text(server.id) === rovingId,
+                hostMenu,
+                menuTarget: hostMenu ? (entry) => ({ kind: SERVER_MENU_TARGET, value: { tabKey: RAIL_MENU_TAB_KEY, serverId: text(entry.id) } }) : void 0,
+                getTriggerProps: hostMenu ? getTriggerProps : void 0,
+                onOpenMenu: hostMenu ? (target, point) => contextMenus?.open?.(target, point) : void 0,
+                onRowMenu: (event, entry) => {
+                  event.preventDefault(), props.onSelect(text(entry.id)), setMenu({
+                    x: clampMenu2(event.clientX, 176, typeof window > "u" ? 1024 : window.innerWidth),
+                    y: clampMenu2(event.clientY, 176, typeof window > "u" ? 768 : window.innerHeight),
+                    server: entry
+                  });
+                },
+                onSelect: () => props.onSelect(text(server.id)),
+                onOpenSession: () => props.onOpenSession(text(server.id))
+              })
+            )
+          );
+        })
+      )
+    ),
+    h(
+      "footer",
+      { className: "att-rail-foot" },
+      summaryDetail !== "" ? h(
+        "span",
+        { className: "att-rail-summary-hint", title: summaryDetail },
+        `${t("summary.servers", { count: servers.length })}${connected > 0 ? ` \xB7 ${t("rail.connectedCount", { count: connected })}` : ""}`
+      ) : h("span", { className: "att-rail-summary-hint" }, t("rail.connectedCount", { count: connected })),
+      h("span", { className: "att-rail-spacer" }),
+      props.onOpenMonitor !== void 0 ? railIconButton("rail-monitor", t("monitor.title"), gaugeRegular({ size: 14 }), () => props.onOpenMonitor?.(), !1, "rail-monitor") : null
+    ),
+    toast !== null ? h(
+      "div",
+      { className: "att-rail-toast", role: "status", "data-at-terminal-rail-toast": "" },
+      h("span", { className: "att-rail-toast-copy" }, toast),
+      h(
+        "button",
+        {
+          type: "button",
+          className: "att-rail-toast-close",
+          "aria-label": t("dialog.close"),
+          title: t("dialog.close"),
+          onClick: () => setToast(null)
+        },
+        closeRegular({ size: 12 })
+      )
+    ) : null,
+    dialog === "export" ? renderExportDialog({
+      t,
+      includePasswords,
+      includePrivateKeys,
+      password: exportPassword,
+      state: exportState,
+      onIncludePasswords: setIncludePasswords,
+      onIncludePrivateKeys: setIncludePrivateKeys,
+      onPassword: setExportPassword,
+      onSubmit: runExport,
+      onClose: () => setDialog("none")
+    }) : null,
+    dialog === "import" ? renderImportDialog({
+      t,
+      fileName: importFileName,
+      password: importPassword,
+      strategy: importStrategy,
+      state: importState,
+      onFile: (file, read) => {
+        setImportFileName(file?.name ?? null), importReadRef.current = file === null ? null : read;
+      },
+      onPassword: setImportPassword,
+      onStrategy: setImportStrategy,
+      onSubmit: runImport,
+      onClose: () => setDialog("none")
+    }) : null,
+    confirm !== null ? renderConfirmDialog({
+      t,
+      ...confirm.request,
+      onConfirm: () => answerConfirm(!0),
+      onClose: () => answerConfirm(!1)
+    }) : null,
+    menu !== null && !hostMenu ? h(
+      "div",
+      {
+        key: "menu",
+        ref: menuFocus.ref,
+        className: "att-menu",
+        role: "menu",
+        "aria-label": t("menu.more"),
+        style: { left: `${menu.x}px`, top: `${menu.y}px` },
+        "data-at-terminal-menu": text(menu.server.id),
+        onClick: (event) => event.stopPropagation(),
+        onKeyDown: menuFocus.onKeyDown
+      },
+      h(
+        "button",
+        {
+          key: "connect",
+          type: "button",
+          className: "att-menu-item",
+          role: "menuitem",
+          tabIndex: -1,
+          onClick: () => {
+            let id = text(menu.server.id);
+            setMenu(null), props.onOpenSession(id);
+          },
+          "data-at-terminal-action": "menu-connect"
+        },
+        t("menu.connect")
+      ),
+      ...props.onOpenMonitor !== void 0 ? [
+        h(
+          "button",
+          {
+            key: "monitor",
+            type: "button",
+            className: "att-menu-item",
+            role: "menuitem",
+            tabIndex: -1,
+            onClick: () => {
+              let id = text(menu.server.id);
+              setMenu(null), props.onOpenMonitor?.(id);
+            },
+            "data-at-terminal-action": "menu-monitor"
+          },
+          t("monitor.title")
+        )
+      ] : [],
+      h(
+        "button",
+        {
+          key: "edit",
+          type: "button",
+          className: "att-menu-item",
+          role: "menuitem",
+          tabIndex: -1,
+          onClick: () => {
+            let target = menu.server;
+            setMenu(null), props.onEditServer(target);
+          },
+          "data-at-terminal-action": "menu-edit"
+        },
+        t("menu.edit")
+      ),
+      h(
+        "button",
+        {
+          key: "copy",
+          type: "button",
+          className: "att-menu-item",
+          role: "menuitem",
+          tabIndex: -1,
+          onClick: () => copyAddress(menu.server),
+          "data-at-terminal-action": "menu-copy"
+        },
+        t("menu.copy")
+      ),
+      h(
+        "button",
+        {
+          key: "remove",
+          type: "button",
+          className: "att-menu-item danger",
+          role: "menuitem",
+          tabIndex: -1,
+          onClick: () => runRemove(menu.server),
+          "data-at-terminal-action": "menu-remove"
+        },
+        t("menu.remove")
+      )
+    ) : null
+  );
+}
+
+// src/platform/dsh/client/views/assetDetail.ts
+var import_react16 = __toESM(require("react"), 1);
+function trustLabel(t, value) {
+  return t(value === "full" ? "detail.trust.full" : value === "policy" ? "detail.trust.policy" : "detail.trust.none");
+}
+function authDetail(t, server) {
+  if (server.authType === "agent") return t("detail.auth.agent");
+  if (server.authType === "privateKey") {
+    let name = text(server.privateKeyFileName) || text(server.privateKeyPath).split("/").filter(Boolean).pop() || "";
+    return name === "" ? t("detail.auth.privateKeyShort") : t("detail.auth.privateKey", { name });
+  }
+  return server.hasPassword === !1 ? t("detail.auth.passwordMissing") : t("detail.auth.passwordSaved");
+}
+function DetailCell(props) {
+  return h(
+    "div",
+    { className: "att-asset-detail-cell" },
+    h("span", { className: "att-asset-detail-label" }, props.label),
+    h(
+      "span",
+      { className: props.code === !0 ? "att-asset-detail-value is-code" : "att-asset-detail-value", title: props.value },
+      props.value
+    )
+  );
+}
+function DetailCard(props) {
+  let { t, server } = props, [copied, setCopied] = import_react16.default.useState(!1), copyTimerRef = import_react16.default.useRef(null), sshCommand = `ssh ${text(server.username)}@${text(server.host)} -p ${count(server.port)}`, jumpName = server.jumpHostId === void 0 || server.jumpHostId === "" ? "" : text(props.servers.find((entry) => text(entry.id) === text(server.jumpHostId))?.label) || text(server.jumpHostId);
+  import_react16.default.useEffect(() => (typeof window < "u" && copyTimerRef.current !== null && (window.clearTimeout(copyTimerRef.current), copyTimerRef.current = null), setCopied(!1), () => {
+    typeof window < "u" && copyTimerRef.current !== null && (window.clearTimeout(copyTimerRef.current), copyTimerRef.current = null);
+  }), [server.id]);
+  let copyCommand = () => {
+    let write = typeof navigator < "u" ? navigator.clipboard?.writeText(sshCommand) : void 0;
+    write !== void 0 && write.catch(() => {
+    }), setCopied(!0), typeof window < "u" && (copyTimerRef.current !== null && window.clearTimeout(copyTimerRef.current), copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null, setCopied(!1);
+    }, 2e3));
+  };
+  return h(
+    "div",
+    { className: "att-asset-detail-card", "data-at-terminal-server-detail": text(server.id) },
+    h("div", { className: "att-asset-detail-eyebrow" }, t("detail.eyebrow")),
+    h(
+      "div",
+      { className: "att-asset-detail-title" },
+      text(server.label),
+      h("span", { className: "att-rail-auth" }, authLabel(t, server.authType))
+    ),
+    h("div", { className: "att-asset-detail-address" }, `${text(server.username)}@${text(server.host)}:${count(server.port)}`),
+    h(
+      "div",
+      { className: "att-asset-detail-grid" },
+      h(DetailCell, { label: t("detail.meta.host"), value: `${text(server.username)}@${text(server.host)}:${count(server.port)}`, code: !0 }),
+      h(DetailCell, { label: t("detail.meta.auth"), value: authDetail(t, server) }),
+      h(DetailCell, {
+        label: t("detail.meta.route"),
+        value: jumpName === "" ? t("detail.meta.direct") : t("detail.meta.jumpVia", { name: jumpName })
+      }),
+      h(DetailCell, { label: t("detail.meta.encoding"), value: text(server.encoding) || "utf-8" }),
+      h(DetailCell, { label: t("detail.meta.trust"), value: trustLabel(t, server.agentCommandTrust) }),
+      h(DetailCell, { label: t("detail.meta.activeTerminals"), value: String(props.activeCount) })
+    ),
+    h(
+      "div",
+      { className: "att-asset-detail-actions" },
+      props.activeTab !== void 0 ? h(
+        "button",
+        {
+          type: "button",
+          className: "att-btn primary",
+          "data-at-terminal-action": "detail-switch-terminal",
+          onClick: props.onSelectTab
+        },
+        t("detail.switchTerminal")
+      ) : h(
+        "button",
+        {
+          type: "button",
+          className: "att-btn primary",
+          "data-at-terminal-action": "detail-connect",
+          onClick: props.onConnect
+        },
+        t("detail.connect")
+      ),
+      props.activeTab !== void 0 ? h(
+        "button",
+        {
+          type: "button",
+          className: "att-btn",
+          "data-at-terminal-action": "detail-new-terminal",
+          onClick: props.onConnect
+        },
+        t("detail.newTerminal")
+      ) : null,
+      h(
+        "span",
+        { className: "att-asset-detail-secondary" },
+        h(
+          "button",
+          { type: "button", className: "att-btn", "data-at-terminal-action": "detail-manage", onClick: props.onManage },
+          t("detail.manage")
+        ),
+        props.onOpenMonitor !== void 0 ? h(
+          "button",
+          { type: "button", className: "att-btn", "data-at-terminal-action": "detail-monitor", onClick: props.onOpenMonitor },
+          t("monitor.title")
+        ) : null,
+        h(
+          "button",
+          { type: "button", className: "att-btn", "data-at-terminal-action": "detail-copy-ssh", onClick: copyCommand },
+          t(copied ? "detail.copied" : "detail.copySsh")
+        )
+      )
+    )
+  );
+}
+function AtTerminalAssetDetail(props) {
+  let { t } = props, state = useHostRead("servers.list", props.catalogRevision ?? 0), servers = state.kind === "ok" ? serverViews(state.result) : [], selected = servers.find((server) => text(server.id) === props.selectedServerId), activeTabs = (props.sessionTabs ?? []).filter(
+    (tab) => tab.kind === "session" && tab.serverId === props.selectedServerId
+  ), activeTab = activeTabs[0];
+  return h(
+    "section",
+    { className: "att-asset-detail", "data-at-terminal-asset-detail": "" },
+    state.kind === "failed" ? h("div", { className: "att-banner", role: "alert" }, t("error.title"), " \xB7 ", state.code) : servers.length === 0 && state.kind === "ok" ? h(
+      "div",
+      { className: "att-asset-detail-empty" },
+      h("div", { className: "att-asset-detail-eyebrow" }, t("detail.eyebrow")),
+      h("h2", null, t("detail.noServers")),
+      h("p", null, t("detail.noServersCopy")),
+      h("button", { type: "button", className: "att-btn primary", onClick: props.onNewServer }, t("rail.add"))
+    ) : selected === void 0 ? h(
+      "div",
+      { className: "att-asset-detail-empty" },
+      h("div", { className: "att-asset-detail-eyebrow" }, t("detail.eyebrow")),
+      h("h2", null, t("detail.pick")),
+      h("p", null, t("detail.pickCopy"))
+    ) : h(DetailCard, {
+      t,
+      server: selected,
+      servers,
+      activeTab,
+      activeCount: activeTabs.length,
+      onConnect: () => props.onConnect(text(selected.id)),
+      onSelectTab: activeTab === void 0 ? void 0 : () => props.onSelectTab?.(activeTab.id),
+      onManage: () => props.onEditServer(selected),
+      onOpenMonitor: props.onOpenMonitor === void 0 ? void 0 : () => props.onOpenMonitor?.(text(selected.id))
+    })
+  );
+}
+
+// src/platform/dsh/client/views/assetFormBody.ts
+var import_react17 = __toESM(require("react"), 1);
+function formsDiffer2(left, right) {
+  return Object.keys(left).some((field) => left[field] !== right[field]);
+}
+function AtTerminalAssetFormBody(props) {
+  let { t, tabKey, serverId } = props, isNew = serverId === "", serversState = useHostRead("servers.list", props.catalogRevision), servers = serversState.kind === "ok" ? serverViews(serversState.result) : [], groups = serversState.kind === "ok" && Array.isArray(serversState.result.groups) ? serversState.result.groups : [], restored = readAssetFormState(tabKey), [form, setForm] = import_react17.default.useState(restored?.form ?? emptyForm()), baselineRef = import_react17.default.useRef(restored?.baseline ?? emptyForm()), hydratedRef = import_react17.default.useRef(restored !== void 0 || isNew), [formError, setFormError] = import_react17.default.useState(null), [saveState, setSaveState] = import_react17.default.useState({ kind: "idle" }), [showPassword, setShowPassword] = import_react17.default.useState(!1), [groupMenuOpen, setGroupMenuOpen] = import_react17.default.useState(!1), [confirm, setConfirm] = import_react17.default.useState(null);
+  import_react17.default.useEffect(() => {
+    if (hydratedRef.current || serversState.kind !== "ok") return;
+    let match = servers.find((entry) => text(entry.id) === serverId);
+    if (match !== void 0) {
+      let initial = formFromServer(match);
+      hydratedRef.current = !0, baselineRef.current = initial, setForm(initial);
+    }
+  }, [serversState.kind, servers, serverId]);
+  let dirty = formsDiffer2(form, baselineRef.current);
+  import_react17.default.useEffect(() => {
+    saveAssetFormState(tabKey, { form, baseline: baselineRef.current, dirty }), setTabDirty(tabKey, dirty);
+  }, [tabKey, form, dirty]);
+  let requestConfirm = (request) => new Promise((resolve) => setConfirm({ request, resolve })), answerConfirm = (answer) => {
+    let pending3 = confirm;
+    pending3 !== null && (setConfirm(null), pending3.resolve(answer));
+  }, handleSave = () => {
+    if (saveState.kind === "pending") return;
+    let creating = form.id === "" && isNew, problem = validateForm(t, form, creating);
+    if (problem !== null) {
+      setFormError(problem);
+      return;
+    }
+    setFormError(null), setSaveState({ kind: "pending" }), callRpc("servers.save", { server: buildServerInput(form, creating) }).then(
+      (result) => {
+        let payload = result ?? {}, savedId = text(payload.id) || form.id || serverId, label = text(payload.label) || form.label.trim();
+        clearTabState(tabKey, "assetForm"), props.onSaved(savedId, label);
+      },
+      (error) => setSaveState({ kind: "failed", ...asFailure(error) })
+    );
+  }, handleCancel = () => {
+    (async () => dirty && !await requestConfirm({
+      title: t("dialog.confirmDiscardTitle"),
+      message: t("form.discardConfirm"),
+      confirmLabel: t("form.discard"),
+      danger: !0
+    }) || (clearTabState(tabKey, "assetForm"), props.onCancel()))();
+  };
+  return h(
+    "div",
+    { className: "att-root att-workspace-surface", "data-at-terminal-body": "form" },
+    renderFormView({
+      t,
+      form,
+      isNew,
+      groups,
+      servers,
+      showPassword,
+      groupMenuOpen,
+      formError,
+      saveState,
+      hideToolbar: !0,
+      onField: (field, value) => {
+        setFormError(null), setForm((previous) => ({ ...previous, [field]: value }));
+      },
+      onCheck: (field, value) => setForm((previous) => ({ ...previous, [field]: value })),
+      onAuthType: (value) => setForm((previous) => ({ ...previous, authType: value })),
+      onTogglePassword: () => setShowPassword((previous) => !previous),
+      onToggleGroupMenu: () => setGroupMenuOpen((previous) => !previous),
+      onPickGroup: (name) => {
+        setForm((previous) => ({ ...previous, group: name })), setGroupMenuOpen(!1);
+      },
+      onSave: handleSave,
+      onCancel: handleCancel,
+      onBack: handleCancel
+    }),
+    confirm !== null ? renderConfirmDialog({
+      t,
+      ...confirm.request,
+      onConfirm: () => answerConfirm(!0),
+      onClose: () => answerConfirm(!1)
+    }) : null
+  );
+}
+
+// src/platform/dsh/client/views/fileTabBody.ts
+var import_react18 = __toESM(require("react"), 1);
+function base64Blob(base64) {
+  let bytes;
+  if (typeof Uint8Array.fromBase64 == "function")
+    bytes = Uint8Array.fromBase64(base64);
+  else {
+    let binary = atob(base64);
+    bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  }
+  return new Blob([bytes], { type: "application/x-at-terminal-file" });
+}
+function AtTerminalFileTabBody(props) {
+  let { t, tabKey, filePath } = props, sessionInfo = useSessionConnectionInfo(props.sessionId), terminalId = sessionInfo.hostTerminalId !== "" ? sessionInfo.hostTerminalId : props.hostTerminalId ?? "", restored = readFileEditorState(tabKey), [pane, setPane] = import_react18.default.useState(
+    restored?.pane ?? { kind: "pending", path: filePath, mode: props.initialMode }
+  ), [confirm, setConfirm] = import_react18.default.useState(null), [download, setDownload] = import_react18.default.useState({ kind: "idle" }), loadedOnceRef = import_react18.default.useRef(restored?.pane.kind === "ready"), requestConfirm = (request) => new Promise((resolve) => setConfirm({ request, resolve })), answerConfirm = (answer) => {
+    let pending3 = confirm;
+    pending3 !== null && (setConfirm(null), pending3.resolve(answer));
+  }, loadGenerationRef = import_react18.default.useRef(0), loadFile = (mode) => {
+    let generation = loadGenerationRef.current + 1;
+    if (loadGenerationRef.current = generation, terminalId === "") {
+      setPane({
+        kind: "failed",
+        path: filePath,
+        mode,
+        code: "no-active-terminal",
+        message: t("workspace.fileNoSession")
+      });
+      return;
+    }
+    setPane({ kind: "pending", path: filePath, mode }), callRpc("sftp.readFile", { path: filePath, terminalId }).then(
+      (result) => {
+        if (loadGenerationRef.current !== generation) return;
+        let file = sftpFileText(result);
+        setPane({ kind: "ready", path: filePath, mode, file, draft: file.text, dirty: !1, save: { kind: "idle" } });
+      },
+      (error) => {
+        if (loadGenerationRef.current !== generation) return;
+        let failure2 = asFailure(error);
+        setPane({ kind: "failed", path: filePath, mode, code: failure2.code, message: failure2.message });
+      }
+    );
+  };
+  import_react18.default.useEffect(() => {
+    if (!loadedOnceRef.current) {
+      if (terminalId === "") {
+        setPane({
+          kind: "failed",
+          path: filePath,
+          mode: props.initialMode,
+          code: "no-active-terminal",
+          message: t("workspace.fileNoSession")
+        });
+        return;
+      }
+      loadedOnceRef.current = !0, loadFile(props.initialMode);
+    }
+  }, [tabKey, terminalId, filePath]), import_react18.default.useEffect(() => {
+    saveFileEditorState(tabKey, { pane }), setTabDirty(tabKey, pane.kind === "ready" && pane.dirty);
+  }, [tabKey, pane]);
+  let handleSave = (overwrite) => {
+    if (pane.kind !== "ready") return;
+    if (terminalId === "") {
+      setPane({
+        ...pane,
+        save: { kind: "failed", code: "no-active-terminal", message: t("workspace.fileNoSession") }
+      });
+      return;
+    }
+    let savedDraft = pane.draft;
+    setPane({ ...pane, save: { kind: "pending" } }), callRpc("sftp.writeFile", {
+      path: pane.path,
+      text: savedDraft,
+      eol: pane.file.eol,
+      expectedSize: pane.file.size,
+      expectedModifiedAt: pane.file.modifiedAt,
+      overwrite,
+      terminalId
+    }).then(
+      (result) => {
+        let written = sftpWriteResult(result);
+        setPane(
+          (current) => current.kind !== "ready" || current.path !== pane.path ? current : {
+            ...current,
+            file: { ...current.file, text: savedDraft, size: written.size, modifiedAt: written.modifiedAt },
+            dirty: current.draft !== savedDraft,
+            save: { kind: "saved", size: written.size }
+          }
+        );
+      },
+      (error) => {
+        let failure2 = asFailure(error);
+        setPane(
+          (current) => current.kind !== "ready" || current.path !== pane.path ? current : {
+            ...current,
+            save: failure2.code === "sftp-conflict" ? { kind: "conflict", message: failure2.message } : { kind: "failed", ...failure2 }
+          }
+        );
+      }
+    );
+  }, handleDownload = () => {
+    if (download.kind === "pending") return;
+    if (terminalId === "") {
+      setDownload({ kind: "failed", code: "no-active-terminal", message: t("workspace.fileNoSession") });
+      return;
+    }
+    let fileName = filePath.split("/").filter(Boolean).pop() || "remote-file", transferId = `sftp-tab-dl-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    setDownload({ kind: "pending", percent: 0 });
+    let stopProgress = listenSftpProgress(transferId, ({ percent }) => {
+      setDownload((prev) => prev.kind === "pending" ? { kind: "pending", percent } : prev);
+    });
+    callRpc("sftp.download", { path: filePath, terminalId, transferId }).then(
+      async (result) => {
+        stopProgress();
+        let payload = result ?? {}, name = typeof payload.name == "string" && payload.name !== "" ? payload.name : fileName, base64 = typeof payload.base64 == "string" ? payload.base64 : "";
+        try {
+          let fileActions = fileActionsFrom(props);
+          fileActions === void 0 ? saveBytes(name, base64) : await fileActions.save(
+            {
+              read: async () => base64Blob(base64),
+              name,
+              mediaType: "application/x-at-terminal-file"
+            },
+            "download"
+          ), setDownload({ kind: "idle" });
+        } catch (error) {
+          postDiagnostic("warn", `fileActions.save failed: ${String(error?.message ?? error)}`, "sftp-download", null, null);
+          try {
+            saveBytes(name, base64), setDownload({ kind: "idle" });
+          } catch (fallbackError) {
+            setDownload({ kind: "failed", ...asFailure(fallbackError) });
+          }
+        }
+      },
+      (error) => {
+        stopProgress(), setDownload({ kind: "failed", ...asFailure(error) });
+      }
+    );
+  }, handleClose = () => {
+    (async () => pane.kind === "ready" && pane.dirty && !await requestConfirm({
+      title: t("dialog.confirmDiscardTitle"),
+      message: t("workspace.fileCloseConfirm", { name: filePath }),
+      confirmLabel: t("sftp.discard"),
+      danger: !0
+    }) || (clearTabState(tabKey, "file"), props.onCloseTab()))();
+  };
+  return h(
+    "div",
+    { className: "att-root att-workspace-surface", "data-at-terminal-body": "file" },
+    renderSftpFileView({
+      t,
+      visible: !0,
+      mode: "sftp",
+      onMode: () => {
+      },
+      hideNav: !0,
+      serverLabel: props.serverLabel,
+      pane,
+      onDraft: (value) => setPane(
+        (current) => current.kind !== "ready" ? current : { ...current, draft: value, dirty: value !== current.file.text }
+      ),
+      onEdit: () => {
+        setPane((current) => current.kind !== "ready" ? current : { ...current, mode: "edit", save: { kind: "idle" } }), props.onModeChange?.("edit");
+      },
+      onRevert: () => {
+        setPane(
+          (current) => current.kind !== "ready" ? current : { ...current, mode: "view", draft: current.file.text, dirty: !1, save: { kind: "idle" } }
+        ), props.onModeChange?.("view");
+      },
+      onSave: handleSave,
+      onReload: () => loadFile(pane.mode),
+      onClose: handleClose,
+      onDownload: handleDownload,
+      downloading: download.kind === "pending",
+      downloadPercent: download.kind === "pending" ? download.percent : void 0,
+      downloadFailure: download.kind === "failed" ? download : null,
+      tree: null,
+      split: !1
+    }),
+    confirm !== null ? renderConfirmDialog({
+      t,
+      ...confirm.request,
+      onConfirm: () => answerConfirm(!0),
+      onClose: () => answerConfirm(!1)
+    }) : null
+  );
+}
+
+// src/platform/dsh/client/views/chatPanel.ts
+var import_react19 = __toESM(require("react"), 1);
+function FixedChatConversationView(props) {
+  let renderSlot = props.renderSlot;
+  return renderSlot("conversation.session", { view: "chat" });
+}
+function AtTerminalChatSlot(props) {
+  let session = props.useSession((value) => value), shellPhase = (props.useConversation((value) => value)?.activeTargets?.size ?? 0) > 0 || session?.blank === !1 && session?.awaitingFirstTurn !== !0 || session?.running === !0 ? "active" : session?.promptAttempted === !0 ? "engaging" : "blank", summaryBlank = props.useSessions((state) => state?.byId?.[props.sessionId]?.blank), settling = shellPhase === "blank" && session?.openState === "loading" && summaryBlank !== !0, hero = shellPhase === "blank" && (session?.openState === "open" || summaryBlank === !0), phase = settling ? "settling" : hero ? "hero" : "active";
+  return typeof props.renderFactorySlot != "function" ? h("div", { className: "att-chat-empty" }, "Conversation renderer is unavailable.") : props.renderFactorySlot(
+    "conversation.content",
+    {
+      variant: "embedded",
+      phase,
+      hero,
+      onWorkspaceSelected: props.onWorkspaceSelected ?? (() => {
+      })
+    },
+    { slots: { views: FixedChatConversationView } }
+  );
+}
+function sessionDisplayLabels(sessions2) {
+  let totals = /* @__PURE__ */ new Map();
+  for (let session of sessions2) totals.set(session.title, (totals.get(session.title) ?? 0) + 1);
+  let seen = /* @__PURE__ */ new Map();
+  return sessions2.map((session) => {
+    let ordinal = (seen.get(session.title) ?? 0) + 1;
+    return seen.set(session.title, ordinal), (totals.get(session.title) ?? 0) > 1 ? `${session.title} \xB7 ${ordinal}` : session.title;
+  });
+}
+function SessionPicker(props) {
+  let { t, sessions: sessions2, labels } = props, [open, setOpen] = import_react19.default.useState(!1), selectedIndex = sessions2.findIndex((session) => session.id === props.activeSessionId), [activeIndex, setActiveIndex] = import_react19.default.useState(() => Math.max(0, selectedIndex)), rootRef = import_react19.default.useRef(null);
+  import_react19.default.useEffect(() => {
+    if (sessions2.length === 0) {
+      setActiveIndex(0), setOpen(!1);
+      return;
+    }
+    setActiveIndex((prev) => selectedIndex >= 0 ? selectedIndex : Math.max(0, Math.min(sessions2.length - 1, prev)));
+  }, [sessions2.length, selectedIndex]), import_react19.default.useEffect(() => {
+    if (!open || typeof document > "u") return;
+    let onDown = (event) => {
+      let node = rootRef.current, target = event.target;
+      node !== null && target !== null && !node.contains(target) && setOpen(!1);
+    }, onKey = (event) => {
+      event.key === "Escape" && setOpen(!1);
+    };
+    return document.addEventListener("pointerdown", onDown), document.addEventListener("keydown", onKey), () => {
+      document.removeEventListener("pointerdown", onDown), document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+  let current = selectedIndex >= 0 ? labels[selectedIndex] : t("chat.noSessions"), currentBlank = selectedIndex >= 0 ? sessions2[selectedIndex]?.blank === !0 : !0, choose = (index) => {
+    let session = sessions2[index];
+    session !== void 0 && (props.onSelectSession?.(session.id), setOpen(!1));
+  }, onTriggerKeyDown = (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault(), open || setOpen(!0);
+      let delta = event.key === "ArrowDown" ? 1 : -1;
+      setActiveIndex((prev) => Math.max(0, Math.min(sessions2.length - 1, prev + delta)));
+      return;
+    }
+    if (event.key === "Escape") {
+      if (!open) return;
+      event.preventDefault(), setOpen(!1);
+      return;
+    }
+    (event.key === "Enter" || event.key === " " || event.key === "Spacebar") && (event.preventDefault(), open ? choose(activeIndex) : setOpen(!0));
+  }, onMenuKeyDown = (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      let delta = event.key === "ArrowDown" ? 1 : -1;
+      setActiveIndex((prev) => Math.max(0, Math.min(sessions2.length - 1, prev + delta)));
+      return;
+    }
+    if (event.key === "Home" || event.key === "End") {
+      event.preventDefault(), setActiveIndex(event.key === "Home" ? 0 : Math.max(0, sessions2.length - 1));
+      return;
+    }
+    if (event.key === "Enter" || event.key === " " || event.key === "Spacebar") {
+      event.preventDefault(), choose(activeIndex);
+      return;
+    }
+    event.key === "Escape" && (event.preventDefault(), event.stopPropagation?.(), setOpen(!1));
+  };
+  return h(
+    "div",
+    { className: "att-chat-session-picker", ref: rootRef },
+    h(
+      "button",
+      {
+        type: "button",
+        className: "att-chat-session-trigger",
+        "aria-haspopup": "listbox",
+        "aria-expanded": open,
+        "aria-label": t("chat.switchSession"),
+        title: current,
+        disabled: sessions2.length === 0,
+        onClick: () => setOpen((value) => {
+          let next = !value;
+          return next && selectedIndex >= 0 && setActiveIndex(selectedIndex), next;
+        }),
+        onKeyDown: onTriggerKeyDown,
+        "data-at-terminal-action": "chat-session-trigger"
+      },
+      h("span", {
+        className: "att-chat-session-dot",
+        "data-state": currentBlank ? "blank" : "active",
+        "aria-hidden": "true"
+      }),
+      h("span", { className: "att-chat-session-trigger-label" }, current),
+      h("span", { className: "att-chat-session-trigger-chevron", "aria-hidden": "true" }, chevronDownRegular({ size: 12 }))
+    ),
+    open ? h(
+      "div",
+      { className: "att-chat-session-menu", role: "listbox", "aria-label": t("chat.switchSession"), onKeyDown: onMenuKeyDown },
+      ...sessions2.map(
+        (session, index) => h(
+          "button",
+          {
+            key: session.id,
+            type: "button",
+            className: "att-chat-session-option",
+            role: "option",
+            "aria-selected": session.id === (props.activeSessionId ?? ""),
+            "data-active": index === activeIndex ? "true" : "false",
+            tabIndex: index === activeIndex ? 0 : -1,
+            onClick: () => choose(index),
+            onMouseEnter: () => setActiveIndex(index)
+          },
+          h("span", {
+            className: "att-chat-session-dot",
+            "data-state": session.blank ? "blank" : "active",
+            "aria-hidden": "true"
+          }),
+          h("span", { className: "att-chat-session-option-title" }, labels[index] ?? session.title)
+        )
+      )
+    ) : null
+  );
+}
+function AtTerminalChatRail(props) {
+  let { t } = props, sessions2 = props.sessions ?? [], labels = sessionDisplayLabels(sessions2);
+  return h(
+    "aside",
+    { className: "att-chat-rail", "data-at-terminal-chat": "" },
+    h(
+      "header",
+      { className: "att-chat-head" },
+      h("span", { className: "att-chat-title" }, t("chat.title")),
+      props.agentPreset === void 0 || props.agentPreset === null ? null : h(
+        "span",
+        { className: "att-chat-mode", "data-at-terminal-agent-preset": props.agentPreset },
+        props.agentPreset === "at-ops" ? t("chat.opsMode") : props.agentPreset
+      ),
+      props.targetLabel === void 0 || props.targetLabel === "" ? null : h(
+        "span",
+        { className: "att-chat-target", title: props.targetLabel, "data-at-terminal-chat-target": props.targetLabel },
+        t("chat.target"),
+        h("span", { className: "att-chat-target-name" }, props.targetLabel)
+      ),
+      h("span", { className: "att-rail-spacer" }),
+      props.onCollapse === void 0 ? null : h(
+        "button",
+        {
+          type: "button",
+          className: "att-rail-icon att-chat-collapse",
+          title: t("workspace.toggleRightHide"),
+          "aria-label": t("workspace.toggleRightHide"),
+          onClick: props.onCollapse,
+          "data-at-terminal-action": "rail-collapse-right"
+        },
+        panelRightRegular({ size: 14 })
+      )
+    ),
+    h(
+      "div",
+      { className: "att-chat-sessionbar" },
+      h(SessionPicker, {
+        t,
+        sessions: sessions2,
+        labels,
+        activeSessionId: props.activeSessionId,
+        onSelectSession: props.onSelectSession
+      }),
+      h(
+        "button",
+        {
+          type: "button",
+          className: "att-chat-new",
+          title: t("chat.newSession"),
+          "aria-label": t("chat.newSession"),
+          disabled: props.onNewSession === void 0,
+          onClick: () => props.onNewSession?.()
+        },
+        plusRegular({ size: 14 })
+      )
+    ),
+    props.status === "ready" && props.SessionProvider !== void 0 && props.renderChatSlot !== void 0 ? h("div", { className: "att-chat-body" }, h(props.SessionProvider, { session: props.session }, props.renderChatSlot())) : h(
+      "div",
+      { className: "att-chat-empty", role: "status" },
+      h("div", { className: "att-chat-empty-title" }, t("chat.emptyTitle")),
+      h("div", null, t(props.status === "unavailable" ? "chat.unavailable" : props.status === "loading" ? "chat.loading" : "chat.empty"))
+    )
+  );
+}
+
+// src/platform/dsh/client/workspaceLayout.ts
+var LAYOUT_STORAGE_KEY = "dsh.at-terminal.layout.v1";
+var DEFAULT_LAYOUT = {
+  leftWidth: 288,
+  rightWidth: 360,
+  leftCollapsed: !1,
+  rightCollapsed: !1
+};
+function clampLeftWidth(width, totalWidth, otherWidth = 220) {
+  let base = Number.isFinite(width) ? Math.round(width) : 288, opposite = Number.isFinite(otherWidth) ? Math.max(0, Math.round(otherWidth)) : 220, maxByContainer = totalWidth !== void 0 && totalWidth > 0 ? Math.max(200, totalWidth - 280 - opposite) : 520;
+  return Math.max(200, Math.min(Math.min(520, maxByContainer), base));
+}
+function clampRightWidth(width, totalWidth, otherWidth = 220) {
+  let base = Number.isFinite(width) ? Math.round(width) : 360, opposite = Number.isFinite(otherWidth) ? Math.max(0, Math.round(otherWidth)) : 220, maxByContainer = totalWidth !== void 0 && totalWidth > 0 ? Math.max(260, totalWidth - 280 - opposite) : 960;
+  return Math.max(260, Math.min(Math.min(960, maxByContainer), base));
+}
+function defaultStorage2() {
+  try {
+    return typeof window < "u" ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+function readWorkbenchLayout(storage = defaultStorage2()) {
+  if (storage === null) return DEFAULT_LAYOUT;
+  try {
+    let raw = storage.getItem(LAYOUT_STORAGE_KEY);
+    if (raw === null || raw === "") return DEFAULT_LAYOUT;
+    let parsed = JSON.parse(raw);
+    return parsed === null || typeof parsed != "object" ? DEFAULT_LAYOUT : {
+      leftWidth: clampLeftWidth(Number(parsed.leftWidth ?? 288)),
+      rightWidth: clampRightWidth(Number(parsed.rightWidth ?? 360)),
+      leftCollapsed: parsed.leftCollapsed === !0,
+      rightCollapsed: parsed.rightCollapsed === !0
+    };
+  } catch {
+    return DEFAULT_LAYOUT;
+  }
+}
+function saveWorkbenchLayout(state, storage = defaultStorage2()) {
+  if (storage !== null)
+    try {
+      storage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(state));
+    } catch {
+    }
+}
+function resolveGridColumns(layout, containerWidth) {
+  let showLeft = !layout.leftCollapsed, showRight = !layout.rightCollapsed, left = showLeft ? clampLeftWidth(layout.leftWidth) : 0, right = showRight ? clampRightWidth(layout.rightWidth) : 0;
+  if (containerWidth > 0) {
+    let resizers = (showLeft ? 5 : 0) + (showRight ? 5 : 0), availableSides = Math.max(0, containerWidth - 280 - resizers);
+    if (left + right > availableSides) {
+      let overflow = left + right - availableSides;
+      if (showLeft && showRight) {
+        let rightDrop = Math.min(Math.max(0, right - 260), Math.ceil(overflow / 2));
+        right -= rightDrop;
+        let remaining = overflow - rightDrop, leftDrop = Math.min(Math.max(0, left - 200), remaining);
+        left -= leftDrop;
+      } else showLeft ? left = Math.max(200, left - overflow) : showRight && (right = Math.max(260, right - overflow));
+    }
+  }
+  return { left, right };
+}
+
+// src/platform/dsh/client/views/workspace.ts
+function fileBasename(path) {
+  let parts = path.split("/").filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : path;
+}
+function WorkspaceTabButton(props) {
+  let { tab, active, t } = props, badge = useTabBadge(tab.kind === "session" ? tab.id : ""), dirty = useTabDirty(tab.id), label = "", tooltip = "", leading = null;
+  if (tab.kind === "session") {
+    let fallback = t("session.label"), base = badge?.label !== void 0 && badge.label !== "" ? badge.label : fallback;
+    label = props.duplicateServer ? `${base} \xB7 ${props.ordinal}` : base, tooltip = label, badge !== void 0 && (leading = h("span", {
+      className: "att-workspace-dot",
+      "data-at-terminal-tab-state": badge.kind,
+      "aria-hidden": "true"
+    }));
+  } else if (tab.kind === "file") {
+    let path = tab.filePath ?? "", name = fileBasename(path) || t("mode.sftp"), serverSuffix = tab.serverLabel !== void 0 && tab.serverLabel !== "" ? ` \xB7 ${tab.serverLabel}` : "";
+    label = name, tooltip = `${path}${serverSuffix}`, leading = h("span", { className: "att-workspace-tab-icon", "aria-hidden": "true" }, fileRegular({ size: 13 }));
+  } else tab.kind === "asset-form" ? (label = (tab.formServerId ?? "") === "" ? t("workspace.newAsset") : t("workspace.editAsset", { name: tab.formServerLabel || tab.formServerId || "" }), tooltip = label, leading = h("span", { className: "att-workspace-tab-icon", "aria-hidden": "true" }, editRegular({ size: 13 }))) : (label = t("workspace.monitor"), tooltip = label, leading = h("span", { className: "att-workspace-tab-icon", "aria-hidden": "true" }, gaugeRegular({ size: 13 })));
+  let closable = tab.kind !== "assets";
+  return h(
+    "div",
+    {
+      className: `att-workspace-tab-wrap${active ? " active" : ""}`,
+      "data-at-terminal-tab-kind": tab.kind,
+      "data-dirty": dirty ? "true" : "false",
+      // Middle-click closes the tab, matching every tab strip the user already has in their
+      // browser. The close button is the discoverable route; this is the fast one. `auxclick`
+      // fires for the middle button on the element that was pressed, so the wrapper owns it
+      // and the inner tab button does not have to know about a gesture it does not use.
+      onMouseDown: (event) => {
+        event.button === 1 && closable && event.preventDefault?.();
+      },
+      onAuxClick: (event) => {
+        event.button !== 1 || !closable || (event.preventDefault?.(), event.stopPropagation?.(), props.onClose());
+      }
+    },
+    h(
+      "button",
+      {
+        type: "button",
+        role: "tab",
+        "aria-selected": active,
+        "aria-label": label,
+        title: tooltip,
+        className: `att-workspace-tab${active ? " active" : ""}`,
+        "data-at-terminal-tab": tab.id,
+        onClick: props.onSelect
+      },
+      leading,
+      h("span", { className: "att-workspace-tab-label" }, label),
+      dirty ? h("span", { className: "att-workspace-tab-dirty", "aria-hidden": "true" }) : null,
+      tab.kind === "session" && badge !== void 0 ? h("span", { className: "att-sr-only" }, t(`terminal.state.${badge.kind === "problem" ? "disconnected" : badge.kind}`)) : null
+    ),
+    closable ? h(
+      "button",
+      {
+        type: "button",
+        className: "att-workspace-tab-close",
+        "aria-label": t("workspace.closeTab", { name: label }),
+        title: t("workspace.closeTab", { name: label }),
+        onClick: (event) => {
+          event.stopPropagation?.(), props.onClose();
+        }
+      },
+      closeRegular({ size: 12 })
+    ) : null
+  );
+}
+function onTabKeyDown(event, tabs, activeId, onSelect) {
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+  event.preventDefault?.();
+  let index = tabs.findIndex((tab) => tab.id === activeId);
+  if (index < 0 || tabs.length === 0) return;
+  let delta = event.key === "ArrowLeft" ? -1 : 1, next = tabs[(index + delta + tabs.length) % tabs.length];
+  next !== void 0 && onSelect(next.id);
+}
+function AtTerminalWorkspace(props) {
+  let { t } = props, snapshot = props.useWorkspace((value) => value), chat = props.useChatSession?.((value) => value) ?? {
+    status: "unavailable",
+    sessionId: null,
+    reference: null,
+    agentPreset: null,
+    sessions: []
+  }, [catalogRevision, setCatalogRevision] = import_react20.default.useState(0), serversState = useHostRead("servers.list", catalogRevision), servers = serversState.kind === "ok" ? serverViews(serversState.result) : [], [layout, setLayout] = import_react20.default.useState(() => readWorkbenchLayout()), layoutRef = import_react20.default.useRef(layout);
+  layoutRef.current = layout;
+  let [containerWidth, setContainerWidth] = import_react20.default.useState(0), containerWidthRef = import_react20.default.useRef(0);
+  containerWidthRef.current = containerWidth;
+  let [resizingSide, setResizingSide] = import_react20.default.useState(null), gridRef = import_react20.default.useRef(null), resizeCleanupRef = import_react20.default.useRef(null), [confirm, setConfirm] = import_react20.default.useState(null), [toast, setToast] = import_react20.default.useState(null), toastTimerRef = import_react20.default.useRef(null), showToast = (message) => {
+    setToast(message), !(typeof window > "u") && (toastTimerRef.current !== null && window.clearTimeout(toastTimerRef.current), toastTimerRef.current = window.setTimeout(() => {
+      setToast(null), toastTimerRef.current = null;
+    }, 2600));
+  };
+  import_react20.default.useEffect(
+    () => () => {
+      typeof window < "u" && toastTimerRef.current !== null && window.clearTimeout(toastTimerRef.current), resizeCleanupRef.current?.(), resizeCleanupRef.current = null;
+    },
+    []
+  ), import_react20.default.useEffect(() => {
+    if (typeof window > "u") return;
+    let onKey = (event) => {
+      if (event.defaultPrevented || event.shiftKey || !event.altKey || !(event.metaKey || event.ctrlKey)) return;
+      let key = String(event.key).toLowerCase();
+      if (key !== "b" && key !== "j" || typeof document < "u" && document.querySelector(".att-overlay") !== null) return;
+      let target = event.target;
+      target !== null && typeof target.closest == "function" && (target.closest('.xterm, input, textarea, select, [contenteditable], [role="textbox"]') !== null || target.isContentEditable) || (event.preventDefault(), key === "b" ? toggleLeftCollapsed() : toggleRightCollapsed());
+    };
+    return window.addEventListener("keydown", onKey), () => {
+      window.removeEventListener("keydown", onKey);
+    };
+  }, []), import_react20.default.useEffect(() => {
+    let node = gridRef.current;
+    if (node === null || typeof ResizeObserver > "u") return;
+    let observer = new ResizeObserver((entries) => {
+      let width = entries[0]?.contentRect?.width;
+      typeof width == "number" && width > 0 && setContainerWidth(width);
+    });
+    return observer.observe(node), () => {
+      observer.disconnect();
+    };
+  }, []);
+  let commitLayout = (next) => {
+    setLayout(next), saveWorkbenchLayout(next);
+  }, toggleLeftCollapsed = () => {
+    commitLayout({ ...layoutRef.current, leftCollapsed: !layoutRef.current.leftCollapsed });
+  }, toggleRightCollapsed = () => {
+    commitLayout({ ...layoutRef.current, rightCollapsed: !layoutRef.current.rightCollapsed });
+  }, startResize = (side, clientX) => {
+    if (typeof window > "u") return;
+    resizeCleanupRef.current?.();
+    let drawn = resolveGridColumns(layoutRef.current, containerWidthRef.current), startWidth = side === "left" ? drawn.left : drawn.right;
+    setResizingSide(side);
+    let onMove = (moveEvent) => {
+      let delta = moveEvent.clientX - clientX, total = containerWidthRef.current, now = resolveGridColumns(layoutRef.current, total), opposite = side === "left" ? now.right : now.left, nextWidth = side === "left" ? clampLeftWidth(startWidth + delta, total, opposite) : clampRightWidth(startWidth - delta, total, opposite);
+      setLayout((prev) => side === "left" ? { ...prev, leftWidth: nextWidth } : { ...prev, rightWidth: nextWidth });
+    }, cleanup = () => {
+      window.removeEventListener("pointermove", onMove), window.removeEventListener("pointerup", onUp), window.removeEventListener("pointercancel", onUp), resizeCleanupRef.current === cleanup && (resizeCleanupRef.current = null);
+    }, onUp = () => {
+      cleanup(), setResizingSide(null), saveWorkbenchLayout(layoutRef.current);
+    };
+    resizeCleanupRef.current = cleanup, window.addEventListener("pointermove", onMove), window.addEventListener("pointerup", onUp), window.addEventListener("pointercancel", onUp);
+  }, onResizerKeyDown = (side, event) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault?.();
+    let step = event.key === "ArrowLeft" ? -16 : 16, total = containerWidthRef.current, drawn = resolveGridColumns(layoutRef.current, total);
+    commitLayout(side === "left" ? {
+      ...layoutRef.current,
+      leftWidth: clampLeftWidth(drawn.left + step, total, drawn.right)
+    } : {
+      ...layoutRef.current,
+      rightWidth: clampRightWidth(drawn.right - step, total, drawn.left)
+    });
+  }, requestConfirm = (request) => new Promise((resolve) => setConfirm({ request, resolve })), answerConfirm = (answer) => {
+    let pending3 = confirm;
+    pending3 !== null && (setConfirm(null), pending3.resolve(answer));
+  }, handleCloseTab = (tab) => {
+    if (!isTabDirty(tab.id)) {
+      clearTabState(tab.id), props.closeTab(tab.id);
+      return;
+    }
+    let name = tab.kind === "file" ? tab.filePath ?? "" : tab.formServerLabel || t("workspace.newAsset"), message = tab.kind === "file" ? t("workspace.fileCloseConfirm", { name }) : t("form.discardConfirm"), confirmLabel = tab.kind === "file" ? t("sftp.discard") : t("form.discard");
+    (async () => await requestConfirm({
+      title: t("dialog.confirmDiscardTitle"),
+      message,
+      confirmLabel,
+      danger: !0
+    }) && (clearTabState(tab.id), props.closeTab(tab.id)))();
+  }, active = activeWorkspaceTab(snapshot), visibleTabs = snapshot.tabs.filter((tab) => tab.kind !== "assets"), serverCounts = /* @__PURE__ */ new Map();
+  for (let tab of visibleTabs)
+    tab.kind === "session" && tab.serverId !== void 0 && serverCounts.set(tab.serverId, (serverCounts.get(tab.serverId) ?? 0) + 1);
+  let seen = /* @__PURE__ */ new Map(), ordinals = /* @__PURE__ */ new Map();
+  for (let tab of visibleTabs)
+    if (tab.kind === "session" && tab.serverId !== void 0) {
+      let next = (seen.get(tab.serverId) ?? 0) + 1;
+      seen.set(tab.serverId, next), ordinals.set(tab.id, next);
+    }
+  let openSession = (serverId) => {
+    serverId !== "" && props.openSessionTab(serverId);
+  }, openNewServerTab = () => {
+    props.openAssetFormTab?.({});
+  }, openEditServerTab = (server) => {
+    props.openAssetFormTab?.({ serverId: text(server.id), serverLabel: text(server.label) });
+  }, renderChatSlot = props.renderSlot === void 0 ? void 0 : () => props.renderSlot?.("at-terminal.chat", {
+    onWorkspaceSelected: () => props.chatSessionActions?.createSession()
+  }), activeServerId = active.kind === "session" || active.kind === "file" ? active.serverId ?? "" : active.kind === "asset-form" ? active.formServerId ?? "" : active.kind === "monitor" ? active.monitorServerId ?? "" : "", chatTargetId = activeServerId !== "" ? activeServerId : snapshot.selectedServerId, chatTargetServer = servers.find((server) => text(server.id) === chatTargetId), chatTargetLabel = chatTargetServer !== void 0 ? text(chatTargetServer.label) : active.kind === "file" && active.serverLabel !== void 0 ? active.serverLabel : active.kind === "asset-form" && active.formServerLabel !== void 0 ? active.formServerLabel : chatTargetId, effective = resolveGridColumns(layout, containerWidth), gridTracks = [];
+  return layout.leftCollapsed && gridTracks.push("24px"), layout.leftCollapsed || gridTracks.push(`${effective.left}px`, "5px"), gridTracks.push("minmax(0, 1fr)"), layout.rightCollapsed || gridTracks.push("5px", `${effective.right}px`), layout.rightCollapsed && gridTracks.push("24px"), h(
+    "section",
+    {
+      className: `att-root att-workspace-root${resizingSide !== null ? " is-resizing" : ""}`,
+      "data-at-terminal-workspace": ""
+    },
+    h(
+      "header",
+      { className: "att-workspace-logo" },
+      h("span", { className: "att-workspace-logo-mark", "aria-hidden": "true" }, brandMarkRegular({ size: 32 })),
+      h("span", { className: "att-workspace-logo-title" }, t("type.label")),
+      h("span", { className: "att-workspace-logo-sub" }, t("workspace.subtitle")),
+      h("span", { className: "att-workspace-logo-spacer" })
+    ),
+    h(
+      "div",
+      {
+        className: "att-workspace-grid",
+        ref: gridRef,
+        style: { gridTemplateColumns: gridTracks.join(" ") }
+      },
+      layout.leftCollapsed ? h(
+        "button",
+        {
+          type: "button",
+          className: "att-rail-restore att-rail-restore-left",
+          title: `${t("workspace.toggleLeftShow")} (${primaryModifierLabel()}+Alt+B)`,
+          "aria-label": t("workspace.toggleLeftShow"),
+          onClick: toggleLeftCollapsed,
+          "data-at-terminal-action": "toggle-left-rail"
+        },
+        panelLeftRegular({ size: 15 })
+      ) : h(AtTerminalAssetRail, {
+        t,
+        selectedServerId: snapshot.selectedServerId,
+        catalogRevision,
+        onCatalogChanged: () => setCatalogRevision((value) => value + 1),
+        onSelect: (id) => props.selectServer(id),
+        onOpenSession: openSession,
+        onSelectTab: (id) => props.selectTab(id),
+        onCloseTab: (id) => props.closeTab(id),
+        activeTabId: snapshot.activeTabId,
+        sessionTabs: visibleTabs,
+        onNewServer: openNewServerTab,
+        onEditServer: openEditServerTab,
+        onRemovedServer: (id) => {
+          props.closeTabsForAsset?.(id), setCatalogRevision((value) => value + 1);
+        },
+        onOpenMonitor: (serverId) => {
+          props.openMonitorTab({ target: "hardware", serverId });
+        },
+        onCollapse: toggleLeftCollapsed,
+        contextMenus: props.contextMenus,
+        useContextMenu: props.useContextMenu,
+        fileActions: props.fileActions
+      }),
+      layout.leftCollapsed ? null : h("div", {
+        role: "separator",
+        "aria-orientation": "vertical",
+        "aria-label": t("workspace.resizerLeft"),
+        title: t("workspace.resizerLeft"),
+        tabIndex: 0,
+        className: `att-resizer${resizingSide === "left" ? " is-active" : ""}`,
+        "data-at-terminal-resizer": "left",
+        onPointerDown: (event) => {
+          event.preventDefault?.(), startResize("left", event.clientX);
+        },
+        onDoubleClick: () => commitLayout({ ...layoutRef.current, leftWidth: 288 }),
+        onKeyDown: (event) => onResizerKeyDown("left", event)
+      }),
+      h(
+        "section",
+        { className: "att-terminal-column" },
+        h(
+          "div",
+          {
+            className: "att-terminal-tabs",
+            role: "tablist",
+            "aria-label": t("workspace.tabs.label"),
+            onKeyDown: (event) => onTabKeyDown(event, visibleTabs, snapshot.activeTabId, props.selectTab)
+          },
+          ...visibleTabs.map(
+            (tab) => h(WorkspaceTabButton, {
+              key: tab.id,
+              tab,
+              active: tab.id === snapshot.activeTabId,
+              ordinal: ordinals.get(tab.id) ?? 1,
+              duplicateServer: tab.kind === "session" && tab.serverId !== void 0 && (serverCounts.get(tab.serverId) ?? 0) > 1,
+              t,
+              onSelect: () => props.selectTab(tab.id),
+              onClose: () => handleCloseTab(tab)
+            })
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "att-terminal-tab-add",
+              title: t("workspace.newTerminal"),
+              "aria-label": t("workspace.newTerminal"),
+              disabled: snapshot.selectedServerId === "",
+              onClick: () => {
+                snapshot.selectedServerId !== "" && openSession(snapshot.selectedServerId);
+              }
+            },
+            plusRegular({ size: 13 })
+          )
+        ),
+        active.kind === "assets" ? h(AtTerminalAssetDetail, {
+          t,
+          selectedServerId: snapshot.selectedServerId,
+          catalogRevision,
+          sessionTabs: visibleTabs,
+          onConnect: openSession,
+          onSelectTab: (id) => props.selectTab(id),
+          onEditServer: openEditServerTab,
+          onNewServer: openNewServerTab,
+          onOpenMonitor: (serverId) => {
+            props.openMonitorTab({ target: "hardware", serverId });
+          }
+        }) : active.kind === "session" ? h(AtTerminalSessionBody, {
+          key: active.id,
+          tabKey: active.id,
+          serverId: active.serverId ?? "",
+          openMonitorTab: props.openMonitorTab,
+          openFileTab: props.openFileTab,
+          contextMenus: props.contextMenus,
+          useContextMenu: props.useContextMenu,
+          fileActions: props.fileActions
+        }) : active.kind === "file" ? h(AtTerminalFileTabBody, {
+          key: active.id,
+          t,
+          tabKey: active.id,
+          sessionId: active.sessionId ?? "",
+          hostTerminalId: active.hostTerminalId ?? "",
+          serverId: active.serverId ?? "",
+          serverLabel: active.serverLabel ?? "",
+          filePath: active.filePath ?? "",
+          initialMode: active.fileMode ?? "view",
+          onModeChange: (mode) => props.updateFileTab?.(active.id, { mode }),
+          onCloseTab: () => props.closeTab(active.id),
+          fileActions: props.fileActions
+        }) : active.kind === "asset-form" ? h(AtTerminalAssetFormBody, {
+          key: active.id,
+          t,
+          tabKey: active.id,
+          serverId: active.formServerId ?? "",
+          catalogRevision,
+          onSaved: (savedServerId, label) => {
+            setCatalogRevision((value) => value + 1), savedServerId !== "" && props.selectServer(savedServerId), props.closeTab(active.id), showToast(t("form.saved", { label }));
+          },
+          onCancel: () => props.closeTab(active.id)
+        }) : h(AtTerminalMonitorBody, {
+          key: active.id,
+          t,
+          initialTarget: active.target,
+          initialServerId: active.monitorServerId,
+          hud: props.hud
+        })
+      ),
+      layout.rightCollapsed ? h(
+        "button",
+        {
+          type: "button",
+          className: "att-rail-restore att-rail-restore-right",
+          title: `${t("workspace.toggleRightShow")} (${primaryModifierLabel()}+Alt+J)`,
+          "aria-label": t("workspace.toggleRightShow"),
+          onClick: toggleRightCollapsed,
+          "data-at-terminal-action": "toggle-right-rail"
+        },
+        panelRightRegular({ size: 15 })
+      ) : h("div", {
+        role: "separator",
+        "aria-orientation": "vertical",
+        "aria-label": t("workspace.resizerRight"),
+        title: t("workspace.resizerRight"),
+        tabIndex: 0,
+        className: `att-resizer${resizingSide === "right" ? " is-active" : ""}`,
+        "data-at-terminal-resizer": "right",
+        onPointerDown: (event) => {
+          event.preventDefault?.(), startResize("right", event.clientX);
+        },
+        onDoubleClick: () => commitLayout({ ...layoutRef.current, rightWidth: 360 }),
+        onKeyDown: (event) => onResizerKeyDown("right", event)
+      }),
+      layout.rightCollapsed ? null : h(AtTerminalChatRail, {
+        t,
+        status: chat.status,
+        targetLabel: chatTargetLabel,
+        session: chat.reference,
+        agentPreset: chat.agentPreset,
+        sessions: chat.sessions,
+        activeSessionId: chat.sessionId,
+        onSelectSession: (id) => props.chatSessionActions?.selectSession(id),
+        onNewSession: props.chatSessionActions === void 0 ? void 0 : () => props.chatSessionActions?.createSession(),
+        onCollapse: toggleRightCollapsed,
+        SessionProvider: props.SessionProvider,
+        renderChatSlot
+      })
+    ),
+    toast !== null ? h(
+      "div",
+      { className: "att-workspace-toast", role: "status", "data-at-terminal-toast": "" },
+      h("span", { className: "att-workspace-toast-copy" }, toast),
+      h(
+        "button",
+        {
+          type: "button",
+          className: "att-workspace-toast-close",
+          "aria-label": t("dialog.close"),
+          title: t("dialog.close"),
+          onClick: () => setToast(null)
+        },
+        "\xD7"
+      )
+    ) : null,
+    confirm !== null ? renderConfirmDialog({
+      t,
+      ...confirm.request,
+      onConfirm: () => answerConfirm(!0),
+      onClose: () => answerConfirm(!1)
+    }) : null
+  );
+}
+
+// src/platform/dsh/client/views/panelIcon.ts
+function AtTerminalPanelIcon(props) {
+  return terminalRegular({
+    size: props.size ?? 16,
+    className: props.active === !0 ? "att-panel-icon att-panel-icon-active" : "att-panel-icon"
+  });
+}
+
+// src/platform/dsh/client/legacyTabs.ts
+function closeLegacyTabs(service, log = () => {
+}) {
+  let closed = 0, tabs = [];
+  try {
+    tabs = service.openTabs.getSnapshot();
+  } catch (error) {
+    return log(`legacy tab inventory unavailable: ${String(error)}`), 0;
+  }
+  for (let tab of tabs) {
+    let kind = typeof tab.kind == "string" ? tab.kind : "", tabId = typeof tab.tabId == "string" ? tab.tabId : "";
+    if (!(tabId === "" || !LEGACY_KINDS.includes(kind)))
+      try {
+        service.close(tabId), closed += 1;
+      } catch (error) {
+        log(`legacy tab close failed ${tabId}: ${String(error)}`);
+      }
+  }
+  return closed;
+}
+
 // src/platform/dsh/client/main.ts
 function optionalService(ctx, name) {
-  return typeof ctx.get == "function" ? ctx.get(name) : name === "contextMenus" ? ctx.contextMenus : ctx.fileActions;
+  return typeof ctx.get == "function" ? ctx.get(name) : ctx[name];
 }
 function newTabCommand(t, openSessionTab) {
   return {
@@ -7957,18 +10503,23 @@ function panelBodies() {
   return typeof document > "u" ? [] : [...document.querySelectorAll("[data-at-terminal-body]")];
 }
 function activeBody(target) {
-  let fromTarget = target?.closest("[data-at-terminal-body]") ?? null;
+  let fromTarget = target?.closest("[data-at-terminal-body], [data-at-terminal-workspace]") ?? null;
   if (fromTarget !== null) return fromTarget;
   let bodies = panelBodies();
-  return bodies.length === 1 ? bodies[0] : null;
+  return bodies.length === 1 ? bodies[0] : typeof document < "u" && typeof document.querySelector == "function" ? document.querySelector("[data-at-terminal-workspace]") : null;
 }
 function focusedServerId(body) {
   let page = body.dataset.atTerminalBody;
   if (page === "assets")
     return body.querySelector('[data-at-terminal-row][aria-selected="true"]')?.getAttribute("data-at-terminal-row") ?? "";
-  if (page !== "terminal" && page !== "sftp") return "";
-  let select = body.querySelector('[data-at-terminal-action="term-select"]');
-  return typeof select?.value == "string" ? select.value : "";
+  if (page === "terminal" || page === "sftp") {
+    let select = body.querySelector('[data-at-terminal-action="term-select"]');
+    return typeof select?.value == "string" ? select.value : "";
+  }
+  let railRow = body.querySelector('[data-at-terminal-rail-row][aria-selected="true"]');
+  if (railRow !== null) return railRow.getAttribute("data-at-terminal-rail-row") ?? "";
+  let termSelect = body.querySelector('[data-at-terminal-action="term-select"]');
+  return typeof termSelect?.value == "string" ? termSelect.value : "";
 }
 function requestMode(body, mode) {
   body.dataset.atTerminalBody !== "form" && body.dataset.atTerminalBody !== mode && body.querySelector(`[data-at-terminal-action="mode-${mode}"]`)?.click();
@@ -8000,51 +10551,6 @@ function assetsCommand(t, revealAssets) {
     regions: ["page", "editable", "terminal"],
     modals: [],
     resolve: () => ({ status: "handled", run: revealAssets })
-  };
-}
-function definition(t) {
-  return {
-    id: ID,
-    kind: KIND,
-    multiple: !1,
-    title: () => t("type.label"),
-    guide: [
-      {
-        id: "at-terminal",
-        order: 50,
-        title: () => t("guide.title"),
-        description: () => t("guide.description"),
-        /*
-         * The two fields that make the standard guide card look finished (UI2-06).
-         *
-         * Without `icon` the card renders the registry's placeholder square — the one card in the
-         * column that looks unfinished. Without `commandId` it renders no shortcut, even though
-         * this panel has one. Both fields are what the host's own `sidebar-files` entry supplies,
-         * which is how the shape was confirmed rather than guessed.
-         *
-         * The artwork is 26px and drawn at 1.5px on its own artboard; see `icons/artwork.ts` for
-         * why the 16px glyph is not scaled up into this slot.
-         */
-        icon: guideTerminalArtwork,
-        commandId: "atTerminal.mode.assets"
-      }
-    ]
-  };
-}
-function sessionDefinition(t) {
-  return {
-    id: ID_SESSION,
-    kind: KIND_SESSION,
-    multiple: !0,
-    title: () => t("session.label")
-  };
-}
-function monitorDefinition(t) {
-  return {
-    id: ID_MONITOR,
-    kind: KIND_MONITOR,
-    multiple: !1,
-    title: () => t("monitor.title")
   };
 }
 function monitorDefaults(code) {
@@ -8102,9 +10608,9 @@ function MonitorHeaderButton(props) {
   );
 }
 function MonitorHudContainer(props) {
-  let { t, onRegisterController } = props, [metrics, setMetrics] = (0, import_react14.useState)(null), [snapshot, setSnapshot] = (0, import_react14.useState)(null), [visible, setVisible] = (0, import_react14.useState)(!1), [activeServerId, setActiveServerId] = (0, import_react14.useState)(null), [activeLabel, setActiveLabel] = (0, import_react14.useState)(null), activeServerIdRef = (0, import_react14.useRef)(null);
+  let { t, onRegisterController } = props, [metrics, setMetrics] = (0, import_react21.useState)(null), [snapshot, setSnapshot] = (0, import_react21.useState)(null), [visible, setVisible] = (0, import_react21.useState)(!1), [activeServerId, setActiveServerId] = (0, import_react21.useState)(null), [activeLabel, setActiveLabel] = (0, import_react21.useState)(null), activeServerIdRef = (0, import_react21.useRef)(null);
   activeServerIdRef.current = activeServerId;
-  let [forceExpanded, setForceExpanded] = (0, import_react14.useState)(void 0), [capsuleRequest, setCapsuleRequest] = (0, import_react14.useState)(0), [initialSubtab, setInitialSubtab] = (0, import_react14.useState)("overview"), [auditHistory, setAuditHistory] = (0, import_react14.useState)([]), connectedRef = (0, import_react14.useRef)(!1), connectionStartedAtRef = (0, import_react14.useRef)(0), seenAuditIdsRef = (0, import_react14.useRef)(/* @__PURE__ */ new Set()), dismissedRef = (0, import_react14.useRef)(!1), visibleRef = (0, import_react14.useRef)(!1), visibilityListenersRef = (0, import_react14.useRef)(/* @__PURE__ */ new Set()), publishVisibility = (next) => {
+  let [forceExpanded, setForceExpanded] = (0, import_react21.useState)(void 0), [capsuleRequest, setCapsuleRequest] = (0, import_react21.useState)(0), [initialSubtab, setInitialSubtab] = (0, import_react21.useState)("overview"), [auditHistory, setAuditHistory] = (0, import_react21.useState)([]), connectedRef = (0, import_react21.useRef)(!1), connectionStartedAtRef = (0, import_react21.useRef)(0), seenAuditIdsRef = (0, import_react21.useRef)(/* @__PURE__ */ new Set()), dismissedRef = (0, import_react21.useRef)(!1), visibleRef = (0, import_react21.useRef)(!1), visibilityListenersRef = (0, import_react21.useRef)(/* @__PURE__ */ new Set()), publishVisibility = (next) => {
     visibleRef.current = next, setVisible(next);
     for (let listener of visibilityListenersRef.current) listener(next);
   }, showHud = () => {
@@ -8112,7 +10618,7 @@ function MonitorHudContainer(props) {
   }, hideHud = () => {
     dismissedRef.current = !0, publishVisibility(!1);
   };
-  (0, import_react14.useEffect)(() => {
+  (0, import_react21.useEffect)(() => {
     if (onRegisterController)
       return onRegisterController({
         open: (target, serverId, options) => {
@@ -8144,7 +10650,7 @@ function MonitorHudContainer(props) {
       }), () => {
         onRegisterController(null);
       };
-  }, [onRegisterController]), (0, import_react14.useEffect)(() => {
+  }, [onRegisterController]), (0, import_react21.useEffect)(() => {
     let handleActiveTerminal = (state) => {
       setActiveServerId(state.activeServerId), setActiveLabel(state.activeLabel), state.hasAnyConnected ? connectedRef.current || (connectedRef.current = !0, connectionStartedAtRef.current = Date.now(), seenAuditIdsRef.current = /* @__PURE__ */ new Set(), setAuditHistory([]), setForceExpanded(!1), setInitialSubtab("overview"), postDiagnostic("info", `hud autoshow dismissed=${dismissedRef.current}`, "hud", null, null), dismissedRef.current || showHud()) : (connectedRef.current = !1, connectionStartedAtRef.current = 0, seenAuditIdsRef.current = /* @__PURE__ */ new Set(), setAuditHistory([]), setForceExpanded(!1), setMetrics(null), publishVisibility(!1));
     }, unsubscribe = subscribeActiveTerminal(handleActiveTerminal);
@@ -8152,12 +10658,12 @@ function MonitorHudContainer(props) {
       unsubscribe();
     };
   }, []);
-  let lastTargetRef = (0, import_react14.useRef)(null);
-  return (0, import_react14.useEffect)(() => {
+  let lastTargetRef = (0, import_react21.useRef)(null);
+  return (0, import_react21.useEffect)(() => {
     lastTargetRef.current !== activeServerId && (lastTargetRef.current = activeServerId, setMetrics(null));
-  }, [activeServerId]), (0, import_react14.useEffect)(() => {
+  }, [activeServerId]), (0, import_react21.useEffect)(() => {
     if (!visible) return;
-    let unmounted = !1, fetchLatest = () => {
+    let unmounted = !1, stopPolling = startVisibilityAwarePolling(() => {
       Promise.all([
         getHardwareMetricsRpc(activeServerId || void 0).catch(() => null),
         // Ask for everything the bridge retains: the history view must be able to show more
@@ -8180,11 +10686,9 @@ function MonitorHudContainer(props) {
           }
         }
       });
-    };
-    fetchLatest();
-    let interval = setInterval(fetchLatest, 4e3);
+    }, 4e3);
     return () => {
-      unmounted = !0, clearInterval(interval);
+      unmounted = !0, stopPolling();
     };
   }, [activeServerId, visible]), visible ? h(MonitorHudWidget, {
     t,
@@ -8206,12 +10710,19 @@ function MonitorHudContainer(props) {
     onCloseHud: () => hideHud()
   }) : null;
 }
-var inject = ["slots", "sidebarRightTabs", "locale", "shortcuts", "sidebarRight"];
+var inject = ["slots", "locale", "shortcuts", "layout"];
+function createAssetManagerBody(t, extras = {}) {
+  return wrapWithLocale(withStyles(AtTerminalBody), t, extras);
+}
+function createSessionBodyForTests(t, extras = {}) {
+  return wrapWithLocale(withStyles(AtTerminalSessionBody), t, extras);
+}
 function apply(ctx) {
   let t = ctx.locale.bind(NS);
   if (typeof ctx.locale.getLocale == "function")
     try {
-      setFormatLocale(ctx.locale.getLocale());
+      let locale = ctx.locale.getLocale();
+      setFormatLocale(typeof locale == "string" ? locale : locale?.active);
     } catch {
     }
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), "at-terminal: dictionaries"), ctx.effect(() => () => disposeStyles(), "at-terminal: styles teardown");
@@ -8247,47 +10758,119 @@ function apply(ctx) {
     service !== void 0 && registerContextMenus(scoped, service);
   });
   let fileActions = () => optionalService(ctx, "fileActions");
-  ctx.effect(() => ctx.sidebarRightTabs.register(definition(t)), "at-terminal: assets tab type"), ctx.effect(
-    () => ctx.sidebarRightTabs.register(sessionDefinition(t)),
-    "at-terminal: session tab type"
-  ), ctx.effect(
-    () => ctx.sidebarRightTabs.register(monitorDefinition(t)),
-    "at-terminal: monitor tab type"
-  );
-  for (let { mode, digit } of MODE_COMMANDS)
-    ctx.effect(
-      () => ctx.shortcuts.register(modeCommand(t, mode, digit)),
-      `at-terminal: ${mode} shortcut`
+  typeof ctx.inject == "function" && ctx.inject(["sidebarRight"], (scoped) => {
+    let service = scoped.sidebarRight;
+    if (service === void 0) return;
+    let closed = closeLegacyTabs(
+      service,
+      (message) => postDiagnostic("warn", message, "legacy-tabs", null, null)
     );
-  let openSessionTab = (serverId) => {
-    stashSessionSeed(serverId);
-    try {
-      return ctx.sidebarRight.openTab(KIND_SESSION, { params: { serverId } }), !0;
-    } catch (error) {
-      return console.warn("at-terminal: could not open a terminal tab", error), !1;
+    postDiagnostic("info", `legacy rightbar tabs closed=${closed}`, "legacy-tabs", null, null);
+  });
+  let workspace = createWorkspaceStore({
+    disposeSessionTab: (tab) => {
+      tab.kind === "session" && (disposeSession(tab.id, !0, "workspace-close"), forgetRememberedSftpFile(tab.id)), clearTabState(tab.id);
     }
-  }, hudController = null, openMonitorTab = (options) => {
+  }), chatSession = createChatSessionController(null, null, null), attachChatSessionServices = (scope) => {
+    let sessions2 = optionalService(scope, "sessions") ?? null, workspaces = optionalService(scope, "workspaces") ?? null, uiWorkspace = optionalService(scope, "uiWorkspace") ?? null;
+    sessions2 !== null && workspaces !== null && uiWorkspace !== null && chatSession.connect(sessions2, workspaces, uiWorkspace);
+  };
+  attachChatSessionServices(ctx), typeof ctx.on == "function" ? ctx.effect(
+    () => ctx.on?.("internal/service", (name) => {
+      (name === "sessions" || name === "workspaces" || name === "uiWorkspace") && attachChatSessionServices(ctx);
+    }),
+    "at-terminal: chat session services"
+  ) : typeof ctx.inject == "function" && ctx.inject(["sessions", "workspaces", "uiWorkspace"], (scoped) => {
+    attachChatSessionServices(scoped);
+  }), ctx.effect(() => () => chatSession.dispose(), "at-terminal: chat session reference");
+  let showWorkspace = () => {
+    try {
+      return ctx.layout.selectPanel(PANEL_ID), !0;
+    } catch (error) {
+      return console.warn("at-terminal: main panel is not registered", error), !1;
+    }
+  }, hudController = null, openSessionTab = (serverId) => showWorkspace() ? (stashSessionSeed(serverId), workspace.openSession(serverId), !0) : !1, openMonitorTab = (options) => {
     let target = options?.target ?? "hardware";
     if (options?.mode === "tab")
-      try {
-        return ctx.sidebarRight.openTab(KIND_MONITOR, {
-          params: { target, serverId: options.serverId }
-        }), !0;
-      } catch (error) {
-        return console.warn("at-terminal: could not open the monitor tab", error), !1;
-      }
+      return showWorkspace() ? (workspace.openMonitor({ target, serverId: options.serverId }), !0) : !1;
     try {
       return hudController ? (hudController.open(target, options?.serverId, { expanded: options?.expanded === !0 }), !0) : !1;
     } catch (error) {
       return console.warn("at-terminal: could not open monitor floating window", error), !1;
     }
   }, revealAssets = () => {
-    try {
-      ctx.sidebarRight.openTab(KIND);
-    } catch (error) {
-      console.warn("at-terminal: could not reveal the assets tab", error);
-    }
+    showWorkspace() && workspace.ensureAssets();
   };
+  ctx.effect(
+    () => ctx.slots.inject(
+      "main",
+      () => ctx.slots.register(
+        {
+          name: "main",
+          key: PANEL_ID,
+          locale: NS,
+          children: { "at-terminal.chat": { kind: "single", scope: "session-maybe" } },
+          inject: () => ({
+            hooks: { workspace, chatSession: chatSession.source },
+            chatSessionActions: {
+              createSession: () => chatSession.createSession(),
+              selectSession: (sessionId) => chatSession.selectSession(sessionId)
+            },
+            openSessionTab,
+            openFileTab: (input) => workspace.openFile(input),
+            openAssetFormTab: (input) => workspace.openAssetForm(input),
+            updateFileTab: (id, patch) => workspace.updateFileTab(id, patch),
+            closeTabsForAsset: (serverId) => workspace.closeTabsForAsset(serverId),
+            openMonitorTab,
+            selectTab: (id) => workspace.selectTab(id),
+            closeTab: (id) => workspace.closeTab(id),
+            selectServer: (id) => workspace.selectServer(id),
+            contextMenus: () => optionalService(ctx, "contextMenus"),
+            fileActions,
+            // Read at render time: the HUD controller is registered by the overlay's
+            // own effect, which can run after this seat is declared.
+            hud: {
+              isVisible: () => hudController?.isVisible() ?? !1,
+              subscribe: (listener) => hudController?.subscribe(listener) ?? (() => {
+              }),
+              toggle: () => hudController?.toggle()
+            }
+          })
+        },
+        wrapWithLocale(withStyles(AtTerminalWorkspace), t)
+      )
+    ),
+    "at-terminal: main panel"
+  ), ctx.effect(
+    () => ctx.slots.inject(
+      "at-terminal.chat",
+      () => ctx.slots.register(
+        { name: "at-terminal.chat", locale: NS },
+        wrapWithLocale(AtTerminalChatSlot, t)
+      )
+    ),
+    "at-terminal: embedded agent chat"
+  ), ctx.effect(
+    () => ctx.slots.inject(
+      "sidebar.panellist",
+      () => ctx.slots.register(
+        {
+          name: "sidebar.panellist",
+          id: PANEL_ID,
+          order: 5,
+          locale: NS,
+          label: () => t("panel.label")
+        },
+        AtTerminalPanelIcon
+      )
+    ),
+    "at-terminal: sidebar entry"
+  );
+  for (let { mode, digit } of MODE_COMMANDS)
+    ctx.effect(
+      () => ctx.shortcuts.register(modeCommand(t, mode, digit)),
+      `at-terminal: ${mode} shortcut`
+    );
   ctx.effect(() => ctx.shortcuts.register(newTabCommand(t, openSessionTab)), "at-terminal: new tab shortcut"), ctx.effect(() => ctx.shortcuts.register(assetsCommand(t, revealAssets)), "at-terminal: assets shortcut"), ctx.effect(
     () => ctx.shortcuts.register(toggleMonitorCommand(t, () => void openMonitorTab())),
     "at-terminal: monitor shortcut"
@@ -8296,22 +10879,13 @@ function apply(ctx) {
       msg.action === "open" ? msg.mode === "tab" ? openMonitorTab({ target: msg.target, serverId: msg.serverId, mode: "tab" }) : hudController?.open(msg.target, msg.serverId, { expanded: !0 }) : msg.action === "close" && msg.mode === "hud" && hudController?.close();
     }),
     "at-terminal: monitor sse events"
-  ), ctx.effect(
-    () => ctx.sidebarRight.registerCloseHandler(KIND_SESSION, (_sessionId, tab) => {
-      let contentId = tab?.contentId, key = typeof contentId == "string" && contentId !== "" ? contentId : String(tab?.id ?? "");
-      key !== "" && (disposeSession(key, !0, "close-handler"), clearTabState(key), forgetRememberedSftpFile(key));
-    }),
-    "at-terminal: session close"
-  ), ctx.effect(
-    () => ctx.sidebarRight.registerCloseHandler(KIND, (_sessionId, tab) => {
-      let contentId = tab?.contentId, key = typeof contentId == "string" && contentId !== "" ? contentId : String(tab?.id ?? "");
-      clearTabState(key);
-    }),
-    "at-terminal: assets tab state"
   ), ctx.effect(() => {
-    let sync = () => retainSessions(
-      ctx.sidebarRight.openTabs.getSnapshot().filter((tab) => tab.kind === KIND_SESSION)
-    ), unsubscribe = ctx.sidebarRight.openTabs.subscribe(sync);
+    let sync = () => {
+      let snapshot = workspace.getSnapshot();
+      retainSessionKeys(
+        snapshot.tabs.filter((tab) => tab.kind === "session").map((tab) => tab.id)
+      );
+    }, unsubscribe = workspace.subscribe(sync);
     return sync(), () => {
       unsubscribe();
     };
@@ -8322,89 +10896,21 @@ function apply(ctx) {
     "at-terminal: session teardown"
   ), announceToHost(), installDiagnostics(), postDiagnostic("info", "at-terminal client half activating", "apply", null, null), ctx.effect(
     () => ctx.slots.inject(
-      "sidebar.right.pane.tab",
-      () => (
-        // The key is the *definition id*, not the kind: `entryKey: definition?.id ?? tab.kind`. Two
-        // types therefore need two ids as well as two kinds, or both bodies would resolve to
-        // whichever registered last.
-        ctx.slots.register(
-          { name: "sidebar.right.pane.tab", key: ID, locale: NS },
-          wrapWithLocale(withStyles(AtTerminalBody), t, {
-            openSessionTab,
-            openMonitorTab,
-            contextMenus: () => optionalService(ctx, "contextMenus"),
-            fileActions
-          })
-        )
-      )
-    ),
-    "at-terminal: assets pane body"
-  ), ctx.effect(
-    () => ctx.slots.inject(
-      "sidebar.right.pane.tab",
-      () => ctx.slots.register(
-        { name: "sidebar.right.pane.tab", key: ID_SESSION, locale: NS },
-        wrapWithLocale(withStyles(AtTerminalSessionBody), t, {
-          openMonitorTab,
-          contextMenus: () => optionalService(ctx, "contextMenus"),
-          fileActions
-        })
-      )
-    ),
-    "at-terminal: terminal pane body"
-  ), ctx.effect(
-    () => ctx.slots.inject(
-      "sidebar.right.pane.tab",
-      () => ctx.slots.register(
-        { name: "sidebar.right.pane.tab", key: ID_MONITOR, locale: NS },
-        wrapWithLocale(withStyles(AtTerminalMonitorBody), t, {
-          /**
-           * The pane's HUD switch, resolved per call: `hudController` is assigned when the
-           * overlay mounts, which happens after this registration, so capturing its value here
-           * would hand the pane `null` forever.
-           */
-          hud: {
-            isVisible: () => hudController?.isVisible() ?? !1,
-            subscribe: (listener) => hudController?.subscribe(listener) ?? (() => {
-            }),
-            toggle: () => hudController?.toggle()
-          }
-        })
-      )
-    ),
-    "at-terminal: monitor pane body"
-  ), ctx.effect(
-    () => ctx.slots.inject("sidebar.right.pane.tab.title", () => {
-      let disposeAssets = ctx.slots.register({ name: "sidebar.right.pane.tab.title", key: ID }, wrapWithLocale(AtTerminalTitle, t)), disposeSession2 = ctx.slots.register(
-        { name: "sidebar.right.pane.tab.title", key: ID_SESSION },
-        wrapWithLocale(AtTerminalTitle, t)
-      ), disposeMonitor = ctx.slots.register(
-        { name: "sidebar.right.pane.tab.title", key: ID_MONITOR },
-        wrapWithLocale(AtTerminalMonitorTitle, t)
-      );
-      return () => {
-        disposeMonitor(), disposeSession2(), disposeAssets();
-      };
-    }),
-    "at-terminal: chip titles"
-  ), ctx.effect(
-    () => ctx.slots.inject(
-      "settings.plugins.tab",
+      "settings.section",
       () => ctx.slots.register(
         {
-          name: "settings.plugins.tab",
+          name: "settings.section",
           id: "@at-series/dsh-at-terminal/settings",
           order: 20,
           label: () => "AT Terminal"
         },
-        // Wrapped, not bare: the slot hands a body its tab record, not copy, so the tab reads
-        // `t` from `BodyLocale` — exactly like the two sidebar bodies. A bare registration
-        // compiles and mounts, and then prints dictionary keys or, worse, whatever language
-        // was hard-coded, to a user whose Harness is in the other one.
+        // Wrapped, not bare: body copy comes from `BodyLocale`, exactly like the two
+        // sidebar bodies. A bare registration compiles and mounts, and then prints
+        // dictionary keys or hard-coded language to a user whose Harness is in the other one.
         wrapWithLocale(withStyles(AtTerminalSettingsTab), t)
       )
     ),
-    "at-terminal: settings tab"
+    "at-terminal: settings section"
   ), ctx.effect(
     () => ctx.slots.inject(
       "shell.overlay",

@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import {
   MAX_LOCAL_UPLOAD_BYTES,
@@ -15,6 +16,7 @@ import {
 import { applyHunks, PatchParseError, parsePatch } from '../../src/sftp/patch';
 import type { SftpEntry } from '../../src/sftp/SftpTypes';
 import type { TransferProgress } from '../../src/sftp/TransferService';
+import type { SshClientLease } from '../../src/ssh/SshConnectionHub';
 import { TerminalContextRegistry } from '../../src/terminal/TerminalContext';
 
 function server(id = 'server-1', overrides: Partial<ServerConfig> = {}): ServerConfig {
@@ -883,6 +885,90 @@ describe('SftpAgentService background sessions', () => {
 
     await expect(service.listDirectory({ serverId: 'server-9', path: '.' })).rejects.toThrow('auth failed');
     expect(session.dispose).toHaveBeenCalled();
+  });
+
+  function leaseFor(client: EventEmitter): SshClientLease {
+    let released = false;
+    return {
+      client,
+      reused: true,
+      connectionKey: 'key',
+      release: vi.fn(() => {
+        released = true;
+      }),
+      get isReleased() {
+        return released;
+      }
+    } as unknown as SshClientLease;
+  }
+
+  it('evicts a background session when its shared client closes (PERF-09)', async () => {
+    const clients: EventEmitter[] = [];
+    const sessions: ReturnType<typeof makeSession>[] = [];
+    const hub = {
+      acquire: vi.fn(async () => {
+        const client = new EventEmitter();
+        clients.push(client);
+        return leaseFor(client);
+      })
+    };
+    const createSession = vi.fn(() => {
+      const session = makeSession();
+      sessions.push(session);
+      return session;
+    });
+    const service = new SftpAgentService({
+      terminalContext: new TerminalContextRegistry(),
+      createSession: createSession as never,
+      hub: hub as never,
+      authorizer: authorizer(),
+      resolveBackgroundServer: async (serverId) =>
+        server(serverId, { backgroundConnectionAllowed: true })
+    });
+
+    await service.listDirectory({ serverId: 'server-9', path: '.' });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0].dispose).not.toHaveBeenCalled();
+
+    // NAT drop / keepalive failure / a sibling command's retry evicting the hub entry all
+    // surface as a close on the shared client. The cached SFTP session must go with it.
+    clients[0].emit('close');
+    await Promise.resolve();
+    expect(sessions[0].dispose).toHaveBeenCalledTimes(1);
+
+    await service.listDirectory({ serverId: 'server-9', path: '.' });
+    expect(hub.acquire).toHaveBeenCalledTimes(2);
+    expect(sessions).toHaveLength(2);
+  });
+
+  it('rebuilds a background session when the saved server configuration changes (PERF-09)', async () => {
+    let current = server('server-9', { backgroundConnectionAllowed: true, host: 'old.example.com' });
+    const sessions: ReturnType<typeof makeSession>[] = [];
+    const hub = {
+      acquire: vi.fn(async () => leaseFor(new EventEmitter()))
+    };
+    const createSession = vi.fn(() => {
+      const session = makeSession();
+      sessions.push(session);
+      return session;
+    });
+    const service = new SftpAgentService({
+      terminalContext: new TerminalContextRegistry(),
+      createSession: createSession as never,
+      hub: hub as never,
+      authorizer: authorizer(),
+      resolveBackgroundServer: async () => current
+    });
+
+    await service.listDirectory({ serverId: 'server-9', path: '.' });
+    current = { ...current, host: 'new.example.com' };
+    await service.listDirectory({ serverId: 'server-9', path: '.' });
+
+    // Same id, different host => the old pooled connection authenticated against the old
+    // machine is not interchangeable; it must be disposed and rebuilt.
+    expect(sessions).toHaveLength(2);
+    expect(sessions[0].dispose).toHaveBeenCalledTimes(1);
+    expect(hub.acquire).toHaveBeenCalledTimes(2);
   });
 });
 

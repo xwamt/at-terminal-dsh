@@ -25,6 +25,7 @@
  */
 
 import { backgroundScript, pidfileFor } from './host.bundle.js'
+import { commandSignature } from './policy.js'
 
 /** How much of the command fits in a job label before it stops being a label. */
 const LABEL_LIMIT = 120;
@@ -42,6 +43,7 @@ const DEFAULT_MAX_OUTPUT_BYTES = 64000;
  * @param {string|undefined} options.cwd
  * @param {number|undefined} options.maxOutputBytes
  * @param {'auto-approved'|'asked'|undefined} options.preAuthorized
+ * @param {{ decision: 'auto-approved'|'asked', signature: string, result: unknown }|undefined} options.preAuthorizedContext
  * @param {string|undefined} options.agentId
  * @param {string|undefined} options.sessionId
  * @param {object|undefined} options.logger
@@ -56,6 +58,7 @@ export function startRemoteCommandJob({
   cwd,
   maxOutputBytes,
   preAuthorized,
+  preAuthorizedContext,
   agentId,
   sessionId,
   logger
@@ -96,7 +99,20 @@ export function startRemoteCommandJob({
       ...(toolCall === undefined ? {} : { toolCall }),
       owner,
       outputLimitBytes: limit,
-      run: (handle) => runCommand({ handle, service, serverId, command, cwd, limit, preAuthorized, agentId, sessionId, logger })
+      run: (handle) =>
+        runCommand({
+          handle,
+          service,
+          serverId,
+          command,
+          cwd,
+          limit,
+          preAuthorized,
+          preAuthorizedContext,
+          agentId,
+          sessionId,
+          logger
+        })
     })
     return { ok: true, jobId }
   } catch (error) {
@@ -113,7 +129,7 @@ export function startRemoteCommandJob({
  * `run` is called synchronously from inside `start()`, so `handle.id` already exists — that
  * is what the pidfile is named after, and it is generated before `start()` returns.
  */
-function runCommand({ handle, service, serverId, command, cwd, limit, preAuthorized, agentId, sessionId, logger }) {
+function runCommand({ handle, service, serverId, command, cwd, limit, preAuthorized, preAuthorizedContext, agentId, sessionId, logger }) {
   const pidfile = pidfileFor(handle.id)
   // A local abort is the only way to make the promise below settle when the remote kill
   // cannot land (dead connection, no pid recorded). Without it a cancelled job would stay
@@ -163,6 +179,14 @@ function runCommand({ handle, service, serverId, command, cwd, limit, preAuthori
 
   const done = (async () => {
     try {
+      const wrappedCommand = backgroundScript(command, cwd, pidfile)
+      const jobPreAuthorizedContext =
+        preAuthorizedContext?.result !== undefined
+          ? {
+              ...preAuthorizedContext,
+              signature: commandSignature({ serverId, command: wrappedCommand, cwd: undefined })
+            }
+          : undefined
       const result = await service.runRemoteCommand({
         serverId,
         // The pid write is part of the *command*, not something the executor adds: the
@@ -170,7 +194,7 @@ function runCommand({ handle, service, serverId, command, cwd, limit, preAuthori
         // wrote it, so `cat /tmp/.at-terminal-<job>.pid` returned exit 1 and the cancel
         // had nothing to signal. Every unit test passed, because they all stopped at
         // "start() was called"; only a real host showed the gap.
-        command: backgroundScript(command, cwd, pidfile),
+        command: wrappedCommand,
         // Deliberately no `cwd`: `backgroundScript` already folded it in *after* the pid
         // write. Passing it again would make the executor wrap the whole thing in another
         // `cd … &&`, and the `;` before the command would then break that `&&` chain —
@@ -181,6 +205,11 @@ function runCommand({ handle, service, serverId, command, cwd, limit, preAuthori
         // blocks nothing.
         timeoutMs: 0,
         preAuthorized,
+        // The gate authorized the caller's raw command; re-sign the verified verdict over
+        // the generated pidfile wrapper so `runRemoteCommand` does not re-evaluate our own
+        // `> pidfile` redirect as `shell.filesystem.write` (`autoApprove: false`) and raise a
+        // confirmation dialog from inside a detached background job.
+        ...(jobPreAuthorizedContext === undefined ? {} : { preAuthorizedContext: jobPreAuthorizedContext }),
         agentId,
         sessionId,
         signal: controller.signal,

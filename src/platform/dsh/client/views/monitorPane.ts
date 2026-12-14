@@ -6,8 +6,84 @@ import { HardwareMonitorView } from './monitorHardware';
 import { AgentMonitorView } from './monitorAgent';
 import { h, type El } from './shared';
 
+/** The slice of `document` visibility polling needs, narrow enough to fake in a unit test. */
+export interface VisibilityDocument {
+  readonly hidden: boolean;
+  addEventListener(type: 'visibilitychange', listener: () => void): void;
+  removeEventListener(type: 'visibilitychange', listener: () => void): void;
+}
+
+/**
+ * Run `tick` every `intervalMs` **only while the page is visible**.
+ *
+ * A monitor poll is not a local read: each tick runs a probe on the remote host (and the HUD's
+ * also fetches an agent snapshot). A background tab kept paying that cost every 3–4 seconds for
+ * a screen nobody could see, so the timer is stopped on `document.hidden`, and the moment the
+ * tab comes back the caller gets one immediate refresh before the cadence resumes — returning to
+ * a stale panel and waiting a full interval would make the pause visible in a worse way than the
+ * cost it saves.
+ *
+ * The first tick happens immediately, matching the old `refresh(); setInterval(...)` shape.
+ * `doc` is injectable so this can be exercised without a browser; passing `null` means "no
+ * document" (node-side import, SSR) and keeps the plain interval behaviour.
+ *
+ * Returns a disposer that clears the timer and removes the listener.
+ */
+export function startVisibilityAwarePolling(
+  tick: () => void,
+  intervalMs: number,
+  doc: VisibilityDocument | null = typeof document === 'undefined' ? null : document
+): () => void {
+  let timer: ReturnType<typeof setInterval> | null = null;
+
+  const stopTimer = (): void => {
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+
+  const schedule = (): void => {
+    stopTimer();
+    timer = setInterval(tick, intervalMs);
+  };
+
+  const onVisibilityChange = (): void => {
+    if (doc?.hidden === true) {
+      // Hidden: stop the clock entirely. `tick` itself is not called, so no probe is issued.
+      stopTimer();
+      return;
+    }
+    // Back in view: show current numbers now, then keep them current at the normal cadence.
+    tick();
+    schedule();
+  };
+
+  if (doc?.hidden !== true) {
+    tick();
+    schedule();
+  }
+  doc?.addEventListener('visibilitychange', onVisibilityChange);
+
+  return () => {
+    doc?.removeEventListener('visibilitychange', onVisibilityChange);
+    stopTimer();
+  };
+}
+
+/** The floating window's switch: the minimal face the monitor page needs from the HUD. */
+export interface MonitorHudFace {
+  isVisible(): boolean;
+  subscribe(listener: (visible: boolean) => void): () => void;
+  toggle(): void;
+}
+
 export interface AtTerminalMonitorBodyProps {
   t: Translate;
+  /** Selected monitor page; the workspace tab supplies it. */
+  initialTarget?: 'hardware' | 'agent_execution';
+  /** Explicit server target; absent/empty means follow the active connection. */
+  initialServerId?: string;
   /**
    * The floating window's switch, so the pane can turn it back on.
    *
@@ -16,27 +92,13 @@ export interface AtTerminalMonitorBodyProps {
    * were a restart or asking the agent. The pane is where a user looking for the monitor already
    * is, so the switch lives in its header next to refresh.
    */
-  hud?: {
-    isVisible(): boolean;
-    subscribe(listener: (visible: boolean) => void): () => void;
-    toggle(): void;
-  };
-  useTabInfo?: () => {
-    sidebar?: { expanded: boolean; fullscreen: boolean };
-    panel?: { id: string };
-    tab?: {
-      id: string;
-      kind: string;
-      navigation?: { params?: { target?: 'hardware' | 'agent_execution'; serverId?: string } };
-    };
-  };
+  hud?: MonitorHudFace;
 }
 
 export function AtTerminalMonitorBody(props: AtTerminalMonitorBodyProps): El {
-  const { t, useTabInfo } = props;
-  const tabInfo = useTabInfo ? useTabInfo() : undefined;
-  const initialTarget = tabInfo?.tab?.navigation?.params?.target ?? 'hardware';
-  const initialServerId = tabInfo?.tab?.navigation?.params?.serverId ?? '';
+  const { t } = props;
+  const initialTarget = props.initialTarget ?? 'hardware';
+  const initialServerId = props.initialServerId ?? '';
 
   const [activeTab, setActiveTab] = useState<'hardware' | 'agent_execution'>(initialTarget);
   const [servers, setServers] = useState<ServerView[]>([]);
@@ -44,6 +106,11 @@ export function AtTerminalMonitorBody(props: AtTerminalMonitorBodyProps): El {
   const [metrics, setMetrics] = useState<HardwareMetrics | null>(null);
   const [snapshot, setSnapshot] = useState<AgentExecutionSnapshot | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const hasDataRef = React.useRef(false);
+  hasDataRef.current = metrics !== null || snapshot !== null;
+  const userSelectedRef = React.useRef(false);
+  const pollGenerationRef = React.useRef(0);
+  const prevServerIdRef = React.useRef(selectedServerId);
 
   const hud = props.hud;
   const [hudVisible, setHudVisible] = useState<boolean>(() => hud?.isVisible() ?? false);
@@ -63,7 +130,7 @@ export function AtTerminalMonitorBody(props: AtTerminalMonitorBodyProps): El {
         if (!unmounted && res?.servers) {
           const list = res.servers as ServerView[];
           setServers(list);
-          if (!selectedServerId) {
+          if (!userSelectedRef.current && initialServerId === '') {
             // Prefer a live terminal over an arbitrary configured row. `servers.list` also
             // contains background-allowed servers that are not connected; selecting one of
             // those by default would monitor a host the user never opened — the same stale
@@ -80,21 +147,24 @@ export function AtTerminalMonitorBody(props: AtTerminalMonitorBodyProps): El {
     };
   }, []);
 
-  // Sync navigation params when changed from outside (e.g. Agent openMonitor)
+  // Sync a retargeted monitor tab: the workspace store reuses one tab when the Agent opens
+  // `mode:'tab'` again, so the props can change without the component remounting.
   useEffect(() => {
-    const navTarget = tabInfo?.tab?.navigation?.params?.target;
-    if (navTarget === 'hardware' || navTarget === 'agent_execution') {
-      setActiveTab(navTarget);
+    if (props.initialTarget === 'hardware' || props.initialTarget === 'agent_execution') {
+      setActiveTab(props.initialTarget);
     }
-    const navServerId = tabInfo?.tab?.navigation?.params?.serverId;
-    if (navServerId) {
-      setSelectedServerId(navServerId);
+  }, [props.initialTarget]);
+
+  useEffect(() => {
+    if (props.initialServerId !== undefined) {
+      userSelectedRef.current = false;
+      setSelectedServerId(props.initialServerId);
     }
-  }, [tabInfo?.tab?.navigation?.params?.target, tabInfo?.tab?.navigation?.params?.serverId]);
+  }, [props.initialServerId]);
 
   // Fetch metrics and snapshot
-  const refresh = async () => {
-    if (!metrics && !snapshot) {
+  const refresh = async (generation = pollGenerationRef.current) => {
+    if (!hasDataRef.current) {
       setLoading(true);
     }
     try {
@@ -102,21 +172,29 @@ export function AtTerminalMonitorBody(props: AtTerminalMonitorBodyProps): El {
         getHardwareMetricsRpc(selectedServerId || undefined).catch(() => null),
         getAgentExecutionStatusRpc(10).catch(() => null)
       ]);
-      setMetrics(m);
-      setSnapshot(s);
+      if (pollGenerationRef.current !== generation) return;
+      if (m !== null) setMetrics(m);
+      if (s !== null) setSnapshot(s);
     } finally {
-      setLoading(false);
+      if (pollGenerationRef.current === generation) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    void refresh();
-    const timer = setInterval(() => {
+    const generation = pollGenerationRef.current + 1;
+    pollGenerationRef.current = generation;
+    if (prevServerIdRef.current !== selectedServerId) {
+      prevServerIdRef.current = selectedServerId;
+      setMetrics(null);
+      setLoading(true);
+    }
+    // Visibility-aware instead of a bare `setInterval`: a hidden tab stops probing the host, and
+    // coming back refreshes once immediately before the 3s cadence resumes.
+    return startVisibilityAwarePolling(() => {
       void refresh();
     }, 3000);
-    return () => {
-      clearInterval(timer);
-    };
   }, [selectedServerId]);
 
   /**
@@ -211,7 +289,10 @@ export function AtTerminalMonitorBody(props: AtTerminalMonitorBodyProps): El {
                 className: 'att-select',
                 style: { padding: '2px 6px', fontSize: '12px' },
                 value: selectedServerId,
-                onChange: (e: { target: { value: string } }) => setSelectedServerId(e.target.value)
+                onChange: (e: { target: { value: string } }) => {
+                  userSelectedRef.current = true;
+                  setSelectedServerId(e.target.value);
+                }
               },
               // `''` is the local machine. It is first and always present so a user with no live
               // terminal has somewhere to land, and so the local view is reachable deliberately

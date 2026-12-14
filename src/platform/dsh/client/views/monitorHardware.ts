@@ -21,7 +21,7 @@ export function HardwareMonitorView(props: HardwareMonitorViewProps): El {
     return h(
       'div',
       { className: 'att-monitor-card', role: 'region', 'aria-label': t('monitor.tab.hardware') },
-      h('div', null, t('servers.pending'))
+      h('div', null, t('monitor.pending'))
     );
   }
 
@@ -220,6 +220,15 @@ export function HardwareMonitorView(props: HardwareMonitorViewProps): El {
         'table',
         { className: 'att-monitor-table', 'aria-label': t('monitor.ps.title') },
         h(
+          'colgroup',
+          null,
+          h('col', { style: { width: '10%' } }),
+          h('col', { style: { width: '14%' } }),
+          h('col', { style: { width: '12%' } }),
+          h('col', { style: { width: '12%' } }),
+          h('col', { style: { width: '52%' } })
+        ),
+        h(
           'thead',
           null,
           h(
@@ -243,7 +252,11 @@ export function HardwareMonitorView(props: HardwareMonitorViewProps): El {
               h('td', null, proc.user),
               h('td', null, `${proc.cpuPercent.toFixed(1)}%`),
               h('td', null, `${proc.memPercent.toFixed(1)}%`),
-              h('td', { style: { fontFamily: 'monospace' } }, proc.command)
+              h(
+                'td',
+                { style: { fontFamily: 'monospace', minWidth: 0 } },
+                h('span', { className: 'att-clip-line', title: proc.command }, proc.command)
+              )
             )
           )
         )

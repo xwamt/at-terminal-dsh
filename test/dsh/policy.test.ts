@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 // @ts-expect-error plain-JS host modules
-import { TOOL_POLICY, RISK_CATEGORIES, classify, createGuard, createPreExecute, readPreExecuteDecision, recordDecision } from '../../dsh/policy.js';
+import { TOOL_POLICY, RISK_CATEGORIES, classify, commandSignature, createGuard, createPreExecute, readPreExecuteContext, readPreExecuteDecision, recordDecision } from '../../dsh/policy.js';
 // @ts-expect-error plain-JS host module
 import { createTools } from '../../dsh/tools.js';
 import { isSensitiveRemotePath } from '../../src/agent/remoteWritePolicy';
@@ -238,5 +238,52 @@ describe('the pre-execute hand-off', () => {
     // direct service call has none.
     expect(() => recordDecision(undefined, 'asked')).not.toThrow();
     expect(readPreExecuteDecision('not an object')).toBeUndefined();
+  });
+
+  it('keeps the full verdict readable only for the exact arguments it was produced for', async () => {
+    const preExecute = createPreExecute({
+      authorize: async () => ({
+        server: { id: 'srv-1', label: 'Production', host: 'prod.example.com' },
+        authorization: { autoApprove: true, destructive: false, riskSummaries: [] },
+        resolvedBy: 'explicit'
+      }),
+      formatApprovalCopy: () => ({ reason: 'reason', displayReason: 'display' })
+    });
+    const exec: Record<string, unknown> = {
+      name: 'at_terminal_run_remote_command',
+      arguments: { command: '  uptime ', serverId: 'srv-1' }
+    };
+    await preExecute(exec, () => Promise.resolve({ kind: 'allow', viaNext: true }));
+
+    const signature = commandSignature({ serverId: 'srv-1', command: 'uptime' });
+    const context = readPreExecuteContext(exec, signature);
+    expect(context).toMatchObject({ decision: 'auto-approved', signature });
+    expect((context?.result as { server: { id: string } }).server.id).toBe('srv-1');
+
+    // Same exec, different arguments: the gate never saw this command, so the verdict must
+    // not be reusable — this is the branch that forces a fresh evaluation.
+    expect(readPreExecuteContext(exec, commandSignature({ serverId: 'srv-1', command: 'rm -rf /' }))).toBeUndefined();
+    // A decision recorded without a verdict cannot authorize a body either.
+    const bare: Record<string, unknown> = {};
+    recordDecision(bare, 'asked');
+    expect(readPreExecuteContext(bare, commandSignature({ command: 'uptime' }))).toBeUndefined();
+  });
+
+  it('normalises the signature the same way for absent and blank optional fields', () => {
+    expect(commandSignature({ command: '  uptime  ' })).toBe(commandSignature({ command: 'uptime', serverId: '', cwd: '' }));
+    expect(commandSignature({ serverId: 'a', command: 'x', cwd: '/srv' })).not.toBe(
+      commandSignature({ serverId: 'b', command: 'x', cwd: '/srv' })
+    );
+  });
+
+  it('rejects a pre-execute decision when the expected signature no longer matches', () => {
+    const exec: Record<string, unknown> = {};
+    const expected = commandSignature({ serverId: 'srv-1', command: 'uptime' });
+    recordDecision(exec, 'asked', { signature: expected, result: { ok: true } });
+
+    expect(readPreExecuteDecision(exec, expected)).toBe('asked');
+    expect(readPreExecuteDecision(exec, commandSignature({ serverId: 'srv-1', command: 'rm -rf /' }))).toBeUndefined();
+    // Without an expected signature, the 1-arg form remains backward-compatible.
+    expect(readPreExecuteDecision(exec)).toBe('asked');
   });
 });

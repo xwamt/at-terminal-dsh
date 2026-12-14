@@ -10,6 +10,9 @@ var __export = (target2, all) => {
     __defProp(target2, name2, { get: all[name2], enumerable: !0 });
 };
 
+// src/platform/dsh/terminalEntry.ts
+import { StringDecoder } from "node:string_decoder";
+
 // src/platform/dsh/services.ts
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
@@ -3009,17 +3012,29 @@ function parseServerConfigList(value) {
 }
 
 // src/config/ConfigManager.ts
-var SERVERS_KEY = "sshManager.servers", PASSWORD_PREFIX = "sshManager.password.", PASSPHRASE_PREFIX = "sshManager.passphrase.", ConfigManager = class {
+var SERVERS_KEY = "sshManager.servers", PASSWORD_PREFIX = "sshManager.password.", PASSPHRASE_PREFIX = "sshManager.passphrase.", EMPTY_SERVERS = Object.freeze([]), ConfigManager = class {
   constructor(globalState, secrets) {
     this.globalState = globalState;
     this.secrets = secrets;
   }
+  /**
+   * Reference-identity cache. `globalState.get(SERVERS_KEY)` returns the same array object
+   * until a write replaces it (the DSH state store JSON-round-trips on `put`), so comparing
+   * the array reference is enough to know the parsed list is still current. This removes a
+   * zod parse of every record and two `JSON.stringify()` calls from every `listServers()`
+   * hit — `getServer()` and jump-host resolution call it several times per command.
+   */
+  cachedRaw;
+  cachedRawLength;
+  cachedServers;
+  cachedById;
   async listServers() {
-    let raw = this.globalState.get(SERVERS_KEY, []), servers = parseServerConfigList(raw);
-    return Array.isArray(raw) && servers.length === raw.length && JSON.stringify(servers) !== JSON.stringify(raw) && await this.globalState.update(SERVERS_KEY, servers), servers;
+    let raw = this.readRawServers(), { servers } = await this.resolveServers(raw);
+    return [...servers];
   }
   async getServer(id) {
-    return (await this.listServers()).find((server) => server.id === id);
+    let raw = this.readRawServers(), { byId } = await this.resolveServers(raw);
+    return byId.get(id);
   }
   async findJumpHostReferences(id) {
     return (await this.listServers()).filter((server) => server.jumpHostId === id);
@@ -3028,14 +3043,39 @@ var SERVERS_KEY = "sshManager.servers", PASSWORD_PREFIX = "sshManager.password."
     let parsed = parseServerConfig(server), next = [...(await this.listServers()).filter((entry) => entry.id !== parsed.id), parsed].sort(
       (a, b) => a.label.localeCompare(b.label)
     );
-    await this.globalState.update(SERVERS_KEY, next), password !== void 0 && await this.secrets.store(this.passwordKey(parsed.id), password), passphrase !== void 0 && await this.secrets.store(this.passphraseKey(parsed.id), passphrase);
+    await this.globalState.update(SERVERS_KEY, next), this.invalidateCache(), password !== void 0 && await this.secrets.store(this.passwordKey(parsed.id), password), passphrase !== void 0 && await this.secrets.store(this.passphraseKey(parsed.id), passphrase);
   }
   async deleteServer(id) {
     let servers = await this.listServers();
     await this.globalState.update(
       SERVERS_KEY,
       servers.filter((server) => server.id !== id)
-    ), await this.secrets.delete(this.passwordKey(id)), await this.secrets.delete(this.passphraseKey(id));
+    ), this.invalidateCache(), await this.secrets.delete(this.passwordKey(id)), await this.secrets.delete(this.passphraseKey(id));
+  }
+  readRawServers() {
+    return this.globalState.get(SERVERS_KEY, EMPTY_SERVERS);
+  }
+  /**
+   * Recompute the parsed list and index only when the stored raw reference changed. Also
+   * guards the test/double case where `get()` keeps returning the same array and a caller
+   * pushes into it in place: a length change still forces a re-read.
+   */
+  async resolveServers(raw) {
+    let cached2 = this.matchingCache(raw);
+    if (cached2 !== void 0) return cached2;
+    let servers = parseServerConfigList(raw);
+    return Array.isArray(raw) && servers.length === raw.length && JSON.stringify(servers) !== JSON.stringify(raw) ? (await this.globalState.update(SERVERS_KEY, servers), this.storeCache(servers, servers)) : this.storeCache(raw, servers);
+  }
+  matchingCache(raw) {
+    if (!(this.cachedServers === void 0 || this.cachedById === void 0 || raw !== this.cachedRaw) && !(Array.isArray(raw) && this.cachedRawLength !== void 0 && raw.length !== this.cachedRawLength))
+      return { servers: this.cachedServers, byId: this.cachedById };
+  }
+  storeCache(raw, servers) {
+    let cached2 = servers.map((server) => Object.freeze(server)), byId = new Map(cached2.map((server) => [server.id, server]));
+    return this.cachedRaw = raw, this.cachedRawLength = Array.isArray(raw) ? raw.length : void 0, this.cachedServers = cached2, this.cachedById = byId, { servers: cached2, byId };
+  }
+  invalidateCache() {
+    this.cachedRaw = void 0, this.cachedRawLength = void 0, this.cachedServers = void 0, this.cachedById = void 0;
   }
   async getPassword(id) {
     return this.secrets.get(this.passwordKey(id));
@@ -3117,29 +3157,6 @@ var HostKeyStore = class {
   }
 };
 
-// src/platform/current.ts
-var SLOT = Symbol.for("at-terminal.platform");
-function slot() {
-  let store = globalThis, existing = store[SLOT];
-  return existing === void 0 && (existing = {}, store[SLOT] = existing), existing;
-}
-function platform() {
-  let { current } = slot();
-  if (current === void 0)
-    throw new Error(
-      "AT Terminal: platform not installed; extension activation must call setPlatform()"
-    );
-  return current;
-}
-function pendingPlatformAssembly() {
-  return slot().pending;
-}
-
-// src/i18n/t.ts
-function t(message, args) {
-  return args === void 0 ? platform().localization.t(message) : platform().localization.t(message, args);
-}
-
 // src/ssh/KeyboardInteractive.ts
 function attachKeyboardInteractive(client, prompt, onAbort) {
   client.on?.("keyboard-interactive", (name2, instructions, _lang, prompts, finish) => {
@@ -3174,17 +3191,294 @@ function attachKeyboardInteractive(client, prompt, onAbort) {
   });
 }
 
-// src/ssh/SshConnectionConfig.ts
-import { readFile } from "node:fs/promises";
-
 // src/ssh/ssh2Loader.ts
 var cached;
 function getSsh2() {
-  return cached ??= import("ssh2"), cached;
+  if (cached === void 0) {
+    let pending = import("ssh2").catch((error) => {
+      throw cached === pending && (cached = void 0), error;
+    });
+    cached = pending;
+  }
+  return cached;
 }
 process.env.VITEST && getSsh2();
 
+// src/ssh/JumpHostPool.ts
+var JUMP_HOST_IDLE_TTL_MS = 5 * 6e4, JumpTunnelLease = class {
+  constructor(channel, onRelease, chainIds = []) {
+    this.channel = channel;
+    this.onRelease = onRelease;
+    this.chainIds = chainIds;
+  }
+  released = !1;
+  get isReleased() {
+    return this.released;
+  }
+  release() {
+    if (!this.released) {
+      this.released = !0;
+      try {
+        this.channel.close();
+      } catch {
+        try {
+          this.channel.destroy();
+        } catch {
+        }
+      }
+      try {
+        this.onRelease();
+      } catch {
+      }
+    }
+  }
+};
+function jumpHostFingerprint(server) {
+  return JSON.stringify([
+    server.id,
+    server.host,
+    server.port,
+    server.username,
+    server.authType,
+    server.privateKeyPath ?? "",
+    server.jumpHostId ?? "",
+    server.keepAliveInterval
+  ]);
+}
+var JumpHostPool = class {
+  entries = /* @__PURE__ */ new Map();
+  /** Deduplicates concurrent `openTunnel()` calls for the same not-yet-connected host. */
+  creating = /* @__PURE__ */ new Map();
+  idleTtlMs;
+  clientFactory;
+  disposed = !1;
+  constructor(options = {}) {
+    this.idleTtlMs = options.idleTtlMs ?? JUMP_HOST_IDLE_TTL_MS, this.clientFactory = options.clientFactory;
+  }
+  /** Number of live pooled jump clients; diagnostics and tests, not connection policy. */
+  get size() {
+    return this.entries.size;
+  }
+  /**
+   * Open one forwarded channel for `targetHost:targetPort` through a shared jump client.
+   *
+   * The returned lease owns exactly that channel. If the shared client died between being
+   * retrieved and `forwardOut()` completing, this retries once on a fresh client: that is the
+   * "bastion silently dropped and reconnected" case, and rebuilding is the only way to make
+   * the target connection succeed. A `forwardOut()` refusal from a live client (destination
+   * port closed, administrative prohibition) is propagated without evicting the shared
+   * client, because it says nothing about the bastion's health.
+   */
+  async openTunnel(jumpHost, targetHost, targetPort, options) {
+    if (this.disposed)
+      throw new Error("The jump host pool has been disposed.");
+    let key = jumpHostFingerprint(jumpHost), lastError;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (this.disposed)
+        throw new Error("The jump host pool has been disposed.");
+      let entry = await this.acquireEntry(key, jumpHost, options);
+      entry.refCount += 1, this.clearIdleTimer(entry);
+      try {
+        let channel = await forwardOut(entry.client, targetHost, targetPort);
+        if (entry.closed) {
+          this.releaseEntry(entry), lastError = new Error("The jump host connection closed while opening the tunnel.");
+          try {
+            channel.close();
+          } catch {
+          }
+          continue;
+        }
+        return new JumpTunnelLease(channel, () => this.releaseEntry(entry), [...entry.chainIds]);
+      } catch (error) {
+        if (this.releaseEntry(entry), lastError = error, !entry.closed && this.entries.get(key) === entry)
+          throw error;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  }
+  /**
+   * Drop every pooled jump client that depends on `serverId`.
+   *
+   * Called when a server record is saved or deleted. Matching against `chainIds` (not just
+   * the immediate jump host id) means editing an outer bastion also drops the inner clients
+   * whose tunnel socket rides through it, instead of leaving them to fail one by one.
+   */
+  evictByServer(serverId) {
+    for (let entry of [...this.entries.values()])
+      (entry.jumpHostId === serverId || entry.chainIds.has(serverId)) && this.evictEntry(entry);
+    for (let record of this.creating.values())
+      (record.jumpHostId === serverId || record.chainIds.has(serverId)) && (record.evicted = !0);
+  }
+  /** End every shared jump client and stop accepting new tunnels. Idempotent. */
+  dispose() {
+    if (!this.disposed) {
+      this.disposed = !0;
+      for (let entry of [...this.entries.values()])
+        this.evictEntry(entry);
+      this.entries.clear();
+    }
+  }
+  async acquireEntry(key, jumpHost, options) {
+    let existing = this.entries.get(key);
+    if (existing !== void 0) {
+      if (!existing.closed)
+        return existing;
+      this.entries.delete(key);
+    }
+    let inFlight = this.creating.get(key);
+    if (inFlight !== void 0 && !inFlight.evicted)
+      return await inFlight.promise;
+    let chainIds = /* @__PURE__ */ new Set([
+      ...options.chainIds ?? [],
+      jumpHost.id,
+      ...jumpHost.jumpHostId ? [jumpHost.jumpHostId] : []
+    ]), record = {
+      promise: Promise.resolve(void 0),
+      jumpHostId: jumpHost.id,
+      chainIds,
+      evicted: !1
+    }, creation = this.createEntry(key, jumpHost, options, record);
+    record.promise = creation, this.creating.set(key, record);
+    try {
+      return await creation;
+    } finally {
+      this.creating.get(key) === record && this.creating.delete(key);
+    }
+  }
+  async createEntry(key, jumpHost, options, record) {
+    if (this.disposed)
+      throw new Error("The jump host pool has been disposed.");
+    let upstreamHandle = await resolveUpstreamHandle(options);
+    for (let id of upstreamHandle.chainIds ?? [])
+      record.chainIds.add(id);
+    if (this.disposed || record.evicted)
+      throw upstreamHandle.dispose(), new Error(
+        this.disposed ? "The jump host pool has been disposed." : "The jump host connection was evicted while connecting."
+      );
+    let client;
+    try {
+      client = this.clientFactory === void 0 ? new (await getSsh2()).Client() : this.clientFactory();
+    } catch (error) {
+      throw upstreamHandle.dispose(), error;
+    }
+    if (this.disposed || record.evicted) {
+      try {
+        client.end();
+      } catch {
+      }
+      throw upstreamHandle.dispose(), new Error(
+        this.disposed ? "The jump host pool has been disposed." : "The jump host connection was evicted while connecting."
+      );
+    }
+    let entry = {
+      key,
+      jumpHostId: jumpHost.id,
+      chainIds: /* @__PURE__ */ new Set([
+        ...options.chainIds ?? [],
+        ...upstreamHandle.chainIds ?? [],
+        jumpHost.id
+      ]),
+      client,
+      upstreamHandle,
+      refCount: 0,
+      idleTimer: void 0,
+      closed: !1
+    }, evict = () => this.evictEntry(entry);
+    try {
+      await new Promise((resolve, reject) => {
+        let settled = !1, detach = (event, listener) => {
+          let target2 = client;
+          typeof target2.off == "function" ? target2.off(event, listener) : typeof target2.removeListener == "function" && target2.removeListener(event, listener);
+        }, cleanup = () => {
+          detach("ready", ready), detach("error", fail), detach("close", onClose), detach("end", onClose);
+        }, ready = () => {
+          settled || (settled = !0, cleanup(), resolve());
+        }, fail = (error) => {
+          settled || (settled = !0, cleanup(), reject(error instanceof Error ? error : new Error(String(error))));
+        }, onClose = () => fail(new Error("Jump host connection closed before becoming ready."));
+        client.once("ready", ready), client.once("error", fail), client.once("close", onClose), client.once("end", onClose), client.on("error", evict), client.on("close", evict), client.on("end", evict), attachKeyboardInteractive(client, options.keyboardInteractivePrompt, fail), client.connect(upstreamHandle.config);
+      });
+    } catch (error) {
+      throw this.evictEntry(entry), error;
+    }
+    if (this.disposed || entry.closed || record.evicted)
+      throw this.evictEntry(entry), new Error(
+        this.disposed ? "The jump host pool has been disposed." : record.evicted ? "The jump host connection was evicted while connecting." : "The jump host connection closed before it could be shared."
+      );
+    return this.entries.set(key, entry), entry;
+  }
+  releaseEntry(entry) {
+    entry.closed || (entry.refCount = Math.max(0, entry.refCount - 1), !(entry.refCount > 0) && this.startIdleTimer(entry));
+  }
+  startIdleTimer(entry) {
+    this.clearIdleTimer(entry);
+    let timer = setTimeout(() => {
+      entry.idleTimer = void 0, this.evictEntry(entry);
+    }, this.idleTtlMs);
+    timer.unref?.(), entry.idleTimer = timer;
+  }
+  clearIdleTimer(entry) {
+    entry.idleTimer !== void 0 && (clearTimeout(entry.idleTimer), entry.idleTimer = void 0);
+  }
+  evictEntry(entry) {
+    if (!entry.closed) {
+      entry.closed = !0, this.clearIdleTimer(entry), this.entries.get(entry.key) === entry && this.entries.delete(entry.key);
+      try {
+        entry.client.end();
+      } catch {
+      }
+      try {
+        entry.upstreamHandle.dispose();
+      } catch {
+      }
+    }
+  }
+};
+function forwardOut(client, targetHost, targetPort) {
+  return new Promise((resolve, reject) => {
+    client.forwardOut("127.0.0.1", 0, targetHost, targetPort, (error, channel) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve(channel);
+    });
+  });
+}
+async function resolveUpstreamHandle(options) {
+  if (options.createUpstreamHandle !== void 0)
+    return await options.createUpstreamHandle();
+  if (options.connectConfig !== void 0)
+    return { config: options.connectConfig, dispose: () => {
+    } };
+  throw new Error("JumpTunnelOptions requires createUpstreamHandle or connectConfig.");
+}
+
+// src/platform/current.ts
+var SLOT = Symbol.for("at-terminal.platform");
+function slot() {
+  let store = globalThis, existing = store[SLOT];
+  return existing === void 0 && (existing = {}, store[SLOT] = existing), existing;
+}
+function platform() {
+  let { current } = slot();
+  if (current === void 0)
+    throw new Error(
+      "AT Terminal: platform not installed; extension activation must call setPlatform()"
+    );
+  return current;
+}
+function pendingPlatformAssembly() {
+  return slot().pending;
+}
+
+// src/i18n/t.ts
+function t(message, args) {
+  return args === void 0 ? platform().localization.t(message) : platform().localization.t(message, args);
+}
+
 // src/ssh/SshConnectionConfig.ts
+import { readFile } from "node:fs/promises";
 var WINDOWS_OPENSSH_AGENT_PIPE = "\\\\.\\pipe\\openssh-ssh-agent";
 function requireHostKeyVerifier(hostKeyVerifier) {
   if (!hostKeyVerifier)
@@ -3202,7 +3496,7 @@ function resolveAgentSocket(platform2 = process.platform, env = process.env) {
     "Missing SSH agent socket. Set the SSH_AUTH_SOCK environment variable or start an SSH agent."
   );
 }
-async function buildSshConnectConfig(server, passwordProvider, hostKeyVerifier) {
+async function buildSshConnectConfig(server, passwordProvider, hostKeyVerifier, overrides = {}) {
   let base = {
     host: server.host,
     port: server.port,
@@ -3213,7 +3507,14 @@ async function buildSshConnectConfig(server, passwordProvider, hostKeyVerifier) 
     // attachKeyboardInteractive so an unanswerable request fails fast instead of hanging.
     tryKeyboard: !0,
     hostHash: "sha256",
-    hostVerifier: createHostVerifier(server, requireHostKeyVerifier(hostKeyVerifier))
+    hostVerifier: createHostVerifier(server, requireHostKeyVerifier(hostKeyVerifier)),
+    // Cipher selection is left to ssh2's runtime-filtered DEFAULT_CIPHER (which already
+    // prefers AES-GCM and skips algorithms absent from the host crypto library, such as
+    // raw chacha20 under Electron/BoringSSL, avoiding `Unsupported algorithm` failures).
+    // Spread conditionally: `undefined` in a spread would overwrite ssh2's default with a
+    // missing value, so "not supplied" must mean "leave the key out entirely".
+    ...overrides.readyTimeout === void 0 ? {} : { readyTimeout: overrides.readyTimeout },
+    ...overrides.keepaliveCountMax === void 0 ? {} : { keepaliveCountMax: overrides.keepaliveCountMax }
   };
   if (server.authType === "password") {
     let password = await passwordProvider.getPassword(server.id);
@@ -3242,7 +3543,8 @@ async function buildSshConnectionHandle(server, provider, hostKeyVerifier, optio
 async function buildSshConnectionHandleRecursive(server, provider, hostKeyVerifier, options, chain) {
   if (requireHostKeyVerifier(hostKeyVerifier), !server.jumpHostId)
     return {
-      config: await buildSshConnectConfig(server, provider, hostKeyVerifier),
+      config: await buildSshConnectConfig(server, provider, hostKeyVerifier, options),
+      chainIds: [],
       dispose: () => {
       }
     };
@@ -3257,6 +3559,41 @@ async function buildSshConnectionHandleRecursive(server, provider, hostKeyVerifi
     throw new Error(
       `Jump host chain exceeds ${MAX_JUMP_DEPTH} hops: ${[...chain, jumpHost.id].join(" -> ")}`
     );
+  let jumpHostPool = options.jumpHostPool ?? provider.jumpHostPool;
+  if (jumpHostPool) {
+    let lease;
+    try {
+      lease = await jumpHostPool.openTunnel(jumpHost, server.host, server.port, {
+        // Carry only this hop's id; `openTunnel` adds `upstreamHandle.chainIds` (outer
+        // bastions) without pulling downstream targets into an outer bastion's set.
+        chainIds: [jumpHost.id],
+        ...options.keyboardInteractivePrompt === void 0 ? {} : { keyboardInteractivePrompt: options.keyboardInteractivePrompt },
+        createUpstreamHandle: () => buildSshConnectionHandleRecursive(
+          jumpHost,
+          provider,
+          hostKeyVerifier,
+          options,
+          [...chain, jumpHost.id]
+        )
+      });
+      let held = lease;
+      return {
+        config: {
+          ...await buildSshConnectConfig(server, provider, hostKeyVerifier, options),
+          sock: held.channel
+        },
+        // Include the shared jump client's own upstream dependencies. On a cache hit the
+        // recursive builder is not called, so without this a two-hop target would name only
+        // its immediate bastion and a later edit of the outer one would not evict it.
+        chainIds: [.../* @__PURE__ */ new Set([jumpHost.id, ...held.chainIds ?? []])],
+        // Only this channel is ours: the shared jump client (and any upstream tunnel it
+        // rides on) stays alive for the next target until its own refcount reaches zero.
+        dispose: () => held.release()
+      };
+    } catch (error) {
+      throw lease?.release(), error;
+    }
+  }
   let upstreamHandle = await buildSshConnectionHandleRecursive(
     jumpHost,
     provider,
@@ -3281,9 +3618,10 @@ async function buildSshConnectionHandleRecursive(server, provider, hostKeyVerifi
     });
     return {
       config: {
-        ...await buildSshConnectConfig(server, provider, hostKeyVerifier),
+        ...await buildSshConnectConfig(server, provider, hostKeyVerifier, options),
         sock
       },
+      chainIds: [.../* @__PURE__ */ new Set([jumpHost.id, ...upstreamHandle.chainIds ?? []])],
       dispose: () => {
         jumpClient.end(), upstreamHandle.dispose();
       }
@@ -3557,6 +3895,35 @@ function createDshServerApi({ platform: platform2, privateKeyDirectory }) {
     }
   };
 }
+var TERMINAL_OUTPUT_BATCH_INTERVAL_MS = 6, TERMINAL_OUTPUT_BATCH_MAX_BYTES = 32 * 1024;
+function createTerminalOutputBatcher(emit, intervalMs = TERMINAL_OUTPUT_BATCH_INTERVAL_MS, maxBytes = TERMINAL_OUTPUT_BATCH_MAX_BYTES) {
+  let pending = [], pendingBytes = 0, timer = null, cancelTimer = () => {
+    timer !== null && (clearTimeout(timer), timer = null);
+  }, flush = () => {
+    if (cancelTimer(), pendingBytes === 0) return;
+    let chunks = pending, totalBytes = pendingBytes;
+    pending = [], pendingBytes = 0;
+    try {
+      emit(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes));
+    } catch {
+    }
+  };
+  return {
+    push(data) {
+      if (data.length !== 0) {
+        if (pending.push(data), pendingBytes += data.length, pendingBytes >= maxBytes) {
+          flush();
+          return;
+        }
+        timer === null && (timer = setTimeout(flush, intervalMs), timer.unref?.());
+      }
+    },
+    flush,
+    dispose() {
+      cancelTimer(), pending = [], pendingBytes = 0;
+    }
+  };
+}
 function createVerifier(store, emit) {
   return {
     async verify(host, port, fingerprint) {
@@ -3576,8 +3943,14 @@ function createVerifier(store, emit) {
     }
   };
 }
-function createDshTerminalApi({ platform: platform2, observer }) {
-  let configManager = new ConfigManager(platform2.state, platform2.secrets), hostKeyStore = new HostKeyStore(platform2.state), live = /* @__PURE__ */ new Set();
+function createDshTerminalApi({
+  platform: platform2,
+  observer,
+  jumpHostPool
+}) {
+  let jumpHostPoolInstance = jumpHostPool ?? new JumpHostPool(), ownsJumpHostPool = jumpHostPool === void 0, configManager = Object.assign(new ConfigManager(platform2.state, platform2.secrets), {
+    jumpHostPool: jumpHostPoolInstance
+  }), hostKeyStore = new HostKeyStore(platform2.state), live = /* @__PURE__ */ new Set(), outputBatchers = /* @__PURE__ */ new Map();
   async function resolveHost(serverId, requestedHost, requestedPort) {
     let server = await configManager.getServer(serverId);
     if (server === void 0)
@@ -3597,27 +3970,58 @@ function createDshTerminalApi({ platform: platform2, observer }) {
     };
   }
   return {
+    jumpHostPool: jumpHostPoolInstance,
+    /**
+     * Plugin teardown. Sessions must go first: each one may be riding a forwarded channel
+     * from the pool, so closing the pool under a live session would turn a controlled
+     * shutdown into an error event on every open terminal.
+     */
+    dispose() {
+      for (let session of [...live]) {
+        let batcher = outputBatchers.get(session);
+        try {
+          batcher?.flush();
+        } catch {
+        }
+        try {
+          session.dispose();
+        } catch {
+        }
+        try {
+          batcher?.dispose();
+        } catch {
+        }
+      }
+      live.clear(), outputBatchers.clear(), ownsJumpHostPool && jumpHostPoolInstance.dispose();
+    },
     async open(options) {
       let server = await configManager.getServer(options.serverId);
       if (server === void 0)
         throw Object.assign(new Error(`no server with id "${options.serverId}"`), { code: "no-such-server" });
-      let emit = options.emit, terminalId = randomUUID(), announced = !1, session;
+      let emit = options.emit, outputBatcher = createTerminalOutputBatcher((data) => {
+        if (options.outputRaw !== void 0) {
+          options.outputRaw(data);
+          return;
+        }
+        emit({ type: "output", data: data.toString("base64") });
+      }), terminalId = randomUUID(), announced = !1, session;
       session = new SshSession(
         server,
         configManager,
         {
           output(data) {
-            emit({ type: "output", data: data.toString("base64") });
+            outputBatcher.push(data);
           },
           status(status) {
-            emit({ type: "status", state: status.state, text: status.text });
+            outputBatcher.flush(), emit({ type: "status", state: status.state, text: status.text });
           },
           error(error) {
+            outputBatcher.flush();
             let failure = classifySshFailure(error, { host: server.host, port: server.port });
             emit({ type: "error", code: failure.code, message: failure.message });
           },
           closed() {
-            live.delete(session), announced && observer?.closed(terminalId);
+            outputBatcher.flush(), outputBatcher.dispose(), live.delete(session), outputBatchers.delete(session), announced && observer?.closed(terminalId);
           }
         },
         createVerifier(hostKeyStore, emit),
@@ -3630,11 +4034,11 @@ function createDshTerminalApi({ platform: platform2, observer }) {
         // do anything. Read through the same `resolveTerminalSettings` the other terminal
         // settings use, so there is one answer to "what did the user configure".
         { idleDisconnectMinutes: resolveTerminalSettings(platform2.config.getSection("sshManager")).idleDisconnectMinutes }
-      ), live.add(session);
+      ), live.add(session), outputBatchers.set(session, outputBatcher);
       try {
         session.resize(options.rows, options.cols), await session.connect();
       } catch (error) {
-        live.delete(session), session.dispose();
+        outputBatcher.flush(), outputBatcher.dispose(), outputBatchers.delete(session), live.delete(session), session.dispose();
         let failure = classifySshFailure(error, { host: server.host, port: server.port });
         throw Object.assign(new Error(failure.message), { code: failure.code });
       }
@@ -3651,7 +4055,7 @@ function createDshTerminalApi({ platform: platform2, observer }) {
           paused ? session.pauseOutput() : session.resumeOutput();
         },
         close() {
-          closed || (closed = !0, live.delete(session), session.dispose(), emit({ type: "closed", reason: "requested" }));
+          closed || (closed = !0, outputBatcher.flush(), live.delete(session), outputBatchers.delete(session), session.dispose(), outputBatcher.dispose(), emit({ type: "closed", reason: "requested" }));
         }
       };
     },
@@ -3693,28 +4097,33 @@ function sanitizeOutput(text) {
   return stripAnsi(text).replace(/\r+\n/g, `
 `);
 }
-var PROMPT_TAIL = /(?:^|\n)[^\n]{0,160}[#$%>]\s*$/;
-function looksLikePrompt(tail) {
-  return PROMPT_TAIL.test(stripAnsi(tail));
+var PROMPT_TAIL = /(?:^|\n)[^\n]{0,160}[#$%>]\s*$/, PROGRESS_PERCENT_TAIL = /(?:^|[\s(:[])\d+(?:\.\d+)?%\s*$/, PROMPT_FAST_SETTLE_MS = 100;
+function hasSanitizedPromptTail(tail) {
+  return PROMPT_TAIL.test(tail) && !PROGRESS_PERCENT_TAIL.test(tail);
 }
 var SshPtySession = class {
   constructor(connection, config) {
     this.connection = connection;
     this.config = config;
+    this.buffer = new BoundedScrollback(64 * 1024, config.scrollbackLines);
   }
   motd = "";
-  buffer = new BoundedScrollback(64 * 1024, 4e3);
-  decoder = new TextDecoder("utf-8");
+  buffer;
   statusValue = { kind: "running" };
   closing = !1;
   closePromise;
   active;
+  abortCleanup;
   lastOutputAt = Date.now();
+  /** True once the current send has produced real text, so a stale prompt is not fast-settled. */
+  outputSinceSend = !1;
+  settleTimer;
+  deadlineTimer;
   exitWaiters = [];
   /** Called by the backend for every chunk the connection reports. */
   feed(chunk) {
     let text = sanitizeOutput(chunk);
-    this.lastOutputAt = Date.now(), text.length !== 0 && (this.buffer.append(text), this.active?.append(text));
+    this.lastOutputAt = Date.now(), text.length > 0 && (this.buffer.append(text), this.active !== void 0 && (this.outputSinceSend = !0)), this.rescheduleSettle();
   }
   /** Called once when the remote side ends. */
   end(info) {
@@ -3745,36 +4154,40 @@ var SshPtySession = class {
     if (this.statusValue.kind === "exited") throw new Error("Terminal session has exited.");
     if (this.active !== void 0) throw new Error("Terminal session already has an active send.");
     if (request.signal?.aborted === !0) throw new Error("Terminal send aborted before write.");
-    let operation = new SshSendOperation((reason, fromCancel) => {
+    let operation = new SshSendOperation(this.buffer, (reason, fromCancel) => {
       this.settle(operation, reason);
     });
-    this.active = operation, this.lastOutputAt = Date.now(), this.arm(operation);
+    this.active = operation, this.outputSinceSend = !1, this.lastOutputAt = Date.now(), this.arm(operation);
     let input = `${request.text}${request.submit === !0 ? "\r" : ""}`;
     try {
       input.length > 0 && this.connection.write(input);
     } catch (error) {
       return this.fail(operation, error), operation;
     }
-    return request.signal !== void 0 && request.signal.addEventListener("abort", () => operation.cancel(), { once: !0 }), operation;
+    if (request.signal !== void 0) {
+      let signal = request.signal, onAbort = () => {
+        operation.cancel();
+      };
+      signal.addEventListener("abort", onAbort, { once: !0 }), this.abortCleanup = () => signal.removeEventListener("abort", onAbort);
+    }
+    return operation;
   }
   read(request = {}) {
-    let snapshot = this.buffer.snapshot(), lines = snapshot.text.length === 0 ? [] : snapshot.text.split(`
-`), totalLines = lines.length, offset = request.offset ?? 0, count = request.count ?? 500;
+    let totalLines = this.buffer.totalLines, offset = request.offset ?? 0, count = request.count ?? 500;
     if (!Number.isSafeInteger(offset) || offset < 0)
       throw new Error("Terminal read offset must be a non-negative safe integer.");
     if (!Number.isSafeInteger(count) || count <= 0)
       throw new Error("Terminal read count must be a positive safe integer.");
     if (offset >= totalLines)
-      return { text: "", totalLines, lineBegin: offset, lineEnd: offset, truncated: snapshot.truncated };
-    let end = totalLines - offset, start = Math.max(0, end - count), text = tailBytes(lines.slice(start, end).join(`
-`), this.config.maxReadBytes), returnedLines = text.text.length === 0 ? 0 : text.text.split(`
+      return { text: "", totalLines, lineBegin: offset, lineEnd: offset, truncated: this.buffer.truncated };
+    let end = totalLines - offset, start = Math.max(0, end - count), page = this.buffer.sliceLines(start, end), text = tailBytes(page, this.config.maxReadBytes), returnedLines = text.text.length === 0 ? 0 : text.text.split(`
 `).length;
     return {
       text: text.text,
       totalLines,
       lineBegin: offset,
       lineEnd: offset + returnedLines,
-      truncated: snapshot.truncated || text.truncated
+      truncated: this.buffer.truncated || text.truncated
     };
   }
   /**
@@ -3797,7 +4210,7 @@ var SshPtySession = class {
       try {
         this.connection.close();
       } finally {
-        this.end({ exitCode: null, signal: null }), this.decoder.decode();
+        this.end({ exitCode: null, signal: null });
       }
     })(), this.closePromise);
   }
@@ -3805,28 +4218,49 @@ var SshPtySession = class {
   whenExited() {
     return this.statusValue.kind === "exited" ? Promise.resolve() : new Promise((resolve) => this.exitWaiters.push(resolve));
   }
+  /**
+   * Arm one send: a fixed total-deadline timer plus a quiet-window timer that every chunk of
+   * output pushes out again. Nothing polls, so an idle session costs no wakeups.
+   */
   arm(operation) {
-    let deadline = Date.now() + this.config.sendTimeoutMs, tick = () => {
-      if (this.active !== operation || operation.settled) return;
-      if (this.statusValue.kind === "exited") {
-        this.settle(operation, "session_exit");
-        return;
-      }
-      if (Date.now() - this.lastOutputAt >= this.config.idleSilenceMs) {
-        this.settle(operation, looksLikePrompt(this.buffer.tail(4096)) ? "stdin_read" : "inferred_idle");
-        return;
-      }
-      if (Date.now() >= deadline) {
-        this.settle(operation, "timeout");
-        return;
-      }
-      setTimeout(tick, Math.min(50, this.config.idleSilenceMs)).unref?.();
-    };
-    setTimeout(tick, Math.min(50, this.config.idleSilenceMs)).unref?.();
+    this.clearTimers(), this.deadlineTimer = setTimeout(() => {
+      this.active !== operation || operation.settled || this.settle(operation, "timeout");
+    }, this.config.sendTimeoutMs), this.deadlineTimer.unref?.(), this.scheduleSettle(operation);
+  }
+  /** Reset the quiet-window timer to the first moment a prompt could settle this send. */
+  rescheduleSettle() {
+    this.active !== void 0 && this.scheduleSettle(this.active);
+  }
+  scheduleSettle(operation) {
+    if (this.active !== operation || operation.settled) return;
+    this.settleTimer !== void 0 && clearTimeout(this.settleTimer);
+    let promptWait = Math.min(PROMPT_FAST_SETTLE_MS, this.config.idleSilenceMs), quietFor = Date.now() - this.lastOutputAt, wait = Math.max(0, promptWait - quietFor);
+    this.settleTimer = setTimeout(() => this.checkSettle(operation), wait), this.settleTimer.unref?.();
+  }
+  checkSettle(operation) {
+    if (this.settleTimer = void 0, this.active !== operation || operation.settled) return;
+    if (this.statusValue.kind === "exited") {
+      this.settle(operation, "session_exit");
+      return;
+    }
+    let quietFor = Date.now() - this.lastOutputAt, promptWait = Math.min(PROMPT_FAST_SETTLE_MS, this.config.idleSilenceMs);
+    if (quietFor >= promptWait && this.outputSinceSend && hasSanitizedPromptTail(this.buffer.tail(200))) {
+      this.settle(operation, "stdin_read");
+      return;
+    }
+    if (quietFor >= this.config.idleSilenceMs) {
+      this.settle(operation, hasSanitizedPromptTail(this.buffer.tail(200)) ? "stdin_read" : "inferred_idle");
+      return;
+    }
+    let remaining = Math.max(0, this.config.idleSilenceMs - quietFor);
+    this.settleTimer = setTimeout(() => this.checkSettle(operation), remaining), this.settleTimer.unref?.();
+  }
+  clearTimers() {
+    this.abortCleanup !== void 0 && (this.abortCleanup(), this.abortCleanup = void 0), this.settleTimer !== void 0 && (clearTimeout(this.settleTimer), this.settleTimer = void 0), this.deadlineTimer !== void 0 && (clearTimeout(this.deadlineTimer), this.deadlineTimer = void 0);
   }
   settle(operation, reason) {
     if (this.active !== operation) return;
-    this.active = void 0;
+    this.active = void 0, this.clearTimers();
     let view = operation.consume();
     operation.resolve({
       viewport: view.text,
@@ -3836,7 +4270,7 @@ var SshPtySession = class {
     });
   }
   fail(operation, error) {
-    this.active === operation && (this.active = void 0, operation.reject(error));
+    this.active === operation && (this.active = void 0, this.clearTimers(), operation.reject(error));
   }
 };
 function createDeferred() {
@@ -3846,13 +4280,19 @@ function createDeferred() {
   return promise.catch(() => {
   }), { promise, resolve, reject };
 }
-var SshSendOperation = class {
-  constructor(onCancel) {
+var SEND_VIEWPORT_BYTES = 48 * 1024, SEND_VIEWPORT_LINES = 2e3, SshSendOperation = class {
+  constructor(scrollback, onCancel) {
+    this.scrollback = scrollback;
     this.onCancel = onCancel;
+    let cursor = scrollback.endCursor();
+    this.startSeq = cursor.seq, this.startOffset = cursor.offset, this.readSeq = cursor.seq, this.readOffset = cursor.offset;
   }
-  buffer = new BoundedScrollback(48 * 1024, 2e3);
-  /** Second bounded mirror whose cursor is advanced only by {@link readOutput}. */
-  unread = new BoundedScrollback(48 * 1024, 2e3);
+  /** Where this send's viewport begins in the session scrollback. */
+  startSeq;
+  startOffset;
+  /** Cursor advanced only by {@link readOutput}; independent of the final `consume()` viewport. */
+  readSeq;
+  readOffset;
   deferred = createDeferred();
   finished = !1;
   cancelled = !1;
@@ -3862,22 +4302,20 @@ var SshSendOperation = class {
   get settled() {
     return this.finished;
   }
-  append(text) {
-    this.finished || (this.buffer.append(text), this.unread.append(text));
-  }
   /**
    * The background-job pull source (`dsh-tool-terminal/background.ts`) calls this repeatedly
-   * and turns each result into an offset-counted job chunk. Draining a second mirror rather
-   * than the main buffer keeps the final `viewport` complete: a background consumer must not
-   * eat output the foreground outcome still promises.
+   * and turns each result into an offset-counted job chunk. It advances only its own cursor,
+   * so a background consumer can never eat output the final `viewport` still promises.
    */
   readOutput() {
-    let snapshot = this.unread.drain();
-    return { delta: snapshot.text, truncated: snapshot.truncated };
+    let slice = this.scrollback.sliceFrom(this.readSeq, this.readOffset);
+    this.readSeq = slice.nextSeq, this.readOffset = slice.nextOffset;
+    let delta = capViewport(slice.text);
+    return { delta: delta.text, truncated: slice.truncated || delta.truncated };
   }
   consume() {
-    let snapshot = this.buffer.snapshot();
-    return { text: snapshot.text, truncated: snapshot.truncated };
+    let slice = this.scrollback.sliceFrom(this.startSeq, this.startOffset), viewport = capViewport(slice.text);
+    return { text: viewport.text, truncated: slice.truncated || viewport.truncated };
   }
   resolve(outcome) {
     this.finished || (this.finished = !0, this.deferred.resolve(outcome));
@@ -3893,31 +4331,155 @@ var SshSendOperation = class {
     this.maxBytes = maxBytes;
     this.maxLines = maxLines;
   }
-  text = "";
+  /** Complete lines without their trailing `\n`; `lines[lineStart]` is the oldest retained. */
+  lines = [];
+  /** UTF-8 byte length of each complete line, without its newline. */
+  lineBytes = [];
+  /** Characters already cut from the head of each line (only non-zero for a trimmed partial). */
+  lineDropped = [];
+  /** Head index into `lines`; eviction advances it instead of shifting the whole array. */
+  lineStart = 0;
+  /** Number of retained complete lines (`lines[lineStart .. lineStart + lineCount)`). */
+  lineCount = 0;
+  /** The unterminated tail line; an empty string when the text ends with a newline. */
+  partial = "";
+  /** Whether `partial` is pure ASCII (its length then equals its UTF-8 byte count). */
+  partialAscii = !0;
+  /** Characters already cut from the head of the current partial line. */
+  partialDroppedChars = 0;
+  partialTrimmed = !1;
+  /** Bytes in all retained complete lines (including their newlines) plus `partial`. */
+  byteCount = 0;
+  /** Sequence number of the oldest retained line; monotonic across evictions. */
+  baseLineSeq = 0;
   dropped = !1;
+  /** True once any output has been dropped from the head at any point. */
+  get truncated() {
+    return this.dropped;
+  }
+  /** Total display lines, matching `text.split('\n').length` (0 only for empty text). */
+  get totalLines() {
+    return this.lineCount === 0 && this.partial.length === 0 ? 0 : this.lineCount + 1;
+  }
+  /** Cursor at the current end of the buffer — a snapshot that survives later appends. */
+  endCursor() {
+    return {
+      seq: this.baseLineSeq + this.lineCount,
+      offset: this.partialDroppedChars + this.partial.length
+    };
+  }
   append(chunk) {
-    this.text += chunk, this.text.length > this.maxBytes && (this.text = this.text.slice(this.text.length - this.maxBytes), this.dropped = !0);
-    let lines = this.text.split(`
+    if (chunk.length === 0) return;
+    let chunkBytes = Buffer.byteLength(chunk, "utf8");
+    this.byteCount += chunkBytes;
+    let chunkAscii = chunkBytes === chunk.length;
+    if (chunk.indexOf(`
+`) === -1)
+      this.partial += chunk, this.partialAscii = this.partialAscii && chunkAscii;
+    else {
+      let parts = chunk.split(`
 `);
-    lines.length > this.maxLines && (this.text = lines.slice(lines.length - this.maxLines).join(`
-`), this.dropped = !0);
+      this.pushLine(this.partial + parts[0], this.partialDroppedChars, this.partialAscii && chunkAscii), this.partial = "", this.partialAscii = !0, this.partialDroppedChars = 0, this.partialTrimmed = !1;
+      for (let index = 1; index < parts.length - 1; index += 1)
+        this.pushLine(parts[index], 0, chunkAscii);
+      let tail = parts[parts.length - 1];
+      tail.length > 0 && (this.partial = tail, this.partialAscii = chunkAscii);
+    }
+    this.trim();
   }
-  snapshot() {
-    return { text: this.text, truncated: this.dropped };
+  /**
+   * Read from `seq` (optionally part-way through that line) to the current end.
+   *
+   * `nextSeq`/`nextOffset` point just past the returned text, so repeated calls append only
+   * what arrived since the previous one. `truncated` is true when the requested position was
+   * already evicted from the head.
+   */
+  sliceFrom(seq, offset = 0) {
+    let truncated = !1, startSeq = seq, startOffset = offset;
+    startSeq < this.baseLineSeq && (truncated = !0, startSeq = this.baseLineSeq, startOffset = 0);
+    let partialSeq = this.baseLineSeq + this.lineCount;
+    if (startSeq > partialSeq)
+      return { text: "", nextSeq: startSeq, nextOffset: 0, truncated };
+    let parts = [];
+    if (startSeq === partialSeq)
+      startOffset < this.partialDroppedChars && (truncated = !0, startOffset = this.partialDroppedChars), parts.push(this.partial.slice(Math.max(0, startOffset - this.partialDroppedChars)));
+    else {
+      let firstIndex = startSeq - this.baseLineSeq;
+      for (let index = firstIndex; index < this.lineCount; index += 1) {
+        let line = this.lines[this.lineStart + index], droppedChars = this.lineDropped[this.lineStart + index], from = index === firstIndex ? startOffset : 0;
+        from < droppedChars && (truncated = !0, from = droppedChars), parts.push(line.slice(from - droppedChars));
+      }
+      parts.push(this.partial);
+    }
+    return {
+      text: parts.join(`
+`),
+      nextSeq: partialSeq,
+      nextOffset: this.partialDroppedChars + this.partial.length,
+      truncated
+    };
   }
-  /** Hand back everything accumulated since the previous drain, then reset the cursor. */
-  drain() {
-    let result = { text: this.text, truncated: this.dropped };
-    return this.text = "", this.dropped = !1, result;
+  /** Join a newest-relative page of display lines, without rebuilding the whole scrollback. */
+  sliceLines(start, end) {
+    let from = Math.max(0, start), to = Math.min(end, this.totalLines);
+    if (from >= to) return "";
+    let parts = new Array(to - from);
+    for (let index = from; index < to; index += 1)
+      parts[index - from] = index < this.lineCount ? this.lines[this.lineStart + index] : this.partial;
+    return parts.join(`
+`);
   }
-  tail(bytes) {
-    return this.text.length <= bytes ? this.text : this.text.slice(this.text.length - bytes);
+  /** The last `maxChars` characters of the retained text (used for prompt detection). */
+  tail(maxChars) {
+    if (maxChars <= 0) return "";
+    if (this.partial.length >= maxChars) return this.partial.slice(this.partial.length - maxChars);
+    let parts = [this.partial], remaining = maxChars - this.partial.length;
+    for (let index = this.lineCount - 1; index >= 0 && remaining > 0; index -= 1) {
+      let line = this.lines[this.lineStart + index];
+      parts.unshift(line), remaining -= line.length + 1;
+    }
+    let text = parts.join(`
+`);
+    return text.length <= maxChars ? text : text.slice(text.length - maxChars);
+  }
+  pushLine(line, droppedChars, ascii) {
+    this.lines.push(line), this.lineBytes.push(ascii ? line.length : Buffer.byteLength(line, "utf8")), this.lineDropped.push(droppedChars), this.lineCount += 1;
+  }
+  trim() {
+    for (; this.lineCount > 0 && !(this.byteCount <= this.maxBytes && this.lineCount + 1 <= this.maxLines); )
+      this.evictOldestLine();
+    this.byteCount > this.maxBytes && this.partial.length > 0 && this.trimPartial();
+  }
+  evictOldestLine() {
+    let index = this.lineStart;
+    this.byteCount -= this.lineBytes[index] + 1, this.lines[index] = "", this.lineBytes[index] = 0, this.lineDropped[index] = 0, this.lineStart += 1, this.lineCount -= 1, this.baseLineSeq += 1, this.dropped = !0, this.lineStart > 2048 && this.lineStart * 2 > this.lines.length && (this.lines = this.lines.slice(this.lineStart), this.lineBytes = this.lineBytes.slice(this.lineStart), this.lineDropped = this.lineDropped.slice(this.lineStart), this.lineStart = 0);
+  }
+  /**
+   * Trim a single over-long unterminated line from the head while keeping its newest bytes.
+   *
+   * The first trim keeps exactly `maxBytes`; later trims of the same growing line keep 75% of
+   * the cap so a 10MB stream of newline-free chunks is O(n), not O(n × maxBytes) copies.
+   */
+  trimPartial() {
+    let oldLength = this.partial.length, target2 = this.partialTrimmed ? Math.max(1, Math.floor(this.maxBytes * 0.75)) : this.maxBytes, raw = Buffer.from(this.partial, "utf8"), start = Math.max(0, raw.length - target2);
+    for (; start < raw.length && (raw[start] & 192) === 128; ) start += 1;
+    this.partial = raw.subarray(start).toString("utf8"), this.byteCount = Buffer.byteLength(this.partial, "utf8"), this.partialAscii = this.partial.length === this.byteCount, this.partialDroppedChars += oldLength - this.partial.length, this.partialTrimmed = !0, this.dropped = !0;
   }
 };
+function capViewport(text) {
+  if (text.length === 0) return { text: "", truncated: !1 };
+  let truncated = !1, result = text, lines = result.split(`
+`);
+  lines.length > SEND_VIEWPORT_LINES && (result = lines.slice(lines.length - SEND_VIEWPORT_LINES).join(`
+`), truncated = !0);
+  let bytes = tailBytes(result, SEND_VIEWPORT_BYTES);
+  return { text: bytes.text, truncated: truncated || bytes.truncated };
+}
 function tailBytes(text, maxBytes) {
   if (Buffer.byteLength(text, "utf8") <= maxBytes) return { text, truncated: !1 };
-  let buffer = Buffer.from(text, "utf8");
-  return { text: buffer.subarray(buffer.length - maxBytes).toString("utf8"), truncated: !0 };
+  let buffer = Buffer.from(text, "utf8"), start = Math.max(0, buffer.length - maxBytes);
+  for (; start < buffer.length && (buffer[start] & 192) === 128; ) start += 1;
+  return { text: buffer.subarray(start).toString("utf8"), truncated: !0 };
 }
 function createSshTerminalBackend(deps) {
   let resolved = {
@@ -3953,26 +4515,39 @@ function createSshTerminalBackend(deps) {
           );
         ownerCounts.set(ownerId, live + 1);
       }
-      let session;
+      let session, connection, earlyOutput = [], earlyExit;
       try {
         let serverId = spec.name;
         if (serverId === void 0)
           throw new Error(
             "at-terminal: open an SSH terminal with name set to the server id or label; this backend has no default target."
           );
-        let connection = await deps.open(serverId, {
-          output: (text) => session?.feed(text),
-          exit: (info) => session?.end(info)
-        });
-        if (spec.signal?.throwIfAborted(), session = new SshPtySession(connection, resolved), await session.start(), typeof spec.cwd == "string" && spec.cwd.trim() !== "") {
+        connection = await deps.open(serverId, {
+          output: (text) => {
+            session !== void 0 ? session.feed(text) : earlyOutput.push(text);
+          },
+          exit: (info) => {
+            session !== void 0 ? session.end(info) : earlyExit = info;
+          }
+        }), spec.signal?.throwIfAborted(), session = new SshPtySession(connection, resolved);
+        let starting = session.start();
+        for (let chunk of earlyOutput.splice(0)) session.feed(chunk);
+        if (earlyExit !== void 0 && session.end(earlyExit), await starting, typeof spec.cwd == "string" && spec.cwd.trim() !== "") {
           let quoted = spec.cwd.replace(/'/g, "'\\''"), cd = await session.startSend({ text: `cd -- '${quoted}'`, submit: !0 }).done;
           if (cd.waitReason === "timeout" || cd.waitReason === "session_exit")
             throw new Error(`SSH session could not enter cwd "${spec.cwd}" (${cd.waitReason}).`);
         }
         return ownerId !== void 0 && session.whenExited().then(() => releaseOwner(ownerId)), session;
       } catch (error) {
-        throw session !== void 0 && await session.close("spawn failed").catch(() => {
-        }), ownerId !== void 0 && releaseOwner(ownerId), error;
+        if (session !== void 0)
+          await session.close("spawn failed").catch(() => {
+          });
+        else if (connection !== void 0)
+          try {
+            connection.close();
+          } catch {
+          }
+        throw ownerId !== void 0 && releaseOwner(ownerId), error;
       }
     }
   };
@@ -3985,6 +4560,19 @@ function assertServerAllowsAgentTerminal(server, connected) {
     throw new Error(
       `SSH server "${server.id}" does not allow background connections. Ask the user to enable "Allow background connections" on the AT Terminal server edit form, or open a terminal tab for that server in the AT Terminal panel.`
     );
+}
+function createAgentPtyTextDecoder(handlers) {
+  let decoder = new StringDecoder("utf8");
+  return {
+    write(data) {
+      let text = decoder.write(data);
+      text.length > 0 && handlers.output(text);
+    },
+    end() {
+      let text = decoder.end();
+      text.length > 0 && handlers.output(text);
+    }
+  };
 }
 function resolveServerByName(servers, name2) {
   let exactId = servers.find((server) => server.id === name2);
@@ -4018,9 +4606,12 @@ async function borrowedPlatform() {
   }
 }
 async function assemble() {
-  let resolved = await borrowedPlatform(), serverApi = createDshServerApi({ platform: resolved, privateKeyDirectory: "" });
+  let resolved = await borrowedPlatform(), serverApi = createDshServerApi({ platform: resolved, privateKeyDirectory: "" }), sharedPool = resolved.jumpHostPool;
   return {
-    api: createDshTerminalApi({ platform: resolved }),
+    api: createDshTerminalApi({
+      platform: resolved,
+      ...sharedPool === void 0 ? {} : { jumpHostPool: sharedPool }
+    }),
     servers: async () => (await serverApi.list()).servers ?? [],
     isServerConnected: (serverId) => {
       try {
@@ -4034,20 +4625,29 @@ async function assemble() {
 async function connect(prepared, name2, handlers) {
   let server = resolveServerByName(await prepared.servers(), name2);
   assertServerAllowsAgentTerminal(server, prepared.isServerConnected(server.id));
-  let session = await prepared.api.open({
+  let decoder = createAgentPtyTextDecoder(handlers), flushAndExit = () => {
+    decoder.end(), handlers.exit({ exitCode: null, signal: null });
+  }, session = await prepared.api.open({
     serverId: server.id,
     rows: ROWS,
     cols: COLS,
+    outputRaw(data) {
+      decoder.write(data);
+    },
     emit(event) {
       if (event.type === "output" && typeof event.data == "string") {
-        handlers.output(Buffer.from(event.data, "base64").toString("utf8"));
+        decoder.write(Buffer.from(event.data, "base64"));
         return;
       }
-      if (event.type === "status" && event.state === "closed") {
-        handlers.exit({ exitCode: null, signal: null });
+      if (event.type === "status" && (event.state === "closed" || event.state === "disconnected")) {
+        flushAndExit();
         return;
       }
-      event.type === "error" && handlers.exit({ exitCode: null, signal: null });
+      if (event.type === "closed") {
+        flushAndExit();
+        return;
+      }
+      event.type === "error" && flushAndExit();
     }
   });
   return { write: (data) => session.write(data), close: () => session.close() };
@@ -4056,20 +4656,46 @@ function apply(ctx) {
   ctx.inject(["terminals", "storageDomain", "credentials"], (scoped) => {
     let terminals = scoped.terminals;
     if (terminals === void 0) return;
-    let prepared, prepare = () => (prepared ??= assemble(), prepared);
-    terminals.registerBackend(
+    let prepared, resolvedPrepared, disposed = !1, prepare = () => {
+      if (disposed)
+        return Promise.reject(new Error("at-terminal SSH backend has been disposed."));
+      if (prepared === void 0) {
+        let pending = assemble().then((result) => {
+          if (disposed)
+            throw result.api.dispose?.(), new Error("at-terminal SSH backend was disposed while assembling.");
+          return resolvedPrepared = result, result;
+        }).catch((error) => {
+          throw prepared === pending && (prepared = void 0), error;
+        });
+        prepared = pending;
+      }
+      return prepared;
+    }, unregister = terminals.registerBackend(
       createSshTerminalBackend({
         type: "ssh",
         rows: ROWS,
         cols: COLS,
         open: async (name2, handlers) => connect(await prepare(), name2, handlers)
       })
-    );
+    ), cleanup = () => {
+      disposed = !0, prepared = void 0;
+      try {
+        unregister?.();
+      } catch {
+      }
+      try {
+        resolvedPrepared?.api.dispose?.();
+      } catch {
+      }
+      resolvedPrepared = void 0;
+    }, scopedWithEffect = scoped;
+    typeof scopedWithEffect.effect == "function" ? scopedWithEffect.effect(() => cleanup, "at-terminal: ssh backend") : typeof ctx.effect == "function" && ctx.effect(() => cleanup, "at-terminal: ssh backend");
   });
 }
 export {
   apply,
   assertServerAllowsAgentTerminal,
+  createAgentPtyTextDecoder,
   createSshTerminalBackend,
   inject,
   name,

@@ -9,6 +9,7 @@ import { homedir } from 'node:os';
 import { join as joinLocalPath } from 'node:path';
 import type { Client, ClientChannel, FileEntryWithStats, SFTPWrapper, Stats } from 'ssh2';
 import type { ServerConfig } from '../config/schema';
+import type { SshClientLease } from '../ssh/SshConnectionHub';
 import { attachKeyboardInteractive } from '../ssh/KeyboardInteractive';
 import { buildSshConnectionHandle, type HostKeyVerifier, type SshConnectionHandle } from '../ssh/SshConnectionConfig';
 import { getSsh2 } from '../ssh/ssh2Loader';
@@ -22,14 +23,21 @@ const SFTP_WRITE_STEP_TIMEOUT_MS = 55_000;
 const REMOTE_TEMP_CLEANUP_TIMEOUT_MS = 2_000;
 /** How many files a recursive directory transfer keeps in flight. */
 export const DIRECTORY_TRANSFER_CONCURRENCY = 4;
+/**
+ * How many symlink targets `listDirectory()` may `stat` at once. A stat is a tiny metadata
+ * round trip with no local file I/O, so it can fan out far wider than a file transfer;
+ * reusing {@link DIRECTORY_TRANSFER_CONCURRENCY} there serialized whole directories behind
+ * four RTTs. Kept separate so tuning one never silently changes the other.
+ */
+export const SYMLINK_STAT_CONCURRENCY = 32;
 /** Chunk size for streamed reads/writes over the SFTP channel. */
 export const SFTP_CHUNK_BYTES = 32_768;
 /**
  * How many 32KiB read/write requests stay in flight per file. Sequential request/response
  * spends a full round trip per chunk; a sliding window this deep hides most of the latency
- * on high-RTT links without flooding the channel.
+ * on high-RTT links without flooding the channel. 16 chunks is a 512KiB window.
  */
-export const SFTP_PIPELINE_DEPTH = 8;
+export const SFTP_PIPELINE_DEPTH = 16;
 
 export interface SftpUploadOptions {
   /**
@@ -46,12 +54,27 @@ export interface SftpSessionOptions {
    * may write anywhere", and it does so without a second prompt.
    */
   allowSudoFallback: boolean;
+  /**
+   * A reference on a background connection owned by `SshConnectionHub`.
+   *
+   * With a lease the session is a **tenant**, not an owner: `connect()` only opens the SFTP
+   * subsystem channel on the already-authenticated client (no TCP, KEX, auth or host-key
+   * check is repeated), and `dispose()` closes that channel and returns the lease without
+   * ending the shared `Client`. The interactive panel never passes a lease — it keeps its
+   * own dedicated connection so closing a terminal tab cannot affect an agent command.
+   */
+  lease?: SshClientLease;
 }
 
 export class SftpSession {
   private client: Client | undefined;
   private sftp: SFTPWrapper | undefined;
   private connectionHandle: SshConnectionHandle | undefined;
+  /** Set only in shared mode; released by `dispose()` without ending the client. */
+  private sharedLease: SshClientLease | undefined;
+  /** Once true, the lease has been returned and must not be released a second time. */
+  private sharedLeaseReleased = false;
+  private disposed = false;
 
   constructor(
     private readonly server: ServerConfig,
@@ -61,35 +84,113 @@ export class SftpSession {
   ) {}
 
   async connect(): Promise<void> {
-    const client = new (await getSsh2()).Client();
+    if (this.disposed) {
+      throw new Error('SFTP session has been disposed.');
+    }
+    if (this.options.lease) {
+      await this.connectShared(this.options.lease);
+      return;
+    }
+
+    const ssh2 = await getSsh2();
+    if (this.disposed) {
+      throw new Error('SFTP session was disposed before connecting.');
+    }
+    const client = new ssh2.Client();
     // Permanent error listener so ssh2's post-reject "Connection lost before handshake"
     // or post-connect socket errors never escape as uncaught EventEmitter exceptions.
     client.on('error', () => undefined);
     this.client = client;
     const handle = await buildSshConnectionHandle(this.server, this.passwords, this.hostKeyVerifier);
+    if (this.disposed) {
+      client.end();
+      handle.dispose();
+      this.client = undefined;
+      throw new Error('SFTP session was disposed before connecting.');
+    }
     this.connectionHandle = handle;
 
     try {
       await new Promise<void>((resolve, reject) => {
-        client.once('ready', resolve);
-        client.once('error', reject);
-        attachKeyboardInteractive(client, undefined, reject);
+        let settled = false;
+        const detach = (event: string, listener: (...args: unknown[]) => void): void => {
+          const target = client as unknown as {
+            off?: (ev: string, fn: (...args: unknown[]) => void) => void;
+            removeListener?: (ev: string, fn: (...args: unknown[]) => void) => void;
+          };
+          if (typeof target.off === 'function') target.off(event, listener);
+          else if (typeof target.removeListener === 'function') target.removeListener(event, listener);
+        };
+        const cleanup = (): void => {
+          detach('ready', ready);
+          detach('error', fail);
+          detach('close', onClose);
+          detach('end', onClose);
+        };
+        const ready = (): void => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+        const fail = (error: unknown): void => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(error instanceof Error ? error : new Error(String(error)));
+        };
+        const onClose = (): void => fail(new Error('SFTP connection closed before becoming ready.'));
+        client.once('ready', ready);
+        client.once('error', fail);
+        client.once('close', onClose);
+        client.once('end', onClose);
+        attachKeyboardInteractive(client, undefined, fail);
         client.connect(handle.config);
       });
 
-      this.sftp = await new Promise<SFTPWrapper>((resolve, reject) => {
-        client.sftp((error, sftp) => {
-          if (error) {
-            reject(error);
-            return;
-          }
-          resolve(sftp);
-        });
-      });
+      if (this.disposed) {
+        throw new Error('SFTP session was disposed before opening channel.');
+      }
+      const sftp = await openSftpChannel(client);
+      if (this.disposed) {
+        destroySftpChannel(sftp);
+        throw new Error('SFTP session was disposed while opening channel.');
+      }
+      this.sftp = sftp;
     } catch (error) {
       client.end();
       handle.dispose();
-      this.connectionHandle = undefined;
+      if (this.client === client) this.client = undefined;
+      if (this.connectionHandle === handle) this.connectionHandle = undefined;
+      throw error;
+    }
+  }
+
+  /**
+   * Opens only the SFTP subsystem channel on a shared, already-authenticated client.
+   *
+   * A failure here returns the lease: the hub connection is still healthy, it simply could
+   * not host this subsystem. Ending the shared client would kill every other tenant
+   * (including a running agent command), which is exactly what the hub exists to avoid.
+   */
+  private async connectShared(lease: SshClientLease): Promise<void> {
+    this.sharedLease = lease;
+    this.client = lease.client;
+    try {
+      const sftp = await openSftpChannel(lease.client);
+      if (this.disposed) {
+        destroySftpChannel(sftp);
+        throw new Error('SFTP session was disposed while opening shared channel.');
+      }
+      this.sftp = sftp;
+    } catch (error) {
+      this.sharedLease = undefined;
+      this.client = undefined;
+      this.sftp = undefined;
+      if (!this.sharedLeaseReleased) {
+        this.sharedLeaseReleased = true;
+        lease.release();
+      }
       throw error;
     }
   }
@@ -117,7 +218,7 @@ export class SftpSession {
     // expandable. stat() follows links server-side; a dangling link keeps targetType
     // undefined and is treated as a plain file.
     const symlinks = entries.filter((entry) => entry.type === 'symlink');
-    await runWithConcurrency(symlinks, DIRECTORY_TRANSFER_CONCURRENCY, async (entry) => {
+    await runWithConcurrency(symlinks, SYMLINK_STAT_CONCURRENCY, async (entry) => {
       const stats = await this.statOrUndefined(entry.path);
       if (stats) {
         entry.targetType = isDirectoryStats(stats) ? 'directory' : 'file';
@@ -491,7 +592,12 @@ export class SftpSession {
    * {@link SFTP_PIPELINE_DEPTH} in-flight 32KiB reads so throughput is no longer bounded by
    * one round trip per chunk.
    */
-  async readFile(path: string, maxBytes: number, offset = 0): Promise<Buffer> {
+  async readFile(
+    path: string,
+    maxBytes: number,
+    offset = 0,
+    onProgress?: (transferredBytes: number, totalBytes: number) => void
+  ): Promise<Buffer> {
     const sftp = this.requireSftp();
     const handle = await new Promise<Buffer>((resolve, reject) => {
       sftp.open(path, 'r', (error, fileHandle) => (error ? reject(error) : resolve(fileHandle)));
@@ -501,9 +607,11 @@ export class SftpSession {
       const start = offset >= 0 ? offset : Math.max(0, size + offset);
       const end = Math.min(size, start + Math.max(0, maxBytes));
       if (end <= start) {
+        onProgress?.(0, 0);
         return Buffer.alloc(0);
       }
-      const result = Buffer.alloc(end - start);
+      const totalBytes = end - start;
+      const result = Buffer.alloc(totalBytes);
       const chunks: Array<{ position: number; length: number }> = [];
       for (let position = start; position < end; position += SFTP_CHUNK_BYTES) {
         chunks.push({ position, length: Math.min(SFTP_CHUNK_BYTES, end - position) });
@@ -511,6 +619,7 @@ export class SftpSession {
       // The file can shrink between fstat and the reads; the shortest read marks where the
       // remaining bytes stop being trustworthy.
       let shortReadEnd = end;
+      let transferred = 0;
       await runWithConcurrency(chunks, SFTP_PIPELINE_DEPTH, async (chunk) => {
         let filled = 0;
         while (filled < chunk.length) {
@@ -529,6 +638,8 @@ export class SftpSession {
             return;
           }
           filled += bytesRead;
+          transferred += bytesRead;
+          onProgress?.(Math.min(transferred, totalBytes), totalBytes);
         }
       });
       return shortReadEnd >= end ? result : result.subarray(0, Math.max(0, shortReadEnd - start));
@@ -537,10 +648,14 @@ export class SftpSession {
     }
   }
 
-  async writeFile(path: string, content: Buffer): Promise<void> {
+  async writeFile(
+    path: string,
+    content: Buffer,
+    onProgress?: (transferredBytes: number, totalBytes: number) => void
+  ): Promise<void> {
     const sftp = this.requireSftp();
     try {
-      await writeBuffer(sftp, path, content);
+      await writeBuffer(sftp, path, content, onProgress);
     } catch (error) {
       if (!isPermissionDeniedError(error)) {
         throw error;
@@ -550,7 +665,7 @@ export class SftpSession {
       }
       const tempPath = `/tmp/at-terminal-write-${randomUUID()}-${safePreviewName(path)}`;
       try {
-        await writeBuffer(sftp, tempPath, content);
+        await writeBuffer(sftp, tempPath, content, onProgress);
         await this.execSudoOverwrite(tempPath, path);
       } catch (sudoError) {
         await tryRemoveRemoteTempFile(sftp, tempPath);
@@ -562,7 +677,31 @@ export class SftpSession {
   }
 
   dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    const sftp = this.sftp;
     this.sftp = undefined;
+
+    // Shared mode: close only this tenant's SFTP channel, then give the reference back.
+    // `destroy()` rather than a graceful `end()` is deliberate: the upload deadline path
+    // uses this as its only way to abort a `fastPut` that ssh2 offers no cancel for, and a
+    // graceful close would let the queued writes drain first. Destroying the channel makes
+    // its pending callbacks fail while the shared client (and any exec channel on it)
+    // survives untouched.
+    const sharedLease = this.sharedLease ?? this.options.lease;
+    if (sharedLease) {
+      this.sharedLease = undefined;
+      this.client = undefined;
+      destroySftpChannel(sftp);
+      if (!this.sharedLeaseReleased) {
+        this.sharedLeaseReleased = true;
+        sharedLease.release();
+      }
+      return;
+    }
+
     this.client?.end();
     this.connectionHandle?.dispose();
     this.client = undefined;
@@ -581,6 +720,45 @@ export class SftpSession {
       throw new Error('SSH connection is not available.');
     }
     return this.client;
+  }
+}
+
+function openSftpChannel(client: Client): Promise<SFTPWrapper> {
+  return new Promise<SFTPWrapper>((resolve, reject) => {
+    client.sftp((error, sftp) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve(sftp);
+    });
+  });
+}
+
+/**
+ * Force-close an SFTP subsystem channel without touching its parent SSH client.
+ *
+ * `SFTPWrapper` is a duplex stream; `destroy()` tears the channel down immediately (all
+ * outstanding requests fail), which is what the upload timeout escape hatch needs. `end()`
+ * is the fallback for test doubles that only model the stream's graceful half.
+ */
+function destroySftpChannel(sftp: SFTPWrapper | undefined): void {
+  if (!sftp) {
+    return;
+  }
+  const candidate = sftp as unknown as { destroy?: () => void; end?: () => void };
+  try {
+    if (typeof candidate.destroy === 'function') {
+      candidate.destroy();
+    } else {
+      candidate.end?.();
+    }
+  } catch {
+    try {
+      candidate.end?.();
+    } catch {
+      // The channel is already gone; releasing the lease below is what matters.
+    }
   }
 }
 
@@ -659,7 +837,12 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: s
   }
 }
 
-async function writeBuffer(sftp: SFTPWrapper, path: string, content: Buffer): Promise<void> {
+async function writeBuffer(
+  sftp: SFTPWrapper,
+  path: string,
+  content: Buffer,
+  onProgress?: (transferredBytes: number, totalBytes: number) => void
+): Promise<void> {
   const handle = await withTimeout(
     new Promise<Buffer>((resolve, reject) => {
       sftp.open(path, 'w', (error, fileHandle) => (error ? reject(error) : resolve(fileHandle)));
@@ -669,10 +852,15 @@ async function writeBuffer(sftp: SFTPWrapper, path: string, content: Buffer): Pr
   );
   let failed = false;
   try {
-    const chunks: Array<{ position: number; length: number }> = [];
-    for (let position = 0; position < content.byteLength; position += SFTP_CHUNK_BYTES) {
-      chunks.push({ position, length: Math.min(SFTP_CHUNK_BYTES, content.byteLength - position) });
+    const totalBytes = content.byteLength;
+    if (totalBytes === 0) {
+      onProgress?.(0, 0);
     }
+    const chunks: Array<{ position: number; length: number }> = [];
+    for (let position = 0; position < totalBytes; position += SFTP_CHUNK_BYTES) {
+      chunks.push({ position, length: Math.min(SFTP_CHUNK_BYTES, totalBytes - position) });
+    }
+    let transferred = 0;
     // Chunks land at fixed, non-overlapping offsets, so completing them out of order through
     // the sliding window is safe.
     await runWithConcurrency(chunks, SFTP_PIPELINE_DEPTH, async (chunk) => {
@@ -685,6 +873,8 @@ async function writeBuffer(sftp: SFTPWrapper, path: string, content: Buffer): Pr
         SFTP_WRITE_STEP_TIMEOUT_MS,
         `SFTP write timed out after ${SFTP_WRITE_STEP_TIMEOUT_MS}ms while writing ${path} at offset ${chunk.position}.`
       );
+      transferred += chunk.length;
+      onProgress?.(Math.min(transferred, totalBytes), totalBytes);
     });
   } catch (error) {
     failed = true;

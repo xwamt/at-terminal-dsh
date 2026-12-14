@@ -13904,17 +13904,29 @@ function assetPrivateKeyDirectory(storageDir) {
 }
 
 // src/config/ConfigManager.ts
-var SERVERS_KEY = "sshManager.servers", PASSWORD_PREFIX = "sshManager.password.", PASSPHRASE_PREFIX = "sshManager.passphrase.", ConfigManager = class {
+var SERVERS_KEY = "sshManager.servers", PASSWORD_PREFIX = "sshManager.password.", PASSPHRASE_PREFIX = "sshManager.passphrase.", EMPTY_SERVERS = Object.freeze([]), ConfigManager = class {
   constructor(globalState, secrets) {
     this.globalState = globalState;
     this.secrets = secrets;
   }
+  /**
+   * Reference-identity cache. `globalState.get(SERVERS_KEY)` returns the same array object
+   * until a write replaces it (the DSH state store JSON-round-trips on `put`), so comparing
+   * the array reference is enough to know the parsed list is still current. This removes a
+   * zod parse of every record and two `JSON.stringify()` calls from every `listServers()`
+   * hit — `getServer()` and jump-host resolution call it several times per command.
+   */
+  cachedRaw;
+  cachedRawLength;
+  cachedServers;
+  cachedById;
   async listServers() {
-    let raw = this.globalState.get(SERVERS_KEY, []), servers = parseServerConfigList(raw);
-    return Array.isArray(raw) && servers.length === raw.length && JSON.stringify(servers) !== JSON.stringify(raw) && await this.globalState.update(SERVERS_KEY, servers), servers;
+    let raw = this.readRawServers(), { servers } = await this.resolveServers(raw);
+    return [...servers];
   }
   async getServer(id) {
-    return (await this.listServers()).find((server) => server.id === id);
+    let raw = this.readRawServers(), { byId } = await this.resolveServers(raw);
+    return byId.get(id);
   }
   async findJumpHostReferences(id) {
     return (await this.listServers()).filter((server) => server.jumpHostId === id);
@@ -13923,14 +13935,39 @@ var SERVERS_KEY = "sshManager.servers", PASSWORD_PREFIX = "sshManager.password."
     let parsed = parseServerConfig(server), next = [...(await this.listServers()).filter((entry) => entry.id !== parsed.id), parsed].sort(
       (a2, b4) => a2.label.localeCompare(b4.label)
     );
-    await this.globalState.update(SERVERS_KEY, next), password !== void 0 && await this.secrets.store(this.passwordKey(parsed.id), password), passphrase !== void 0 && await this.secrets.store(this.passphraseKey(parsed.id), passphrase);
+    await this.globalState.update(SERVERS_KEY, next), this.invalidateCache(), password !== void 0 && await this.secrets.store(this.passwordKey(parsed.id), password), passphrase !== void 0 && await this.secrets.store(this.passphraseKey(parsed.id), passphrase);
   }
   async deleteServer(id) {
     let servers = await this.listServers();
     await this.globalState.update(
       SERVERS_KEY,
       servers.filter((server) => server.id !== id)
-    ), await this.secrets.delete(this.passwordKey(id)), await this.secrets.delete(this.passphraseKey(id));
+    ), this.invalidateCache(), await this.secrets.delete(this.passwordKey(id)), await this.secrets.delete(this.passphraseKey(id));
+  }
+  readRawServers() {
+    return this.globalState.get(SERVERS_KEY, EMPTY_SERVERS);
+  }
+  /**
+   * Recompute the parsed list and index only when the stored raw reference changed. Also
+   * guards the test/double case where `get()` keeps returning the same array and a caller
+   * pushes into it in place: a length change still forces a re-read.
+   */
+  async resolveServers(raw) {
+    let cached3 = this.matchingCache(raw);
+    if (cached3 !== void 0) return cached3;
+    let servers = parseServerConfigList(raw);
+    return Array.isArray(raw) && servers.length === raw.length && JSON.stringify(servers) !== JSON.stringify(raw) ? (await this.globalState.update(SERVERS_KEY, servers), this.storeCache(servers, servers)) : this.storeCache(raw, servers);
+  }
+  matchingCache(raw) {
+    if (!(this.cachedServers === void 0 || this.cachedById === void 0 || raw !== this.cachedRaw) && !(Array.isArray(raw) && this.cachedRawLength !== void 0 && raw.length !== this.cachedRawLength))
+      return { servers: this.cachedServers, byId: this.cachedById };
+  }
+  storeCache(raw, servers) {
+    let cached3 = servers.map((server) => Object.freeze(server)), byId = new Map(cached3.map((server) => [server.id, server]));
+    return this.cachedRaw = raw, this.cachedRawLength = Array.isArray(raw) ? raw.length : void 0, this.cachedServers = cached3, this.cachedById = byId, { servers: cached3, byId };
+  }
+  invalidateCache() {
+    this.cachedRaw = void 0, this.cachedRawLength = void 0, this.cachedServers = void 0, this.cachedById = void 0;
   }
   async getPassword(id) {
     return this.secrets.get(this.passwordKey(id));
@@ -14695,9 +14732,9 @@ var SftpManager = class {
       serverId
     );
   }
-  async readFile(remotePath, maxBytes, serverId, offset = 0) {
-    let connection = this.requireConnection(serverId);
-    return await (await this.ensureSession(connection)).readFile(remotePath, maxBytes, offset);
+  async readFile(remotePath, maxBytes, serverId, offset = 0, onProgress) {
+    let connection = this.requireConnection(serverId), session = await this.ensureSession(connection);
+    return onProgress ? await session.readFile(remotePath, maxBytes, offset, onProgress) : await session.readFile(remotePath, maxBytes, offset);
   }
   /**
    * Replace one remote file's **contents**.
@@ -14712,11 +14749,11 @@ var SftpManager = class {
    * Invalidated like every other mutator, so the next read of the parent directory reaches
    * the server instead of the 20-second TTL cache.
    */
-  async writeFile(path, content, serverId) {
+  async writeFile(path, content, serverId, onProgress) {
     try {
       await this.runConnected(
         t("Write {path}", { path }),
-        async (session) => session.writeFile(path, content),
+        async (session) => onProgress ? session.writeFile(path, content, onProgress) : session.writeFile(path, content),
         serverId,
         QUIET
       );
@@ -14891,7 +14928,17 @@ import { readFile as readFile2 } from "node:fs/promises";
 // src/ssh/ssh2Loader.ts
 var cached;
 function getSsh2() {
-  return cached ??= import("ssh2"), cached;
+  if (cached === void 0) {
+    let pending = import("ssh2").catch((error) => {
+      throw cached === pending && (cached = void 0), error;
+    });
+    cached = pending;
+  }
+  return cached;
+}
+function warmSsh2() {
+  return getSsh2().then(() => {
+  });
 }
 process.env.VITEST && getSsh2();
 
@@ -14913,7 +14960,7 @@ function resolveAgentSocket(platform2 = process.platform, env = process.env) {
     "Missing SSH agent socket. Set the SSH_AUTH_SOCK environment variable or start an SSH agent."
   );
 }
-async function buildSshConnectConfig(server, passwordProvider, hostKeyVerifier) {
+async function buildSshConnectConfig(server, passwordProvider, hostKeyVerifier, overrides = {}) {
   let base = {
     host: server.host,
     port: server.port,
@@ -14924,7 +14971,14 @@ async function buildSshConnectConfig(server, passwordProvider, hostKeyVerifier) 
     // attachKeyboardInteractive so an unanswerable request fails fast instead of hanging.
     tryKeyboard: !0,
     hostHash: "sha256",
-    hostVerifier: createHostVerifier(server, requireHostKeyVerifier(hostKeyVerifier))
+    hostVerifier: createHostVerifier(server, requireHostKeyVerifier(hostKeyVerifier)),
+    // Cipher selection is left to ssh2's runtime-filtered DEFAULT_CIPHER (which already
+    // prefers AES-GCM and skips algorithms absent from the host crypto library, such as
+    // raw chacha20 under Electron/BoringSSL, avoiding `Unsupported algorithm` failures).
+    // Spread conditionally: `undefined` in a spread would overwrite ssh2's default with a
+    // missing value, so "not supplied" must mean "leave the key out entirely".
+    ...overrides.readyTimeout === void 0 ? {} : { readyTimeout: overrides.readyTimeout },
+    ...overrides.keepaliveCountMax === void 0 ? {} : { keepaliveCountMax: overrides.keepaliveCountMax }
   };
   if (server.authType === "password") {
     let password = await passwordProvider.getPassword(server.id);
@@ -14953,7 +15007,8 @@ async function buildSshConnectionHandle(server, provider, hostKeyVerifier, optio
 async function buildSshConnectionHandleRecursive(server, provider, hostKeyVerifier, options, chain) {
   if (requireHostKeyVerifier(hostKeyVerifier), !server.jumpHostId)
     return {
-      config: await buildSshConnectConfig(server, provider, hostKeyVerifier),
+      config: await buildSshConnectConfig(server, provider, hostKeyVerifier, options),
+      chainIds: [],
       dispose: () => {
       }
     };
@@ -14968,6 +15023,41 @@ async function buildSshConnectionHandleRecursive(server, provider, hostKeyVerifi
     throw new Error(
       `Jump host chain exceeds ${MAX_JUMP_DEPTH} hops: ${[...chain, jumpHost.id].join(" -> ")}`
     );
+  let jumpHostPool = options.jumpHostPool ?? provider.jumpHostPool;
+  if (jumpHostPool) {
+    let lease;
+    try {
+      lease = await jumpHostPool.openTunnel(jumpHost, server.host, server.port, {
+        // Carry only this hop's id; `openTunnel` adds `upstreamHandle.chainIds` (outer
+        // bastions) without pulling downstream targets into an outer bastion's set.
+        chainIds: [jumpHost.id],
+        ...options.keyboardInteractivePrompt === void 0 ? {} : { keyboardInteractivePrompt: options.keyboardInteractivePrompt },
+        createUpstreamHandle: () => buildSshConnectionHandleRecursive(
+          jumpHost,
+          provider,
+          hostKeyVerifier,
+          options,
+          [...chain, jumpHost.id]
+        )
+      });
+      let held = lease;
+      return {
+        config: {
+          ...await buildSshConnectConfig(server, provider, hostKeyVerifier, options),
+          sock: held.channel
+        },
+        // Include the shared jump client's own upstream dependencies. On a cache hit the
+        // recursive builder is not called, so without this a two-hop target would name only
+        // its immediate bastion and a later edit of the outer one would not evict it.
+        chainIds: [.../* @__PURE__ */ new Set([jumpHost.id, ...held.chainIds ?? []])],
+        // Only this channel is ours: the shared jump client (and any upstream tunnel it
+        // rides on) stays alive for the next target until its own refcount reaches zero.
+        dispose: () => held.release()
+      };
+    } catch (error) {
+      throw lease?.release(), error;
+    }
+  }
   let upstreamHandle = await buildSshConnectionHandleRecursive(
     jumpHost,
     provider,
@@ -14992,9 +15082,10 @@ async function buildSshConnectionHandleRecursive(server, provider, hostKeyVerifi
     });
     return {
       config: {
-        ...await buildSshConnectConfig(server, provider, hostKeyVerifier),
+        ...await buildSshConnectConfig(server, provider, hostKeyVerifier, options),
         sock
       },
+      chainIds: [.../* @__PURE__ */ new Set([jumpHost.id, ...upstreamHandle.chainIds ?? []])],
       dispose: () => {
         jumpClient.end(), upstreamHandle.dispose();
       }
@@ -15032,7 +15123,7 @@ async function runWithConcurrency(items, limit, task) {
 }
 
 // src/sftp/SftpSession.ts
-var SFTP_WRITE_STEP_TIMEOUT_MS = 55e3, REMOTE_TEMP_CLEANUP_TIMEOUT_MS = 2e3, DIRECTORY_TRANSFER_CONCURRENCY = 4, SFTP_CHUNK_BYTES = 32768, SFTP_PIPELINE_DEPTH = 8, SftpSession = class {
+var SFTP_WRITE_STEP_TIMEOUT_MS = 55e3, REMOTE_TEMP_CLEANUP_TIMEOUT_MS = 2e3, DIRECTORY_TRANSFER_CONCURRENCY = 4, SYMLINK_STAT_CONCURRENCY = 32, SFTP_CHUNK_BYTES = 32768, SFTP_PIPELINE_DEPTH = 16, SftpSession = class {
   constructor(server, passwords, hostKeyVerifier, options) {
     this.server = server;
     this.passwords = passwords;
@@ -15042,26 +15133,67 @@ var SFTP_WRITE_STEP_TIMEOUT_MS = 55e3, REMOTE_TEMP_CLEANUP_TIMEOUT_MS = 2e3, DIR
   client;
   sftp;
   connectionHandle;
+  /** Set only in shared mode; released by `dispose()` without ending the client. */
+  sharedLease;
+  /** Once true, the lease has been returned and must not be released a second time. */
+  sharedLeaseReleased = !1;
+  disposed = !1;
   async connect() {
-    let client = new (await getSsh2()).Client();
+    if (this.disposed)
+      throw new Error("SFTP session has been disposed.");
+    if (this.options.lease) {
+      await this.connectShared(this.options.lease);
+      return;
+    }
+    let ssh2 = await getSsh2();
+    if (this.disposed)
+      throw new Error("SFTP session was disposed before connecting.");
+    let client = new ssh2.Client();
     client.on("error", () => {
     }), this.client = client;
     let handle2 = await buildSshConnectionHandle(this.server, this.passwords, this.hostKeyVerifier);
+    if (this.disposed)
+      throw client.end(), handle2.dispose(), this.client = void 0, new Error("SFTP session was disposed before connecting.");
     this.connectionHandle = handle2;
     try {
-      await new Promise((resolve, reject) => {
-        client.once("ready", resolve), client.once("error", reject), attachKeyboardInteractive(client, void 0, reject), client.connect(handle2.config);
-      }), this.sftp = await new Promise((resolve, reject) => {
-        client.sftp((error, sftp) => {
-          if (error) {
-            reject(error);
-            return;
-          }
-          resolve(sftp);
-        });
-      });
+      if (await new Promise((resolve, reject) => {
+        let settled = !1, detach = (event, listener) => {
+          let target2 = client;
+          typeof target2.off == "function" ? target2.off(event, listener) : typeof target2.removeListener == "function" && target2.removeListener(event, listener);
+        }, cleanup = () => {
+          detach("ready", ready), detach("error", fail), detach("close", onClose), detach("end", onClose);
+        }, ready = () => {
+          settled || (settled = !0, cleanup(), resolve());
+        }, fail = (error) => {
+          settled || (settled = !0, cleanup(), reject(error instanceof Error ? error : new Error(String(error))));
+        }, onClose = () => fail(new Error("SFTP connection closed before becoming ready."));
+        client.once("ready", ready), client.once("error", fail), client.once("close", onClose), client.once("end", onClose), attachKeyboardInteractive(client, void 0, fail), client.connect(handle2.config);
+      }), this.disposed)
+        throw new Error("SFTP session was disposed before opening channel.");
+      let sftp = await openSftpChannel(client);
+      if (this.disposed)
+        throw destroySftpChannel(sftp), new Error("SFTP session was disposed while opening channel.");
+      this.sftp = sftp;
     } catch (error) {
-      throw client.end(), handle2.dispose(), this.connectionHandle = void 0, error;
+      throw client.end(), handle2.dispose(), this.client === client && (this.client = void 0), this.connectionHandle === handle2 && (this.connectionHandle = void 0), error;
+    }
+  }
+  /**
+   * Opens only the SFTP subsystem channel on a shared, already-authenticated client.
+   *
+   * A failure here returns the lease: the hub connection is still healthy, it simply could
+   * not host this subsystem. Ending the shared client would kill every other tenant
+   * (including a running agent command), which is exactly what the hub exists to avoid.
+   */
+  async connectShared(lease) {
+    this.sharedLease = lease, this.client = lease.client;
+    try {
+      let sftp = await openSftpChannel(lease.client);
+      if (this.disposed)
+        throw destroySftpChannel(sftp), new Error("SFTP session was disposed while opening shared channel.");
+      this.sftp = sftp;
+    } catch (error) {
+      throw this.sharedLease = void 0, this.client = void 0, this.sftp = void 0, this.sharedLeaseReleased || (this.sharedLeaseReleased = !0, lease.release()), error;
     }
   }
   isConnected() {
@@ -15081,7 +15213,7 @@ var SFTP_WRITE_STEP_TIMEOUT_MS = 55e3, REMOTE_TEMP_CLEANUP_TIMEOUT_MS = 2e3, DIR
   }
   async listDirectory(path) {
     let entries = await this.readEntries(path), symlinks = entries.filter((entry) => entry.type === "symlink");
-    return await runWithConcurrency(symlinks, DIRECTORY_TRANSFER_CONCURRENCY, async (entry) => {
+    return await runWithConcurrency(symlinks, SYMLINK_STAT_CONCURRENCY, async (entry) => {
       let stats = await this.statOrUndefined(entry.path);
       stats && (entry.targetType = isDirectoryStats(stats) ? "directory" : "file", entry.size = stats.size, entry.modifiedAt = stats.mtime);
     }), entries;
@@ -15355,18 +15487,18 @@ var SFTP_WRITE_STEP_TIMEOUT_MS = 55e3, REMOTE_TEMP_CLEANUP_TIMEOUT_MS = 2e3, DIR
    * {@link SFTP_PIPELINE_DEPTH} in-flight 32KiB reads so throughput is no longer bounded by
    * one round trip per chunk.
    */
-  async readFile(path, maxBytes, offset = 0) {
+  async readFile(path, maxBytes, offset = 0, onProgress) {
     let sftp = this.requireSftp(), handle2 = await new Promise((resolve, reject) => {
       sftp.open(path, "r", (error, fileHandle) => error ? reject(error) : resolve(fileHandle));
     });
     try {
       let size = await fstatSize(sftp, handle2), start2 = offset >= 0 ? offset : Math.max(0, size + offset), end = Math.min(size, start2 + Math.max(0, maxBytes));
       if (end <= start2)
-        return Buffer.alloc(0);
-      let result = Buffer.alloc(end - start2), chunks = [];
+        return onProgress?.(0, 0), Buffer.alloc(0);
+      let totalBytes = end - start2, result = Buffer.alloc(totalBytes), chunks = [];
       for (let position = start2; position < end; position += SFTP_CHUNK_BYTES)
         chunks.push({ position, length: Math.min(SFTP_CHUNK_BYTES, end - position) });
-      let shortReadEnd = end;
+      let shortReadEnd = end, transferred = 0;
       return await runWithConcurrency(chunks, SFTP_PIPELINE_DEPTH, async (chunk) => {
         let filled = 0;
         for (; filled < chunk.length; ) {
@@ -15384,7 +15516,7 @@ var SFTP_WRITE_STEP_TIMEOUT_MS = 55e3, REMOTE_TEMP_CLEANUP_TIMEOUT_MS = 2e3, DIR
             shortReadEnd = Math.min(shortReadEnd, chunk.position + filled);
             return;
           }
-          filled += bytesRead;
+          filled += bytesRead, transferred += bytesRead, onProgress?.(Math.min(transferred, totalBytes), totalBytes);
         }
       }), shortReadEnd >= end ? result : result.subarray(0, Math.max(0, shortReadEnd - start2));
     } finally {
@@ -15392,10 +15524,10 @@ var SFTP_WRITE_STEP_TIMEOUT_MS = 55e3, REMOTE_TEMP_CLEANUP_TIMEOUT_MS = 2e3, DIR
       });
     }
   }
-  async writeFile(path, content) {
+  async writeFile(path, content, onProgress) {
     let sftp = this.requireSftp();
     try {
-      await writeBuffer(sftp, path, content);
+      await writeBuffer(sftp, path, content, onProgress);
     } catch (error) {
       if (!isPermissionDeniedError(error))
         throw error;
@@ -15403,7 +15535,7 @@ var SFTP_WRITE_STEP_TIMEOUT_MS = 55e3, REMOTE_TEMP_CLEANUP_TIMEOUT_MS = 2e3, DIR
         throw new Error(escalationDisabledMessage("write", path, error));
       let tempPath = `/tmp/at-terminal-write-${randomUUID()}-${safePreviewName(path)}`;
       try {
-        await writeBuffer(sftp, tempPath, content), await this.execSudoOverwrite(tempPath, path);
+        await writeBuffer(sftp, tempPath, content, onProgress), await this.execSudoOverwrite(tempPath, path);
       } catch (sudoError) {
         throw await tryRemoveRemoteTempFile(sftp, tempPath), new Error(
           `SFTP write to ${path} failed with permission denied, and sudo fallback failed: ${errorMessage(sudoError)}. Original error: ${errorMessage(error)}`
@@ -15412,7 +15544,17 @@ var SFTP_WRITE_STEP_TIMEOUT_MS = 55e3, REMOTE_TEMP_CLEANUP_TIMEOUT_MS = 2e3, DIR
     }
   }
   dispose() {
-    this.sftp = void 0, this.client?.end(), this.connectionHandle?.dispose(), this.client = void 0, this.connectionHandle = void 0;
+    if (this.disposed)
+      return;
+    this.disposed = !0;
+    let sftp = this.sftp;
+    this.sftp = void 0;
+    let sharedLease = this.sharedLease ?? this.options.lease;
+    if (sharedLease) {
+      this.sharedLease = void 0, this.client = void 0, destroySftpChannel(sftp), this.sharedLeaseReleased || (this.sharedLeaseReleased = !0, sharedLease.release());
+      return;
+    }
+    this.client?.end(), this.connectionHandle?.dispose(), this.client = void 0, this.connectionHandle = void 0;
   }
   requireSftp() {
     if (!this.sftp)
@@ -15425,6 +15567,30 @@ var SFTP_WRITE_STEP_TIMEOUT_MS = 55e3, REMOTE_TEMP_CLEANUP_TIMEOUT_MS = 2e3, DIR
     return this.client;
   }
 };
+function openSftpChannel(client) {
+  return new Promise((resolve, reject) => {
+    client.sftp((error, sftp) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve(sftp);
+    });
+  });
+}
+function destroySftpChannel(sftp) {
+  if (!sftp)
+    return;
+  let candidate = sftp;
+  try {
+    typeof candidate.destroy == "function" ? candidate.destroy() : candidate.end?.();
+  } catch {
+    try {
+      candidate.end?.();
+    } catch {
+    }
+  }
+}
 function collectExecResult(stream, resolve, reject) {
   let stderrChunks = [];
   stream.stderr.on("data", (data) => stderrChunks.push(data)), stream.once("error", reject), stream.once("close", (code) => {
@@ -15480,7 +15646,7 @@ async function withTimeout(promise, timeoutMs, message) {
     timer && clearTimeout(timer);
   }
 }
-async function writeBuffer(sftp, path, content) {
+async function writeBuffer(sftp, path, content, onProgress) {
   let handle2 = await withTimeout(
     new Promise((resolve, reject) => {
       sftp.open(path, "w", (error, fileHandle) => error ? reject(error) : resolve(fileHandle));
@@ -15489,9 +15655,12 @@ async function writeBuffer(sftp, path, content) {
     `SFTP open timed out after ${SFTP_WRITE_STEP_TIMEOUT_MS}ms while writing ${path}.`
   ), failed = !1;
   try {
+    let totalBytes = content.byteLength;
+    totalBytes === 0 && onProgress?.(0, 0);
     let chunks = [];
-    for (let position = 0; position < content.byteLength; position += SFTP_CHUNK_BYTES)
-      chunks.push({ position, length: Math.min(SFTP_CHUNK_BYTES, content.byteLength - position) });
+    for (let position = 0; position < totalBytes; position += SFTP_CHUNK_BYTES)
+      chunks.push({ position, length: Math.min(SFTP_CHUNK_BYTES, totalBytes - position) });
+    let transferred = 0;
     await runWithConcurrency(chunks, SFTP_PIPELINE_DEPTH, async (chunk) => {
       await withTimeout(
         new Promise((resolve, reject) => {
@@ -15506,7 +15675,7 @@ async function writeBuffer(sftp, path, content) {
         }),
         SFTP_WRITE_STEP_TIMEOUT_MS,
         `SFTP write timed out after ${SFTP_WRITE_STEP_TIMEOUT_MS}ms while writing ${path} at offset ${chunk.position}.`
-      );
+      ), transferred += chunk.length, onProgress?.(Math.min(transferred, totalBytes), totalBytes);
     });
   } catch (error) {
     throw failed = !0, error;
@@ -15622,8 +15791,11 @@ function isConnectFailure(error) {
   let candidate = error ?? void 0;
   return typeof candidate?.level == "string" || typeof candidate?.code == "string";
 }
-function createDshSftpApi({ platform: platform2, createSession }) {
-  let configManager = new ConfigManager(platform2.state, platform2.secrets), hostKeyStore = new HostKeyStore(platform2.state), refusal, verifier = {
+function createDshSftpApi({ platform: platform2, createSession, jumpHostPool }) {
+  let configManager = Object.assign(
+    new ConfigManager(platform2.state, platform2.secrets),
+    jumpHostPool === void 0 ? {} : { jumpHostPool }
+  ), hostKeyStore = new HostKeyStore(platform2.state), refusal, verifier = {
     async verify(host, port, fingerprint) {
       let status = await hostKeyStore.check(host, port, fingerprint);
       return status === "trusted" ? !0 : (refusal = { code: status === "changed" ? "host-key-changed" : "host-key-unknown", fingerprint }, !1);
@@ -15639,7 +15811,16 @@ function createDshSftpApi({ platform: platform2, createSession }) {
       verifier
     ),
     reporter: platform2.transfers
-  }), tracked = /* @__PURE__ */ new Map(), followedId;
+  }), tracked = /* @__PURE__ */ new Map(), followedId, opQueue = Promise.resolve();
+  function enqueueOp(run2) {
+    let next = opQueue.then(run2, run2);
+    return opQueue = next.then(() => {
+    }, () => {
+    }), next;
+  }
+  function evictTerminal(terminalId) {
+    manager.removeTerminalContext(terminalId), followedId === terminalId && (followedId = void 0);
+  }
   function liveTerminal() {
     let newest;
     for (let entry of tracked.values())
@@ -15777,68 +15958,74 @@ function createDshSftpApi({ platform: platform2, createSession }) {
     },
     /* -------------------------------- reads -------------------------------- */
     async list(request = {}) {
-      followTerminal(request.terminalId);
-      let requested = typeof request.path == "string" && request.path !== "" ? request.path : void 0, state = manager.getState();
-      if (state.kind === "none")
-        return listing("none", null, null, []);
-      if (state.kind === "disconnected") {
-        if (requested !== void 0 && requested !== state.rootPath)
-          throw coded(
-            SFTP_ERROR_DISCONNECTED,
-            `The SSH terminal for this tree is no longer connected, so ${requested} cannot be read.`
-          );
-        return listing("disconnected", state.rootPath, state.rootPath, state.entries);
-      }
-      await ensureRoot();
-      let resolved = manager.getState();
-      if (resolved.kind !== "active")
-        return resolved.kind === "disconnected" ? listing("disconnected", resolved.rootPath, resolved.rootPath, resolved.entries) : listing("none", null, null, []);
-      let path = requested ?? resolved.rootPath, entries = await readDirectory(path);
-      return listing("active", resolved.rootPath, path, entries);
+      return await enqueueOp(async () => {
+        followTerminal(request.terminalId);
+        let requested = typeof request.path == "string" && request.path !== "" ? request.path : void 0, state = manager.getState();
+        if (state.kind === "none")
+          return listing("none", null, null, []);
+        if (state.kind === "disconnected") {
+          if (requested !== void 0 && requested !== state.rootPath)
+            throw coded(
+              SFTP_ERROR_DISCONNECTED,
+              `The SSH terminal for this tree is no longer connected, so ${requested} cannot be read.`
+            );
+          return listing("disconnected", state.rootPath, state.rootPath, state.entries);
+        }
+        await ensureRoot();
+        let resolved = manager.getState();
+        if (resolved.kind !== "active")
+          return resolved.kind === "disconnected" ? listing("disconnected", resolved.rootPath, resolved.rootPath, resolved.entries) : listing("none", null, null, []);
+        let path = requested ?? resolved.rootPath, entries = await readDirectory(path);
+        return listing("active", resolved.rootPath, path, entries);
+      });
     },
     async goUp(request = {}) {
-      followTerminal(request.terminalId), manager.getState().kind === "active" && manager.getActiveViewDescriptor()?.rootPath === void 0 && await ensureRoot();
-      let state = manager.getState(), presence = followed();
-      if (state.kind !== "active" || presence === void 0)
-        throw coded(SFTP_ERROR_NO_ACTIVE_TERMINAL, "No connected SSH terminal is active.");
-      refusal = void 0;
-      let rootPath;
-      try {
-        rootPath = await manager.changeToParentDirectory();
-      } catch (error) {
-        throw translate(error, presence.presence.server);
-      }
-      let entries = await readDirectory(rootPath);
-      return listing("active", rootPath, rootPath, entries);
+      return await enqueueOp(async () => {
+        followTerminal(request.terminalId), manager.getState().kind === "active" && manager.getActiveViewDescriptor()?.rootPath === void 0 && await ensureRoot();
+        let state = manager.getState(), presence = followed();
+        if (state.kind !== "active" || presence === void 0)
+          throw coded(SFTP_ERROR_NO_ACTIVE_TERMINAL, "No connected SSH terminal is active.");
+        refusal = void 0;
+        let rootPath;
+        try {
+          rootPath = await manager.changeToParentDirectory();
+        } catch (error) {
+          throw translate(error, presence.presence.server);
+        }
+        let entries = await readDirectory(rootPath);
+        return listing("active", rootPath, rootPath, entries);
+      });
     },
     async refresh(request = {}) {
-      return followTerminal(request.terminalId), manager.invalidateAllListings(), { refreshed: !0 };
+      return await enqueueOp(async () => (followTerminal(request.terminalId), manager.invalidateAllListings(), { refreshed: !0 }));
     },
     /* ------------------------------ transfer ops ------------------------------ */
     async readFile(request) {
       let path = requiredRemotePath(request?.path), limit = clampTextLimit(request?.maxBytes);
-      return await runTransfer(request?.terminalId, "read", path, async () => {
-        let stat2 = await manager.stat(path);
-        if (stat2.type === "directory")
-          throw coded(SFTP_ERROR_NOT_A_FILE, `${path} is a directory, not a file.`);
-        let truncated = stat2.size > limit, bytes = await manager.readFile(path, truncated ? limit : stat2.size);
-        if (looksBinary2(bytes))
-          throw coded(
-            SFTP_ERROR_BINARY_FILE,
-            `${path} is not a text file, so it cannot be shown or edited here. Download it instead, or read it from the Terminal page.`
-          );
-        return {
-          path,
-          // NUL-stripped of its `\r`s so the wire text is LF-only and the editor cannot be
-          // tricked by a `\r` it will not reproduce (see `DshSftpFileText.text`).
-          text: bytes.toString("utf8").replace(/\r\n/g, `
+      return await enqueueOp(
+        () => runTransfer(request?.terminalId, "read", path, async () => {
+          let stat2 = await manager.stat(path);
+          if (stat2.type === "directory")
+            throw coded(SFTP_ERROR_NOT_A_FILE, `${path} is a directory, not a file.`);
+          let truncated = stat2.size > limit, bytes = await manager.readFile(path, truncated ? limit : stat2.size);
+          if (looksBinary2(bytes))
+            throw coded(
+              SFTP_ERROR_BINARY_FILE,
+              `${path} is not a text file, so it cannot be shown or edited here. Download it instead, or read it from the Terminal page.`
+            );
+          return {
+            path,
+            // NUL-stripped of its `\r`s so the wire text is LF-only and the editor cannot be
+            // tricked by a `\r` it will not reproduce (see `DshSftpFileText.text`).
+            text: bytes.toString("utf8").replace(/\r\n/g, `
 `),
-          eol: detectEol2(bytes),
-          size: stat2.size,
-          modifiedAt: stat2.modifiedAt,
-          truncated
-        };
-      });
+            eol: detectEol2(bytes),
+            size: stat2.size,
+            modifiedAt: stat2.modifiedAt,
+            truncated
+          };
+        })
+      );
     },
     async writeFile(request) {
       let path = requiredRemotePath(request?.path);
@@ -15853,50 +16040,63 @@ function createDshSftpApi({ platform: platform2, createSession }) {
           `The edited text is ${content.length} bytes, over the ${SFTP_TEXT_MAX_BYTES}-byte limit for an in-panel edit.`
         );
       let expected = Number.isFinite(Number(request.expectedSize)) && Number.isFinite(Number(request.expectedModifiedAt)) ? { size: Number(request.expectedSize), modifiedAt: Number(request.expectedModifiedAt) } : void 0;
-      return await runTransfer(request?.terminalId, "write", path, async () => {
-        let current = await manager.stat(path);
-        if (current.type === "directory")
-          throw coded(SFTP_ERROR_NOT_A_FILE, `${path} is a directory, not a file.`);
-        if (request.overwrite !== !0 && expected !== void 0 && (current.size !== expected.size || current.modifiedAt !== expected.modifiedAt))
-          throw coded(
-            SFTP_ERROR_CONFLICT,
-            `${path} changed on the server since it was opened (${expected.size} bytes / ${expected.modifiedAt} then, ${current.size} bytes / ${current.modifiedAt} now). Overwrite it, or reload and redo the edit.`
-          );
-        await manager.writeFile(path, content);
-        let after = await manager.stat(path);
-        return { path, size: after.size, modifiedAt: after.modifiedAt };
-      });
+      return await enqueueOp(
+        () => runTransfer(request?.terminalId, "write", path, async () => {
+          let current = await manager.stat(path);
+          if (current.type === "directory")
+            throw coded(SFTP_ERROR_NOT_A_FILE, `${path} is a directory, not a file.`);
+          if (request.overwrite !== !0 && expected !== void 0 && (current.size !== expected.size || current.modifiedAt !== expected.modifiedAt))
+            throw coded(
+              SFTP_ERROR_CONFLICT,
+              `${path} changed on the server since it was opened (${expected.size} bytes / ${expected.modifiedAt} then, ${current.size} bytes / ${current.modifiedAt} now). Overwrite it, or reload and redo the edit.`
+            );
+          await manager.writeFile(path, content);
+          let after = await manager.stat(path);
+          return { path, size: after.size, modifiedAt: after.modifiedAt };
+        })
+      );
     },
     async download(request) {
-      let path = requiredRemotePath(request?.path);
-      return await runTransfer(request?.terminalId, "read", path, async () => {
-        let stat2 = await manager.stat(path);
-        if (stat2.type === "directory")
-          throw coded(
-            SFTP_ERROR_NOT_A_FILE,
-            `${path} is a directory. Recursive download is not available in this panel yet \u2014 use the Terminal page (tar over ssh, or scp -r).`
+      let path = requiredRemotePath(request?.path), reportProgress = request?.onProgress;
+      return await enqueueOp(
+        () => runTransfer(request?.terminalId, "read", path, async () => {
+          let stat2 = await manager.stat(path);
+          if (stat2.type === "directory")
+            throw coded(
+              SFTP_ERROR_NOT_A_FILE,
+              `${path} is a directory. Recursive download is not available in this panel yet \u2014 use the Terminal page (tar over ssh, or scp -r).`
+            );
+          if (stat2.size > SFTP_TRANSFER_MAX_BYTES)
+            throw coded(
+              SFTP_ERROR_FILE_TOO_LARGE,
+              `${path} is ${stat2.size} bytes, over the ${SFTP_TRANSFER_MAX_BYTES}-byte transfer limit. Use the Terminal page (scp or rsync) for a file this large.`
+            );
+          let bytes = await manager.readFile(
+            path,
+            SFTP_TRANSFER_MAX_BYTES,
+            void 0,
+            0,
+            reportProgress ? (loaded, total) => {
+              let effectiveTotal = total > 0 ? total : stat2.size, percent = effectiveTotal > 0 ? Math.min(100, Math.round(loaded / effectiveTotal * 100)) : 100;
+              reportProgress({ loaded, total: effectiveTotal, percent });
+            } : void 0
           );
-        if (stat2.size > SFTP_TRANSFER_MAX_BYTES)
-          throw coded(
-            SFTP_ERROR_FILE_TOO_LARGE,
-            `${path} is ${stat2.size} bytes, over the ${SFTP_TRANSFER_MAX_BYTES}-byte transfer limit. Use the Terminal page (scp or rsync) for a file this large.`
-          );
-        let bytes = await manager.readFile(path, SFTP_TRANSFER_MAX_BYTES);
-        return {
-          path,
-          // The domain's own sanitiser, so a filename with a `:` or a newline cannot become
-          // an invalid local name — the same rule the VS Code preview path follows.
-          name: safePreviewName(path),
-          size: bytes.length,
-          modifiedAt: stat2.modifiedAt,
-          // Base64 for the same reason the PTY stream uses it: a JSON string cannot carry
-          // arbitrary bytes, and a split multi-byte sequence is the obvious casualty.
-          base64: bytes.toString("base64")
-        };
-      });
+          return {
+            path,
+            // The domain's own sanitiser, so a filename with a `:` or a newline cannot become
+            // an invalid local name — the same rule the VS Code preview path follows.
+            name: safePreviewName(path),
+            size: bytes.length,
+            modifiedAt: stat2.modifiedAt,
+            // Base64 for the same reason the PTY stream uses it: a JSON string cannot carry
+            // arbitrary bytes, and a split multi-byte sequence is the obvious casualty.
+            base64: bytes.toString("base64")
+          };
+        })
+      );
     },
     async upload(request) {
-      let path = requiredRemotePath(request?.path);
+      let path = requiredRemotePath(request?.path), reportProgress = request?.onProgress;
       if (typeof request?.base64 != "string" || request.base64 === "")
         throw coded(SFTP_ERROR_BAD_PARAMS, "the file content is required");
       if (request.base64.length > Math.ceil(SFTP_TRANSFER_MAX_BYTES / 3) * 4 + 8)
@@ -15910,42 +16110,64 @@ function createDshSftpApi({ platform: platform2, createSession }) {
           SFTP_ERROR_FILE_TOO_LARGE,
           `The upload is ${content.length} bytes, over the ${SFTP_TRANSFER_MAX_BYTES}-byte limit for this panel.`
         );
-      return await runTransfer(request?.terminalId, "write", path, async () => {
-        if (request.overwrite !== !0) {
-          let existing = await statIfPresent2(path);
-          if (existing !== void 0 && existing.type === "directory")
-            throw coded(SFTP_ERROR_NOT_A_FILE, `${path} is a directory, so a file cannot be written over it.`);
-          if (existing !== void 0)
-            throw coded(
-              SFTP_ERROR_CONFLICT,
-              `${path} already exists on the server. Overwrite it, or upload under a different name.`
-            );
-        }
-        await manager.writeFile(path, content);
-        let after = await manager.stat(path);
-        return { path, size: after.size, modifiedAt: after.modifiedAt };
-      });
+      return await enqueueOp(
+        () => runTransfer(request?.terminalId, "write", path, async () => {
+          if (request.overwrite !== !0) {
+            let existing = await statIfPresent2(path);
+            if (existing !== void 0 && existing.type === "directory")
+              throw coded(SFTP_ERROR_NOT_A_FILE, `${path} is a directory, so a file cannot be written over it.`);
+            if (existing !== void 0)
+              throw coded(
+                SFTP_ERROR_CONFLICT,
+                `${path} already exists on the server. Overwrite it, or upload under a different name.`
+              );
+          }
+          await manager.writeFile(
+            path,
+            content,
+            void 0,
+            reportProgress ? (loaded, total) => {
+              let effectiveTotal = total > 0 ? total : content.length, percent = effectiveTotal > 0 ? Math.min(100, Math.round(loaded / effectiveTotal * 100)) : 100;
+              reportProgress({ loaded, total: effectiveTotal, percent });
+            } : void 0
+          );
+          let after = await manager.stat(path);
+          return { path, size: after.size, modifiedAt: after.modifiedAt };
+        })
+      );
     },
     async createFile(request) {
       let path = requiredRemotePath(request?.path);
-      return await runTransfer(request?.terminalId, "write", path, async () => {
-        if (await statIfPresent2(path) !== void 0)
-          throw coded(
-            SFTP_ERROR_CONFLICT,
-            `${path} already exists on the server.`
-          );
-        return await manager.createFile(path), { created: !0, path };
-      });
+      return await enqueueOp(
+        () => runTransfer(request?.terminalId, "write", path, async () => {
+          if (await statIfPresent2(path) !== void 0)
+            throw coded(
+              SFTP_ERROR_CONFLICT,
+              `${path} already exists on the server.`
+            );
+          return await manager.createFile(path), { created: !0, path };
+        })
+      );
     },
     async delete(request) {
       let path = requiredRemotePath(request?.path);
-      return await runTransfer(request?.terminalId, "write", path, async () => {
-        let existing = await statIfPresent2(path);
-        if (existing === void 0)
-          throw coded(SFTP_ERROR_NO_SUCH_FILE, `No such file or directory: ${path}`);
-        let name2 = path.split("/").filter(Boolean).pop() || "";
-        return await manager.deleteEntry({ path, type: existing.type ?? "file", name: name2 }), { deleted: !0, path };
-      });
+      return await enqueueOp(
+        () => runTransfer(request?.terminalId, "write", path, async () => {
+          let existing = await statIfPresent2(path);
+          if (existing === void 0)
+            throw coded(SFTP_ERROR_NO_SUCH_FILE, `No such file or directory: ${path}`);
+          let name2 = path.split("/").filter(Boolean).pop() || "";
+          return await manager.deleteEntry({ path, type: existing.type ?? "file", name: name2 }), { deleted: !0, path };
+        })
+      );
+    },
+    evictServer(serverId) {
+      for (let [terminalId, entry] of tracked)
+        (entry.presence.server.id === serverId || entry.presence.server.jumpHostId === serverId) && evictTerminal(terminalId);
+    },
+    evictAll() {
+      for (let terminalId of tracked.keys())
+        evictTerminal(terminalId);
     },
     dispose() {
       manager.dispose(), tracked.clear(), followedId = void 0;
@@ -15956,6 +16178,256 @@ function createDshSftpApi({ platform: platform2, createSession }) {
 // src/platform/dsh/services.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { basename as basename2 } from "node:path";
+
+// src/ssh/JumpHostPool.ts
+var JUMP_HOST_IDLE_TTL_MS = 5 * 6e4, JumpTunnelLease = class {
+  constructor(channel, onRelease, chainIds = []) {
+    this.channel = channel;
+    this.onRelease = onRelease;
+    this.chainIds = chainIds;
+  }
+  released = !1;
+  get isReleased() {
+    return this.released;
+  }
+  release() {
+    if (!this.released) {
+      this.released = !0;
+      try {
+        this.channel.close();
+      } catch {
+        try {
+          this.channel.destroy();
+        } catch {
+        }
+      }
+      try {
+        this.onRelease();
+      } catch {
+      }
+    }
+  }
+};
+function jumpHostFingerprint(server) {
+  return JSON.stringify([
+    server.id,
+    server.host,
+    server.port,
+    server.username,
+    server.authType,
+    server.privateKeyPath ?? "",
+    server.jumpHostId ?? "",
+    server.keepAliveInterval
+  ]);
+}
+var JumpHostPool = class {
+  entries = /* @__PURE__ */ new Map();
+  /** Deduplicates concurrent `openTunnel()` calls for the same not-yet-connected host. */
+  creating = /* @__PURE__ */ new Map();
+  idleTtlMs;
+  clientFactory;
+  disposed = !1;
+  constructor(options = {}) {
+    this.idleTtlMs = options.idleTtlMs ?? JUMP_HOST_IDLE_TTL_MS, this.clientFactory = options.clientFactory;
+  }
+  /** Number of live pooled jump clients; diagnostics and tests, not connection policy. */
+  get size() {
+    return this.entries.size;
+  }
+  /**
+   * Open one forwarded channel for `targetHost:targetPort` through a shared jump client.
+   *
+   * The returned lease owns exactly that channel. If the shared client died between being
+   * retrieved and `forwardOut()` completing, this retries once on a fresh client: that is the
+   * "bastion silently dropped and reconnected" case, and rebuilding is the only way to make
+   * the target connection succeed. A `forwardOut()` refusal from a live client (destination
+   * port closed, administrative prohibition) is propagated without evicting the shared
+   * client, because it says nothing about the bastion's health.
+   */
+  async openTunnel(jumpHost, targetHost, targetPort, options) {
+    if (this.disposed)
+      throw new Error("The jump host pool has been disposed.");
+    let key = jumpHostFingerprint(jumpHost), lastError;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (this.disposed)
+        throw new Error("The jump host pool has been disposed.");
+      let entry = await this.acquireEntry(key, jumpHost, options);
+      entry.refCount += 1, this.clearIdleTimer(entry);
+      try {
+        let channel = await forwardOut(entry.client, targetHost, targetPort);
+        if (entry.closed) {
+          this.releaseEntry(entry), lastError = new Error("The jump host connection closed while opening the tunnel.");
+          try {
+            channel.close();
+          } catch {
+          }
+          continue;
+        }
+        return new JumpTunnelLease(channel, () => this.releaseEntry(entry), [...entry.chainIds]);
+      } catch (error) {
+        if (this.releaseEntry(entry), lastError = error, !entry.closed && this.entries.get(key) === entry)
+          throw error;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  }
+  /**
+   * Drop every pooled jump client that depends on `serverId`.
+   *
+   * Called when a server record is saved or deleted. Matching against `chainIds` (not just
+   * the immediate jump host id) means editing an outer bastion also drops the inner clients
+   * whose tunnel socket rides through it, instead of leaving them to fail one by one.
+   */
+  evictByServer(serverId) {
+    for (let entry of [...this.entries.values()])
+      (entry.jumpHostId === serverId || entry.chainIds.has(serverId)) && this.evictEntry(entry);
+    for (let record of this.creating.values())
+      (record.jumpHostId === serverId || record.chainIds.has(serverId)) && (record.evicted = !0);
+  }
+  /** End every shared jump client and stop accepting new tunnels. Idempotent. */
+  dispose() {
+    if (!this.disposed) {
+      this.disposed = !0;
+      for (let entry of [...this.entries.values()])
+        this.evictEntry(entry);
+      this.entries.clear();
+    }
+  }
+  async acquireEntry(key, jumpHost, options) {
+    let existing = this.entries.get(key);
+    if (existing !== void 0) {
+      if (!existing.closed)
+        return existing;
+      this.entries.delete(key);
+    }
+    let inFlight = this.creating.get(key);
+    if (inFlight !== void 0 && !inFlight.evicted)
+      return await inFlight.promise;
+    let chainIds = /* @__PURE__ */ new Set([
+      ...options.chainIds ?? [],
+      jumpHost.id,
+      ...jumpHost.jumpHostId ? [jumpHost.jumpHostId] : []
+    ]), record = {
+      promise: Promise.resolve(void 0),
+      jumpHostId: jumpHost.id,
+      chainIds,
+      evicted: !1
+    }, creation = this.createEntry(key, jumpHost, options, record);
+    record.promise = creation, this.creating.set(key, record);
+    try {
+      return await creation;
+    } finally {
+      this.creating.get(key) === record && this.creating.delete(key);
+    }
+  }
+  async createEntry(key, jumpHost, options, record) {
+    if (this.disposed)
+      throw new Error("The jump host pool has been disposed.");
+    let upstreamHandle = await resolveUpstreamHandle(options);
+    for (let id of upstreamHandle.chainIds ?? [])
+      record.chainIds.add(id);
+    if (this.disposed || record.evicted)
+      throw upstreamHandle.dispose(), new Error(
+        this.disposed ? "The jump host pool has been disposed." : "The jump host connection was evicted while connecting."
+      );
+    let client;
+    try {
+      client = this.clientFactory === void 0 ? new (await getSsh2()).Client() : this.clientFactory();
+    } catch (error) {
+      throw upstreamHandle.dispose(), error;
+    }
+    if (this.disposed || record.evicted) {
+      try {
+        client.end();
+      } catch {
+      }
+      throw upstreamHandle.dispose(), new Error(
+        this.disposed ? "The jump host pool has been disposed." : "The jump host connection was evicted while connecting."
+      );
+    }
+    let entry = {
+      key,
+      jumpHostId: jumpHost.id,
+      chainIds: /* @__PURE__ */ new Set([
+        ...options.chainIds ?? [],
+        ...upstreamHandle.chainIds ?? [],
+        jumpHost.id
+      ]),
+      client,
+      upstreamHandle,
+      refCount: 0,
+      idleTimer: void 0,
+      closed: !1
+    }, evict = () => this.evictEntry(entry);
+    try {
+      await new Promise((resolve, reject) => {
+        let settled = !1, detach = (event, listener) => {
+          let target2 = client;
+          typeof target2.off == "function" ? target2.off(event, listener) : typeof target2.removeListener == "function" && target2.removeListener(event, listener);
+        }, cleanup = () => {
+          detach("ready", ready), detach("error", fail), detach("close", onClose), detach("end", onClose);
+        }, ready = () => {
+          settled || (settled = !0, cleanup(), resolve());
+        }, fail = (error) => {
+          settled || (settled = !0, cleanup(), reject(error instanceof Error ? error : new Error(String(error))));
+        }, onClose = () => fail(new Error("Jump host connection closed before becoming ready."));
+        client.once("ready", ready), client.once("error", fail), client.once("close", onClose), client.once("end", onClose), client.on("error", evict), client.on("close", evict), client.on("end", evict), attachKeyboardInteractive(client, options.keyboardInteractivePrompt, fail), client.connect(upstreamHandle.config);
+      });
+    } catch (error) {
+      throw this.evictEntry(entry), error;
+    }
+    if (this.disposed || entry.closed || record.evicted)
+      throw this.evictEntry(entry), new Error(
+        this.disposed ? "The jump host pool has been disposed." : record.evicted ? "The jump host connection was evicted while connecting." : "The jump host connection closed before it could be shared."
+      );
+    return this.entries.set(key, entry), entry;
+  }
+  releaseEntry(entry) {
+    entry.closed || (entry.refCount = Math.max(0, entry.refCount - 1), !(entry.refCount > 0) && this.startIdleTimer(entry));
+  }
+  startIdleTimer(entry) {
+    this.clearIdleTimer(entry);
+    let timer = setTimeout(() => {
+      entry.idleTimer = void 0, this.evictEntry(entry);
+    }, this.idleTtlMs);
+    timer.unref?.(), entry.idleTimer = timer;
+  }
+  clearIdleTimer(entry) {
+    entry.idleTimer !== void 0 && (clearTimeout(entry.idleTimer), entry.idleTimer = void 0);
+  }
+  evictEntry(entry) {
+    if (!entry.closed) {
+      entry.closed = !0, this.clearIdleTimer(entry), this.entries.get(entry.key) === entry && this.entries.delete(entry.key);
+      try {
+        entry.client.end();
+      } catch {
+      }
+      try {
+        entry.upstreamHandle.dispose();
+      } catch {
+      }
+    }
+  }
+};
+function forwardOut(client, targetHost, targetPort) {
+  return new Promise((resolve, reject) => {
+    client.forwardOut("127.0.0.1", 0, targetHost, targetPort, (error, channel) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve(channel);
+    });
+  });
+}
+async function resolveUpstreamHandle(options) {
+  if (options.createUpstreamHandle !== void 0)
+    return await options.createUpstreamHandle();
+  if (options.connectConfig !== void 0)
+    return { config: options.connectConfig, dispose: () => {
+    } };
+  throw new Error("JumpTunnelOptions requires createUpstreamHandle or connectConfig.");
+}
 
 // src/ssh/SshSession.ts
 var SshSession = class {
@@ -16197,6 +16669,35 @@ function createDshServerApi({ platform: platform2, privateKeyDirectory }) {
     }
   };
 }
+var TERMINAL_OUTPUT_BATCH_INTERVAL_MS = 6, TERMINAL_OUTPUT_BATCH_MAX_BYTES = 32 * 1024;
+function createTerminalOutputBatcher(emit, intervalMs = TERMINAL_OUTPUT_BATCH_INTERVAL_MS, maxBytes = TERMINAL_OUTPUT_BATCH_MAX_BYTES) {
+  let pending = [], pendingBytes = 0, timer = null, cancelTimer = () => {
+    timer !== null && (clearTimeout(timer), timer = null);
+  }, flush = () => {
+    if (cancelTimer(), pendingBytes === 0) return;
+    let chunks = pending, totalBytes = pendingBytes;
+    pending = [], pendingBytes = 0;
+    try {
+      emit(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes));
+    } catch {
+    }
+  };
+  return {
+    push(data) {
+      if (data.length !== 0) {
+        if (pending.push(data), pendingBytes += data.length, pendingBytes >= maxBytes) {
+          flush();
+          return;
+        }
+        timer === null && (timer = setTimeout(flush, intervalMs), timer.unref?.());
+      }
+    },
+    flush,
+    dispose() {
+      cancelTimer(), pending = [], pendingBytes = 0;
+    }
+  };
+}
 function createVerifier(store, emit) {
   return {
     async verify(host, port, fingerprint) {
@@ -16216,8 +16717,14 @@ function createVerifier(store, emit) {
     }
   };
 }
-function createDshTerminalApi({ platform: platform2, observer }) {
-  let configManager = new ConfigManager(platform2.state, platform2.secrets), hostKeyStore = new HostKeyStore(platform2.state), live = /* @__PURE__ */ new Set();
+function createDshTerminalApi({
+  platform: platform2,
+  observer,
+  jumpHostPool
+}) {
+  let jumpHostPoolInstance = jumpHostPool ?? new JumpHostPool(), ownsJumpHostPool = jumpHostPool === void 0, configManager = Object.assign(new ConfigManager(platform2.state, platform2.secrets), {
+    jumpHostPool: jumpHostPoolInstance
+  }), hostKeyStore = new HostKeyStore(platform2.state), live = /* @__PURE__ */ new Set(), outputBatchers = /* @__PURE__ */ new Map();
   async function resolveHost(serverId, requestedHost, requestedPort) {
     let server = await configManager.getServer(serverId);
     if (server === void 0)
@@ -16237,27 +16744,58 @@ function createDshTerminalApi({ platform: platform2, observer }) {
     };
   }
   return {
+    jumpHostPool: jumpHostPoolInstance,
+    /**
+     * Plugin teardown. Sessions must go first: each one may be riding a forwarded channel
+     * from the pool, so closing the pool under a live session would turn a controlled
+     * shutdown into an error event on every open terminal.
+     */
+    dispose() {
+      for (let session of [...live]) {
+        let batcher = outputBatchers.get(session);
+        try {
+          batcher?.flush();
+        } catch {
+        }
+        try {
+          session.dispose();
+        } catch {
+        }
+        try {
+          batcher?.dispose();
+        } catch {
+        }
+      }
+      live.clear(), outputBatchers.clear(), ownsJumpHostPool && jumpHostPoolInstance.dispose();
+    },
     async open(options) {
       let server = await configManager.getServer(options.serverId);
       if (server === void 0)
         throw Object.assign(new Error(`no server with id "${options.serverId}"`), { code: "no-such-server" });
-      let emit = options.emit, terminalId = randomUUID2(), announced = !1, session;
+      let emit = options.emit, outputBatcher = createTerminalOutputBatcher((data) => {
+        if (options.outputRaw !== void 0) {
+          options.outputRaw(data);
+          return;
+        }
+        emit({ type: "output", data: data.toString("base64") });
+      }), terminalId = randomUUID2(), announced = !1, session;
       session = new SshSession(
         server,
         configManager,
         {
           output(data) {
-            emit({ type: "output", data: data.toString("base64") });
+            outputBatcher.push(data);
           },
           status(status) {
-            emit({ type: "status", state: status.state, text: status.text });
+            outputBatcher.flush(), emit({ type: "status", state: status.state, text: status.text });
           },
           error(error) {
+            outputBatcher.flush();
             let failure = classifySshFailure(error, { host: server.host, port: server.port });
             emit({ type: "error", code: failure.code, message: failure.message });
           },
           closed() {
-            live.delete(session), announced && observer?.closed(terminalId);
+            outputBatcher.flush(), outputBatcher.dispose(), live.delete(session), outputBatchers.delete(session), announced && observer?.closed(terminalId);
           }
         },
         createVerifier(hostKeyStore, emit),
@@ -16270,11 +16808,11 @@ function createDshTerminalApi({ platform: platform2, observer }) {
         // do anything. Read through the same `resolveTerminalSettings` the other terminal
         // settings use, so there is one answer to "what did the user configure".
         { idleDisconnectMinutes: resolveTerminalSettings(platform2.config.getSection("sshManager")).idleDisconnectMinutes }
-      ), live.add(session);
+      ), live.add(session), outputBatchers.set(session, outputBatcher);
       try {
         session.resize(options.rows, options.cols), await session.connect();
       } catch (error) {
-        live.delete(session), session.dispose();
+        outputBatcher.flush(), outputBatcher.dispose(), outputBatchers.delete(session), live.delete(session), session.dispose();
         let failure = classifySshFailure(error, { host: server.host, port: server.port });
         throw Object.assign(new Error(failure.message), { code: failure.code });
       }
@@ -16291,7 +16829,7 @@ function createDshTerminalApi({ platform: platform2, observer }) {
           paused ? session.pauseOutput() : session.resumeOutput();
         },
         close() {
-          closed || (closed = !0, live.delete(session), session.dispose(), emit({ type: "closed", reason: "requested" }));
+          closed || (closed = !0, outputBatcher.flush(), live.delete(session), outputBatchers.delete(session), session.dispose(), outputBatcher.dispose(), emit({ type: "closed", reason: "requested" }));
         }
       };
     },
@@ -16529,11 +17067,11 @@ var AgentToolService = class {
       ...input.sessionId === void 0 ? {} : { sessionId: input.sessionId }
     });
     try {
-      let { server, authorization, resolvedBy } = await this.authorizeCommand({
+      let context = input.preAuthorizedContext, contextMatches = context !== void 0 && context.result !== void 0 && context.result.server !== void 0 && context.result.authorization !== void 0 && context.signature === authorizationSignature({ serverId: input.serverId, command, cwd: input.cwd }) && (input.serverId === void 0 || input.serverId === "" || input.serverId === "active" || context.result.server.id === input.serverId), authorized = contextMatches && context !== void 0 ? context.result : await this.authorizeCommand({
         serverId: input.serverId,
         command,
         cwd: input.cwd
-      }), settled = input.preAuthorized === "asked" || input.preAuthorized === "auto-approved" && authorization.autoApprove;
+      }), { server, authorization, resolvedBy } = authorized, settled = (input.preAuthorizedContext === void 0 || contextMatches) && (input.preAuthorized === "asked" || input.preAuthorized === "auto-approved" && authorization.autoApprove);
       if (!authorization.autoApprove)
         if (settled)
           reasonCode = "user_approved";
@@ -16981,6 +17519,10 @@ var AgentToolService = class {
     return this.dependencies.sftp;
   }
 };
+function authorizationSignature(input) {
+  let serverId = typeof input.serverId == "string" && input.serverId !== "" ? input.serverId : "", command = typeof input.command == "string" ? input.command.trim() : "", cwd = typeof input.cwd == "string" && input.cwd !== "" ? input.cwd : "";
+  return JSON.stringify([serverId, command, cwd]);
+}
 function auditReasonForError(error, fallback) {
   let message = error instanceof Error ? error.message : String(error);
   return message.includes("was cancelled") || message.includes("was aborted") ? "user_cancelled" : message.startsWith("Confirmation timed out") ? "confirmation_timeout" : message.startsWith("Command timed out after") ? "command_timeout" : message.includes("does not allow background connections") ? "background_denied" : fallback === "user_approved" || fallback === "auto_approved" ? "error" : fallback;
@@ -16995,15 +17537,16 @@ var METRICS_PROBE_SCRIPT = `sh -c '
 echo "===UPTIME==="
 uptime 2>/dev/null || true
 echo "===STAT==="
-cat /proc/stat 2>/dev/null || true
+grep "^cpu" /proc/stat 2>/dev/null || true
 echo "===MEM==="
 cat /proc/meminfo 2>/dev/null || free -b 2>/dev/null || sysctl -n hw.memsize 2>/dev/null || true
 echo "===DISK==="
-df -k -P 2>/dev/null || true
+df_out=$(df -k -P -x tmpfs -x devtmpfs -x squashfs 2>/dev/null) && printf "%s
+" "$df_out" || df -k -P 2>/dev/null || true
 echo "===NET==="
 cat /proc/net/dev 2>/dev/null || netstat -ibn 2>/dev/null || true
 echo "===PS==="
-ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu 2>/dev/null || ps -eo pid,user,%cpu,%mem,comm -r 2>/dev/null | head -n 6 || true
+{ ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu 2>/dev/null || ps -eo pid,user,%cpu,%mem,comm -r 2>/dev/null; } | head -n 6 || true
 '`, HardwareMetricsCollector = class {
   executor;
   now;
@@ -17689,24 +18232,310 @@ var SETTLED_VISIBLE_MS = 3e3, AgentExecutionBridge = class {
 
 // src/agent/RemoteCommandExecutor.ts
 import { StringDecoder } from "node:string_decoder";
-var DEFAULT_TIMEOUT_MS = 3e4, MAX_TIMEOUT_MS = 12e4, DEFAULT_MAX_OUTPUT_BYTES = 64e3, MAX_OUTPUT_BYTES = 256e3, IDLE_CONNECTION_TTL_MS = 5 * 6e4, PooledConnection = class {
-  /** Resolves once the connection is authenticated; rejects if it never got there. */
-  ready;
-  client;
-  handle;
-  /** Commands currently holding a channel on this connection. */
-  inFlight = 0;
-  idleTimer;
-  closed = !1;
-  constructor(open) {
-    this.ready = open(this);
+
+// src/ssh/SshConnectionHub.ts
+var SSH_CONNECTION_IDLE_TTL_MS = 5 * 6e4, MAX_CONCURRENT_CHANNELS = 8, BACKGROUND_READY_TIMEOUT_MS = 1e4, BACKGROUND_KEEPALIVE_COUNT_MAX = 2;
+function sshConnectionFingerprint(server) {
+  return JSON.stringify([
+    server.id,
+    server.host,
+    server.port,
+    server.username,
+    server.authType,
+    server.privateKeyPath ?? "",
+    server.jumpHostId ?? "",
+    server.keepAliveInterval
+  ]);
+}
+var ChannelSemaphore = class {
+  constructor(limit) {
+    this.limit = limit;
   }
-}, RemoteCommandExecutor = class {
-  constructor(configManager, hostKeyVerifier) {
+  active = 0;
+  waiters = [];
+  acquire(signal) {
+    return signal?.aborted ? Promise.reject(abortReason(signal)) : this.active < this.limit ? (this.active += 1, Promise.resolve(this.slot())) : new Promise((resolve, reject) => {
+      let waiter = { resolve, reject, signal, onAbort: void 0 };
+      signal && (waiter.onAbort = () => {
+        this.remove(waiter) && reject(abortReason(signal));
+      }, signal.addEventListener("abort", waiter.onAbort, { once: !0 })), this.waiters.push(waiter);
+    });
+  }
+  /** Rejects every queued acquire; called when the underlying connection dies. */
+  failAll(error) {
+    for (; this.waiters.length > 0; ) {
+      let waiter = this.waiters.shift();
+      this.cleanup(waiter), waiter.reject(error);
+    }
+  }
+  slot() {
+    let released = !1;
+    return () => {
+      released || (released = !0, this.release());
+    };
+  }
+  release() {
+    let next = this.waiters.shift();
+    if (!next) {
+      this.active = Math.max(0, this.active - 1);
+      return;
+    }
+    this.cleanup(next), next.resolve(this.slot());
+  }
+  remove(waiter) {
+    let index = this.waiters.indexOf(waiter);
+    return index === -1 ? !1 : (this.waiters.splice(index, 1), this.cleanup(waiter), !0);
+  }
+  cleanup(waiter) {
+    waiter.onAbort && waiter.signal && (waiter.signal.removeEventListener("abort", waiter.onAbort), waiter.onAbort = void 0);
+  }
+};
+function abortReason(signal) {
+  let reason = signal.reason;
+  return reason instanceof Error ? reason : new Error("Remote command was aborted.");
+}
+var SshClientLease = class {
+  constructor(client, reused, connectionKey, channels, onRelease, onEvict, isConnectionClosed) {
+    this.client = client;
+    this.reused = reused;
+    this.connectionKey = connectionKey;
+    this.channels = channels;
+    this.onRelease = onRelease;
+    this.onEvict = onEvict;
+    this.isConnectionClosed = isConnectionClosed;
+  }
+  released = !1;
+  evicted = !1;
+  get isReleased() {
+    return this.released;
+  }
+  /**
+   * Waits for a free channel slot. A released/closed lease never resolves a new slot: the
+   * caller would otherwise open a channel on a connection it no longer has a reference to.
+   */
+  acquireChannel(signal) {
+    return this.released || this.evicted || this.isConnectionClosed() ? Promise.reject(new Error("SSH connection closed before a channel could be opened.")) : this.channels.acquire(signal);
+  }
+  /** Drops a half-dead connection from the hub so a retry cannot pick up the same client. */
+  evict() {
+    this.evicted || (this.evicted = !0, this.onEvict());
+  }
+  release() {
+    this.released || (this.released = !0, this.onRelease());
+  }
+}, SshConnectionHub = class {
+  constructor(provider, hostKeyVerifier, options = {}) {
+    this.provider = provider;
+    this.hostKeyVerifier = hostKeyVerifier;
+    this.idleTtlMs = options.idleTtlMs ?? SSH_CONNECTION_IDLE_TTL_MS, this.clientFactory = options.clientFactory, this.readyTimeout = options.readyTimeout ?? BACKGROUND_READY_TIMEOUT_MS, this.keepaliveCountMax = options.keepaliveCountMax ?? BACKGROUND_KEEPALIVE_COUNT_MAX;
+  }
+  entries = /* @__PURE__ */ new Map();
+  idleTtlMs;
+  clientFactory;
+  readyTimeout;
+  keepaliveCountMax;
+  disposed = !1;
+  /** Number of live pooled clients; diagnostics and tests, not connection policy. */
+  get size() {
+    return this.entries.size;
+  }
+  /**
+   * Take one reference on the shared client for `server`, opening it on first use.
+   *
+   * `options.keyboardInteractivePrompt` is passed to both the target handshake and (through
+   * `buildSshConnectionHandle`) any jump-host handshake that has to be built. Host key
+   * verification is never bypassed: the hub always goes through
+   * `buildSshConnectionHandle` with the verifier it was constructed with.
+   */
+  async acquire(server, options = {}) {
+    if (this.disposed)
+      throw new Error("The SSH connection hub has been disposed.");
+    let fingerprint = sshConnectionFingerprint(server), key = `${server.id}\0${fingerprint}`;
+    this.markStaleEntries(server.id, key);
+    let entry = this.entries.get(key), reused = entry !== void 0 && !entry.closed && entry.connected;
+    (entry === void 0 || entry.closed) && (entry = this.openEntry(server, key, fingerprint, options), this.entries.set(key, entry)), entry.refCount += 1, this.clearIdleTimer(entry);
+    try {
+      let client = await entry.ready;
+      if (this.disposed || entry.closed)
+        throw new Error("The SSH connection closed before a lease could be handed out.");
+      return new SshClientLease(
+        client,
+        reused,
+        key,
+        entry.channels,
+        () => this.releaseEntry(entry),
+        () => this.evictEntry(entry),
+        () => entry.closed
+      );
+    } catch (error) {
+      throw this.releaseEntry(entry), error;
+    }
+  }
+  /**
+   * Drop every pooled connection that depends on `serverId`, including clients whose jump
+   * chain rides through it. Called when a server record is saved or deleted.
+   */
+  evictByServer(serverId) {
+    for (let entry of [...this.entries.values()])
+      (entry.serverId === serverId || entry.chainIds.has(serverId)) && this.evictEntry(entry);
+  }
+  /** End every shared client and stop accepting new leases. Idempotent. */
+  dispose() {
+    if (!this.disposed) {
+      this.disposed = !0;
+      for (let entry of [...this.entries.values()])
+        this.evictEntry(entry);
+      this.entries.clear();
+    }
+  }
+  openEntry(server, key, fingerprint, options) {
+    let entry = {
+      key,
+      serverId: server.id,
+      fingerprint,
+      chainIds: new Set(server.jumpHostId ? [server.jumpHostId] : []),
+      channels: new ChannelSemaphore(MAX_CONCURRENT_CHANNELS),
+      ready: Promise.resolve(void 0),
+      client: void 0,
+      handle: void 0,
+      refCount: 0,
+      idleTimer: void 0,
+      connected: !1,
+      closed: !1,
+      stale: !1
+    };
+    return entry.ready = this.openConnection(entry, server, options), entry.ready.catch(() => {
+    }), entry;
+  }
+  async openConnection(entry, server, options) {
+    let handle2 = await buildSshConnectionHandle(server, this.provider, this.hostKeyVerifier, {
+      readyTimeout: options.readyTimeout ?? this.readyTimeout,
+      keepaliveCountMax: options.keepaliveCountMax ?? this.keepaliveCountMax,
+      ...options.keyboardInteractivePrompt === void 0 ? {} : { keyboardInteractivePrompt: options.keyboardInteractivePrompt },
+      ...options.jumpHostPool === void 0 ? {} : { jumpHostPool: options.jumpHostPool }
+    });
+    if (this.disposed || entry.closed)
+      throw handle2.dispose(), new Error("The SSH connection hub was disposed while the connection was being built.");
+    entry.handle = handle2, entry.chainIds = /* @__PURE__ */ new Set([...entry.chainIds, ...handle2.chainIds ?? []]);
+    let client;
+    try {
+      client = this.clientFactory === void 0 ? new (await getSsh2()).Client() : this.clientFactory();
+    } catch (error) {
+      throw handle2.dispose(), this.evictEntry(entry), error;
+    }
+    if (this.disposed || entry.closed) {
+      try {
+        client.end();
+      } catch {
+      }
+      throw handle2.dispose(), this.evictEntry(entry), new Error("The SSH connection hub was disposed while the connection was being built.");
+    }
+    entry.client = client, typeof client.setMaxListeners == "function" && client.setMaxListeners(64);
+    let drop = () => this.evictEntry(entry);
+    try {
+      await new Promise((resolve, reject) => {
+        let settled = !1, detach = (event, listener) => {
+          let target2 = client;
+          typeof target2.off == "function" ? target2.off(event, listener) : typeof target2.removeListener == "function" && target2.removeListener(event, listener);
+        }, cleanup = () => {
+          detach("ready", ready), detach("error", fail), detach("close", onClose), detach("end", onClose);
+        }, ready = () => {
+          settled || (settled = !0, cleanup(), resolve());
+        }, fail = (error) => {
+          settled || (settled = !0, cleanup(), reject(error instanceof Error ? error : new Error(String(error))));
+        }, onClose = () => fail(new Error("SSH connection closed before becoming ready."));
+        client.once("ready", ready), client.once("error", fail), client.once("close", onClose), client.once("end", onClose), client.on("error", drop), client.on("close", drop), client.on("end", drop), attachKeyboardInteractive(client, options.keyboardInteractivePrompt, fail);
+        try {
+          client.connect(handle2.config);
+        } catch (error) {
+          fail(error);
+        }
+      });
+    } catch (error) {
+      if (entry.closed) {
+        try {
+          client.end();
+        } catch {
+        }
+        try {
+          handle2.dispose();
+        } catch {
+        }
+      } else
+        this.evictEntry(entry);
+      throw error;
+    }
+    if (this.disposed || entry.closed) {
+      if (entry.closed) {
+        try {
+          client.end();
+        } catch {
+        }
+        try {
+          handle2.dispose();
+        } catch {
+        }
+      } else
+        this.evictEntry(entry);
+      throw new Error(
+        this.disposed ? "The SSH connection hub has been disposed." : "The SSH connection closed before it could be shared."
+      );
+    }
+    return entry.connected = !0, client;
+  }
+  markStaleEntries(serverId, keepKey) {
+    for (let entry of [...this.entries.values()])
+      if (entry.serverId === serverId) {
+        if (entry.key === keepKey) {
+          entry.stale = !1;
+          continue;
+        }
+        entry.refCount === 0 ? this.evictEntry(entry) : entry.stale = !0;
+      }
+  }
+  releaseEntry(entry) {
+    if (!entry.closed && (entry.refCount = Math.max(0, entry.refCount - 1), !(entry.refCount > 0))) {
+      if (entry.stale) {
+        this.evictEntry(entry);
+        return;
+      }
+      this.startIdleTimer(entry);
+    }
+  }
+  startIdleTimer(entry) {
+    this.clearIdleTimer(entry);
+    let timer = setTimeout(() => {
+      entry.idleTimer = void 0, this.evictEntry(entry);
+    }, this.idleTtlMs);
+    timer.unref?.(), entry.idleTimer = timer;
+  }
+  clearIdleTimer(entry) {
+    entry.idleTimer !== void 0 && (clearTimeout(entry.idleTimer), entry.idleTimer = void 0);
+  }
+  evictEntry(entry) {
+    if (!entry.closed) {
+      entry.closed = !0, this.clearIdleTimer(entry), entry.channels.failAll(new Error("SSH connection closed while waiting for a channel.")), this.entries.get(entry.key) === entry && this.entries.delete(entry.key);
+      try {
+        entry.client?.end();
+      } catch {
+      }
+      try {
+        entry.handle?.dispose();
+      } catch {
+      }
+    }
+  }
+};
+
+// src/agent/RemoteCommandExecutor.ts
+var DEFAULT_TIMEOUT_MS = 3e4, MAX_TIMEOUT_MS = 12e4, DEFAULT_MAX_OUTPUT_BYTES = 64e3, MAX_OUTPUT_BYTES = 256e3, BACKGROUND_READY_TIMEOUT_MS2 = 1e4, BACKGROUND_KEEPALIVE_COUNT_MAX2 = 2, RemoteCommandExecutor = class {
+  constructor(configManager, hostKeyVerifier, hub) {
     this.configManager = configManager;
     this.hostKeyVerifier = hostKeyVerifier;
+    this.hub = hub ?? new SshConnectionHub(configManager, hostKeyVerifier), this.ownsHub = hub === void 0;
   }
-  pool = /* @__PURE__ */ new Map();
+  hub;
+  ownsHub;
   disposed = !1;
   async execute(server, request) {
     let command = request.command.trim();
@@ -17714,12 +18543,26 @@ var DEFAULT_TIMEOUT_MS = 3e4, MAX_TIMEOUT_MS = 12e4, DEFAULT_MAX_OUTPUT_BYTES = 
       throw new Error("Remote command cannot be empty.");
     let timeoutMs = request.timeoutMs === 0 ? void 0 : clampPositiveInteger(request.timeoutMs, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS), maxOutputBytes = clampPositiveInteger(request.maxOutputBytes, DEFAULT_MAX_OUTPUT_BYTES, MAX_OUTPUT_BYTES), started = Date.now(), execCommand = wrapCommand(command, request.cwd), stream, settled = !1, timedOut = !1;
     return new Promise((resolve, reject) => {
-      let stdout = new OutputBuffer(maxOutputBytes), stderr = new OutputBuffer(maxOutputBytes), decodeOut = request.onOutput ? new StringDecoder("utf8") : void 0, decodeErr = request.onOutput ? new StringDecoder("utf8") : void 0, lease, abortListener, timeout = timeoutMs === void 0 ? void 0 : setTimeout(() => {
-        timedOut = !0, stream?.close(), finish(null);
-      }, timeoutMs), onConnectionLost = (error) => {
-        rejectOnce(error ?? new Error("SSH connection closed before the command finished."));
+      let stdout = new OutputBuffer(maxOutputBytes), stderr = new OutputBuffer(maxOutputBytes), decodeOut = request.onOutput ? new StringDecoder("utf8") : void 0, decodeErr = request.onOutput ? new StringDecoder("utf8") : void 0, lease, releaseChannel, abortListener, retriedReusedConnection = !1, channelQueue = new AbortController(), timeout = timeoutMs === void 0 ? void 0 : setTimeout(() => {
+        timedOut = !0, channelQueue.abort(), stream?.close(), finish(null);
+      }, timeoutMs), detachClient = () => {
+        lease && (lease.client.off("error", onConnectionLost), lease.client.off("close", onConnectionLost));
+      }, releaseChannelSlot = () => {
+        if (!releaseChannel)
+          return;
+        let release = releaseChannel;
+        releaseChannel = void 0, release();
+      }, releaseLease = () => {
+        if (!lease)
+          return;
+        let held = lease;
+        lease = void 0, held.release();
+      }, onConnectionLost = (error) => {
+        failBeforeStream(
+          error instanceof Error ? error : new Error("SSH connection closed before the command finished.")
+        );
       }, detach = () => {
-        timeout !== void 0 && clearTimeout(timeout), abortListener && request.signal && request.signal.removeEventListener("abort", abortListener), lease && (lease.client.off("error", onConnectionLost), lease.client.off("close", onConnectionLost), lease.release());
+        timeout !== void 0 && clearTimeout(timeout), abortListener && request.signal && request.signal.removeEventListener("abort", abortListener), detachClient(), releaseChannelSlot(), releaseLease();
       };
       if (request.signal) {
         if (request.signal.aborted) {
@@ -17727,7 +18570,7 @@ var DEFAULT_TIMEOUT_MS = 3e4, MAX_TIMEOUT_MS = 12e4, DEFAULT_MAX_OUTPUT_BYTES = 
           return;
         }
         abortListener = () => {
-          stream?.close(), rejectOnce(new Error("Remote command was aborted."));
+          channelQueue.abort(), stream?.close(), rejectOnce(new Error("Remote command was aborted."));
         }, request.signal.addEventListener("abort", abortListener, { once: !0 });
       }
       function finish(exitCode, signal) {
@@ -17757,74 +18600,84 @@ var DEFAULT_TIMEOUT_MS = 3e4, MAX_TIMEOUT_MS = 12e4, DEFAULT_MAX_OUTPUT_BYTES = 
       function rejectOnce(error) {
         settled || (settled = !0, detach(), reject(error));
       }
-      this.acquire(server).then((acquired) => {
-        if (settled) {
-          acquired.release();
+      let canRetryReusedConnection = () => !settled && !timedOut && !request.signal?.aborted && stream === void 0 && lease?.reused === !0 && !retriedReusedConnection, retryAfterPreStreamFailure = () => {
+        retriedReusedConnection = !0, detachClient(), releaseChannelSlot();
+        let failed = lease;
+        lease = void 0, failed && (failed.evict(), failed.release()), attempt();
+      }, failBeforeStream = (error) => {
+        if (stream === void 0 && !isChannelLimitError(error) && canRetryReusedConnection()) {
+          retryAfterPreStreamFailure();
           return;
         }
-        lease = acquired, acquired.client.once("error", onConnectionLost), acquired.client.once("close", onConnectionLost), acquired.client.exec(execCommand, (error, execStream) => {
-          if (error) {
-            rejectOnce(error);
+        rejectOnce(error);
+      }, attempt = () => {
+        this.acquire(server).then(async (acquired) => {
+          if (settled) {
+            acquired.release();
             return;
           }
-          stream = execStream, execStream.on("data", (data) => {
-            stdout.append(data);
-            let text = decodeOut?.write(data);
-            text && request.onOutput?.({ channel: "stdout", text });
-          }), execStream.stderr.on("data", (data) => {
-            stderr.append(data);
-            let text = decodeErr?.write(data);
-            text && request.onOutput?.({ channel: "stderr", text });
-          }), execStream.once("close", (code, signalName) => {
-            let restOut = decodeOut?.end();
-            restOut && request.onOutput?.({ channel: "stdout", text: restOut });
-            let restErr = decodeErr?.end();
-            restErr && request.onOutput?.({ channel: "stderr", text: restErr }), finish(code, signalName);
-          });
-        });
-      }, rejectOnce);
+          lease = acquired, acquired.client.once("error", onConnectionLost), acquired.client.once("close", onConnectionLost);
+          let release;
+          try {
+            release = await acquired.acquireChannel(channelQueue.signal);
+          } catch (error) {
+            if (settled || lease !== acquired)
+              return;
+            failBeforeStream(toError(error));
+            return;
+          }
+          if (settled || lease !== acquired) {
+            release();
+            return;
+          }
+          releaseChannel = release;
+          try {
+            acquired.client.exec(execCommand, (error, execStream) => {
+              if (settled || lease !== acquired) {
+                try {
+                  execStream?.close();
+                } catch {
+                }
+                return;
+              }
+              if (error) {
+                failBeforeStream(toError(error));
+                return;
+              }
+              stream = execStream, execStream.on("data", (data) => {
+                stdout.append(data);
+                let text = decodeOut?.write(data);
+                text && request.onOutput?.({ channel: "stdout", text });
+              }), execStream.stderr.on("data", (data) => {
+                stderr.append(data);
+                let text = decodeErr?.write(data);
+                text && request.onOutput?.({ channel: "stderr", text });
+              }), execStream.once("close", (code, signalName) => {
+                let restOut = decodeOut?.end();
+                restOut && request.onOutput?.({ channel: "stdout", text: restOut });
+                let restErr = decodeErr?.end();
+                restErr && request.onOutput?.({ channel: "stderr", text: restErr }), finish(code, signalName);
+              });
+            });
+          } catch (error) {
+            failBeforeStream(toError(error));
+          }
+        }).catch(rejectOnce);
+      };
+      attempt();
     });
   }
-  /** Closes every pooled connection. Must run on extension deactivate. */
+  /** Closes the owned hub (and every connection it holds). Must run on extension deactivate. */
   dispose() {
-    this.disposed = !0;
-    for (let [serverId, connection] of [...this.pool])
-      this.evict(serverId, connection);
-    this.pool.clear();
+    this.disposed || (this.disposed = !0, this.ownsHub && this.hub.dispose());
   }
   async acquire(server) {
     if (this.disposed)
       throw new Error("The remote command executor has been disposed.");
-    let connection = this.pool.get(server.id);
-    (!connection || connection.closed) && (connection = this.open(server), this.pool.set(server.id, connection)), connection.inFlight += 1, connection.idleTimer && (clearTimeout(connection.idleTimer), connection.idleTimer = void 0);
-    let held = connection;
-    try {
-      return {
-        client: await held.ready,
-        release: () => this.release(server.id, held)
-      };
-    } catch (error) {
-      throw this.release(server.id, held), error;
-    }
-  }
-  open(server) {
-    let connection = new PooledConnection(async (self2) => {
-      let handle2 = await buildSshConnectionHandle(server, this.configManager, this.hostKeyVerifier);
-      self2.handle = handle2;
-      let client = new (await getSsh2()).Client();
-      client.setMaxListeners(64), self2.client = client;
-      let drop = () => this.evict(server.id, self2);
-      return client.on("error", drop), client.on("close", drop), client.on("end", drop), await new Promise((resolve, reject) => {
-        client.once("ready", resolve), client.once("error", reject), attachKeyboardInteractive(client, void 0, reject), client.connect(handle2.config);
-      }), client;
+    return await this.hub.acquire(server, {
+      readyTimeout: BACKGROUND_READY_TIMEOUT_MS2,
+      keepaliveCountMax: BACKGROUND_KEEPALIVE_COUNT_MAX2
     });
-    return connection.ready.catch(() => this.evict(server.id, connection)), connection;
-  }
-  release(serverId, connection) {
-    connection.inFlight = Math.max(0, connection.inFlight - 1), !(connection.inFlight > 0 || connection.closed || connection.idleTimer) && (connection.idleTimer = setTimeout(() => this.evict(serverId, connection), IDLE_CONNECTION_TTL_MS), connection.idleTimer.unref?.());
-  }
-  evict(serverId, connection) {
-    connection.closed || (connection.closed = !0, connection.idleTimer && (clearTimeout(connection.idleTimer), connection.idleTimer = void 0), this.pool.get(serverId) === connection && this.pool.delete(serverId), connection.client?.end(), connection.handle?.dispose());
   }
 }, RemoteCommandTimeoutError = class extends Error {
   timeoutMs;
@@ -17834,6 +18687,13 @@ var DEFAULT_TIMEOUT_MS = 3e4, MAX_TIMEOUT_MS = 12e4, DEFAULT_MAX_OUTPUT_BYTES = 
     super(`Command timed out after ${timeoutMs}ms.`), this.name = "RemoteCommandTimeoutError", this.timeoutMs = timeoutMs, this.stdout = stdout, this.stderr = stderr;
   }
 };
+function toError(error) {
+  return error instanceof Error ? error : new Error(String(error));
+}
+function isChannelLimitError(error) {
+  let reason = error.reason;
+  return reason === "ADMINISTRATIVELY_PROHIBITED" || reason === "RESOURCE_SHORTAGE" ? !0 : /(?:channel open failure|administratively prohibited|resource shortage)/i.test(error.message);
+}
 function clampPositiveInteger(value, fallback, max) {
   return typeof value != "number" || !Number.isInteger(value) || value <= 0 ? fallback : Math.min(value, max);
 }
@@ -19044,10 +19904,11 @@ var DEFAULT_READ_BYTES = 64 * 1024, MAX_READ_BYTES = 256 * 1024, DEFAULT_MAX_ENT
   }
   /** Drops every pooled session for a server, e.g. after the server is deleted or edited. */
   disposeServer(serverId) {
-    let background = this.backgroundSessions.get(serverId);
-    background && this.evictBackgroundSession(serverId, background);
+    this.options.hub?.evictByServer(serverId);
+    for (let [bgServerId, background] of [...this.backgroundSessions])
+      (bgServerId === serverId || background.jumpHostId === serverId) && this.evictBackgroundSession(bgServerId, background);
     for (let [terminalId, entry] of [...this.terminalSessions])
-      entry.serverId === serverId && this.disposeTerminal(terminalId);
+      (entry.serverId === serverId || entry.jumpHostId === serverId) && this.disposeTerminal(terminalId);
     this.roots.delete(`server:${serverId}`), this.clearObservations(`server:${serverId}`);
   }
   dispose() {
@@ -19125,19 +19986,24 @@ var DEFAULT_READ_BYTES = 64 * 1024, MAX_READ_BYTES = 256 * 1024, DEFAULT_MAX_ENT
     let session = this.options.createSession({ server: context.server }), promise = Promise.resolve().then(async () => (await session.connect(), session)).catch((error) => {
       throw session.dispose(), this.terminalSessions.delete(context.terminalId), this.clearObservations(`terminal:${context.terminalId}`), error;
     });
-    return this.terminalSessions.set(context.terminalId, { serverId: context.server.id, promise }), await promise;
+    return this.terminalSessions.set(context.terminalId, {
+      serverId: context.server.id,
+      ...context.server.jumpHostId === void 0 ? {} : { jumpHostId: context.server.jumpHostId },
+      promise
+    }), await promise;
   }
   async leaseBackgroundSession(server) {
-    let entry = this.backgroundSessions.get(server.id);
-    (!entry || entry.closed) && (entry = this.openBackgroundSession(server), this.backgroundSessions.set(server.id, entry)), entry.inFlight += 1, entry.idleTimer && (clearTimeout(entry.idleTimer), entry.idleTimer = void 0);
+    let fingerprint = sshConnectionFingerprint(server), entry = this.backgroundSessions.get(server.id);
+    entry !== void 0 && !entry.closed && entry.fingerprint !== fingerprint && (this.evictBackgroundSession(server.id, entry), entry = void 0), (!entry || entry.closed) && (entry = this.openBackgroundSession(server, fingerprint), this.backgroundSessions.set(server.id, entry)), entry.inFlight += 1, entry.idleTimer && (clearTimeout(entry.idleTimer), entry.idleTimer = void 0);
     let held = entry;
     try {
       return {
         session: await held.ready,
         rootKey: `server:${server.id}`,
         release: () => this.releaseBackgroundSession(server.id, held),
-        // Same reasoning as the terminal lease: evicting the pooled session disposes its
-        // connection, which is the only way to stop a `fastPut` already in flight. The entry is
+        // Evicting the pooled session is the only way to stop a `fastPut` already in flight.
+        // In shared mode `SftpSession.dispose()` destroys just the SFTP channel and releases
+        // this lease, so a sibling exec command on the hub client keeps running. The entry is
         // marked closed, so the release that follows cannot re-arm its idle timer.
         abort: () => this.evictBackgroundSession(server.id, held)
       };
@@ -19145,21 +20011,76 @@ var DEFAULT_READ_BYTES = 64 * 1024, MAX_READ_BYTES = 256 * 1024, DEFAULT_MAX_ENT
       throw this.releaseBackgroundSession(server.id, held), error;
     }
   }
-  openBackgroundSession(server) {
-    let session = this.options.createSession({ server }), entry = {
-      session,
+  openBackgroundSession(server, fingerprint = sshConnectionFingerprint(server)) {
+    let entry = {
+      ...server.jumpHostId === void 0 ? {} : { jumpHostId: server.jumpHostId },
+      session: void 0,
+      lease: void 0,
+      fingerprint,
+      detachClientListeners: void 0,
       inFlight: 0,
       idleTimer: void 0,
       closed: !1,
-      ready: Promise.resolve().then(async () => (await session.connect(), session))
+      ready: Promise.resolve(void 0)
     };
-    return entry.ready.catch(() => this.evictBackgroundSession(server.id, entry)), entry;
+    return entry.ready = (async () => {
+      let lease;
+      try {
+        if (this.options.hub) {
+          if (lease = await this.options.hub.acquire(server), entry.closed)
+            throw lease.release(), lease = void 0, new Error("Background SFTP session was closed before its connection was ready.");
+          entry.lease = lease, this.watchSharedClient(server.id, entry, lease);
+        }
+        let session = this.options.createSession(
+          lease === void 0 ? { server } : { server, lease }
+        );
+        if (entry.session = session, await session.connect(), entry.closed)
+          throw new Error("Background SFTP session was closed before it finished connecting.");
+        return session;
+      } catch (error) {
+        let session = entry.session;
+        if (entry.session = void 0, session !== void 0 && session.dispose(), entry.lease !== void 0) {
+          let held = entry.lease;
+          entry.lease = void 0, held.isReleased || held.release();
+        }
+        throw error;
+      }
+    })(), entry.ready.catch(() => this.evictBackgroundSession(server.id, entry)), entry;
+  }
+  /**
+   * Evict this pooled session when the shared client under it ends.
+   *
+   * `SshConnectionHub` already evicts its own entry on error/close/end, but that only stops
+   * *new* leases. This pool holds one lease and one SFTP channel for up to five idle minutes;
+   * without these listeners a NAT-dropped client stayed cached and every later call failed on
+   * a dead channel until the timer happened to fire.
+   */
+  watchSharedClient(serverId, entry, lease) {
+    let drop = () => this.evictBackgroundSession(serverId, entry), client = lease.client;
+    client.on("error", drop), client.on("close", drop), client.on("end", drop), entry.detachClientListeners = () => {
+      client.off("error", drop), client.off("close", drop), client.off("end", drop);
+    };
   }
   releaseBackgroundSession(serverId, entry) {
     entry.inFlight = Math.max(0, entry.inFlight - 1), !(entry.inFlight > 0 || entry.closed || entry.idleTimer) && (entry.idleTimer = setTimeout(() => this.evictBackgroundSession(serverId, entry), BACKGROUND_IDLE_TTL_MS), entry.idleTimer.unref?.());
   }
   evictBackgroundSession(serverId, entry) {
-    entry.closed || (entry.closed = !0, entry.idleTimer && (clearTimeout(entry.idleTimer), entry.idleTimer = void 0), this.backgroundSessions.get(serverId) === entry && (this.backgroundSessions.delete(serverId), this.roots.delete(`server:${serverId}`), this.clearObservations(`server:${serverId}`)), entry.session.dispose());
+    if (entry.closed)
+      return;
+    entry.closed = !0;
+    try {
+      entry.detachClientListeners?.();
+    } catch {
+    }
+    entry.detachClientListeners = void 0, entry.idleTimer && (clearTimeout(entry.idleTimer), entry.idleTimer = void 0), this.backgroundSessions.get(serverId) === entry && (this.backgroundSessions.delete(serverId), this.roots.delete(`server:${serverId}`), this.clearObservations(`server:${serverId}`));
+    let session = entry.session;
+    entry.session = void 0;
+    try {
+      session?.dispose();
+    } finally {
+      let lease = entry.lease;
+      entry.lease = void 0, lease !== void 0 && !lease.isReleased && lease.release();
+    }
   }
   async withAudit(tool, input, fn2) {
     let started = Date.now();
@@ -20776,6 +21697,46 @@ function formatLocalSource(request) {
 }
 
 // src/platform/dsh/agent.ts
+var AGENT_WARMUP_DELAY_MS = 50;
+function scheduleAgentWarmup(callback, delayMs) {
+  let timer = setTimeout(callback, delayMs);
+  return timer.unref?.(), () => clearTimeout(timer);
+}
+function describeWarmupError(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+function warnWarmup(logger, label, error) {
+  try {
+    logger?.warn(`at-terminal: ${label} warm-up failed: ${describeWarmupError(error)}`);
+  } catch {
+  }
+}
+function runWarmupLoad(loader, label, logger) {
+  try {
+    Promise.resolve(loader()).catch((error) => warnWarmup(logger, label, error));
+  } catch (error) {
+    warnWarmup(logger, label, error);
+  }
+}
+function warmAgentRuntime(options = {}) {
+  let { logger, isDisposed, schedule } = options;
+  if (process.env.VITEST && schedule === void 0) return () => {
+  };
+  let cancelled = !1, cancelTimer = (schedule ?? scheduleAgentWarmup)(() => {
+    if (cancelled) return;
+    try {
+      if (isDisposed?.() === !0) return;
+    } catch {
+      return;
+    }
+    let loadSsh2 = options.loadSsh2 ?? (() => warmSsh2()), loadPolicy = options.loadPolicy ?? (() => createDshPolicyEvaluator().evaluate({ sourceText: "true" }).then(() => {
+    }));
+    runWarmupLoad(loadSsh2, "ssh2", logger), runWarmupLoad(loadPolicy, "command policy", logger);
+  }, AGENT_WARMUP_DELAY_MS);
+  return () => {
+    cancelled = !0, cancelTimer();
+  };
+}
 function resolveDshPolicyAssetDirectory() {
   try {
     let here = typeof __filename < "u" ? dirname2(__filename) : dirname2(fileURLToPath2(import.meta.url)), localAssets = join5(here, "policy-assets");
@@ -20795,7 +21756,7 @@ function createDshPolicyEvaluator() {
   return createTerminalPolicyRuntime(assetDirectory ? { assetDirectory } : {});
 }
 function createDshAgentToolService(options) {
-  let { platform: platform2 } = options, configManager = new ConfigManager(platform2.state, platform2.secrets), hostKeyStore = new HostKeyStore(platform2.state), hostKeyVerifier = {
+  let { platform: platform2 } = options, jumpHostPool = options.jumpHostPool ?? new JumpHostPool(), ownsJumpHostPool = options.jumpHostPool === void 0, configManager = Object.assign(new ConfigManager(platform2.state, platform2.secrets), { jumpHostPool }), hostKeyStore = new HostKeyStore(platform2.state), hostKeyVerifier = {
     async verify(host, port, fingerprint) {
       return await hostKeyStore.check(host, port, fingerprint) === "trusted";
     }
@@ -20804,16 +21765,21 @@ function createDshAgentToolService(options) {
     getCurrentCallContext: options.getCurrentCallContext,
     resolveUserQuestions: options.resolveUserQuestions,
     logger: options.logger
-  }), executor = new RemoteCommandExecutor(configManager, hostKeyVerifier), writeAuthorizer = new SftpWriteAuthorizer({
+  }), sshConnectionHub = options.sshConnectionHub ?? new SshConnectionHub(configManager, hostKeyVerifier), executor = new RemoteCommandExecutor(configManager, hostKeyVerifier, sshConnectionHub), writeAuthorizer = new SftpWriteAuthorizer({
     confirm: (req) => confirmation.confirmSftpWrite(req)
   }), sftp = new SftpAgentService({
     terminalContext,
-    createSession: (target2) => new SftpSession(target2.server, configManager, hostKeyVerifier, { allowSudoFallback: !1 }),
+    // `lease` is present only for background sessions: terminal-bound sessions stay on a
+    // dedicated connection (no lease) so closing a tab cannot affect an agent command.
+    createSession: (target2) => new SftpSession(target2.server, configManager, hostKeyVerifier, {
+      allowSudoFallback: !1,
+      ...target2.lease === void 0 ? {} : { lease: target2.lease }
+    }),
+    hub: sshConnectionHub,
     authorizer: writeAuthorizer,
     resolveBackgroundServer: (serverId) => configManager.getServer(serverId),
     ...options.audit === void 0 ? {} : { audit: options.audit }
-  }), policyEvaluator = options.policyEvaluator ?? createDshPolicyEvaluator(), metricsCollector = options.metricsCollector ?? new HardwareMetricsCollector({ executor }), localMetricsCollector = options.localMetricsCollector ?? new LocalHardwareMetricsCollector(), executionBridge = options.executionBridge ?? new AgentExecutionBridge();
-  return new AgentToolService({
+  }), policyEvaluator = options.policyEvaluator ?? createDshPolicyEvaluator(), metricsCollector = options.metricsCollector ?? new HardwareMetricsCollector({ executor }), localMetricsCollector = options.localMetricsCollector ?? new LocalHardwareMetricsCollector(), executionBridge = options.executionBridge ?? new AgentExecutionBridge(), service = new AgentToolService({
     configManager,
     terminalContext,
     executor,
@@ -20827,6 +21793,44 @@ function createDshAgentToolService(options) {
     ...options.readAuditTail === void 0 ? {} : { auditTail: { readRecent: options.readAuditTail } },
     ...options.resolveClientPresence === void 0 ? {} : { resolveClientPresence: options.resolveClientPresence },
     broadcastMonitor: options.broadcastMonitor
+  }), disposed = !1;
+  return Object.assign(service, {
+    jumpHostPool,
+    sshConnectionHub,
+    warmAgentRuntime: (logger) => warmAgentRuntime({
+      logger,
+      isDisposed: () => disposed,
+      ...options.warmupSchedule === void 0 ? {} : { schedule: options.warmupSchedule },
+      // Warm the evaluator the service actually authorizes with, not the VS Code-layout
+      // dynamic loader (whose `policy-runtime.js` does not exist in `dsh/` and silently
+      // degrades to an unavailable evaluator). One evaluation forces the tree-sitter WASM
+      // to load, so the first real command finds it cached.
+      loadPolicy: () => policyEvaluator.evaluate({ sourceText: "true" }).then(() => {
+      })
+    }),
+    /**
+     * Drop every connection cached for one server after its record changed or was deleted.
+     * Both the background SSH hub and the pooled SFTP sessions key on the old configuration;
+     * leaving either alive would keep using a host/port/key that no longer exists.
+     */
+    evictServer: (serverId) => {
+      try {
+        sftp.disposeServer(serverId);
+      } catch {
+      }
+      try {
+        sshConnectionHub.evictByServer?.(serverId);
+      } catch {
+      }
+    },
+    dispose: () => {
+      disposed = !0;
+      try {
+        sftp.dispose();
+      } catch {
+      }
+      sshConnectionHub.dispose?.(), ownsJumpHostPool && jumpHostPool.dispose();
+    }
   });
 }
 
@@ -20837,7 +21841,11 @@ import { join as join7 } from "node:path";
 // src/agent/AgentAuditLog.ts
 import { appendFile, mkdir as mkdir2, rename, stat } from "node:fs/promises";
 import { dirname as dirname3, join as join6 } from "node:path";
-var AGENT_AUDIT_FILE_NAME = "agent-audit.jsonl", DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024, AgentAuditLog = class {
+var AGENT_AUDIT_FILE_NAME = "agent-audit.jsonl", DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024;
+function isEnoent(error) {
+  return typeof error == "object" && error !== null && error.code === "ENOENT";
+}
+var AgentAuditLog = class {
   filePath;
   channel;
   now;
@@ -20845,6 +21853,14 @@ var AGENT_AUDIT_FILE_NAME = "agent-audit.jsonl", DEFAULT_MAX_FILE_BYTES = 5 * 10
   maxFileBytes;
   /** Serializes appends so concurrent tool calls cannot interleave half-lines. */
   tail = Promise.resolve();
+  /**
+   * Steady-state writes only pay for `appendFile`: the directory is created once per
+   * process, and the file size is tracked in memory between rotations instead of being
+   * re-stat'ed for every audit row.
+   */
+  dirEnsured = !1;
+  /** Estimated byte size of the current audit file; `undefined` until the first stat. */
+  estimatedBytes;
   constructor(options) {
     this.filePath = join6(options.storageDir, AGENT_AUDIT_FILE_NAME), this.channel = options.channel, this.now = options.now ?? Date.now, this.fs = options.fs ?? { mkdir: mkdir2, appendFile, stat, rename }, this.maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
   }
@@ -20855,14 +21871,22 @@ var AGENT_AUDIT_FILE_NAME = "agent-audit.jsonl", DEFAULT_MAX_FILE_BYTES = 5 * 10
       ...entry,
       ...entry.command === void 0 ? {} : { command: redactSensitiveText(entry.command) }
     });
-    this.channel.appendLine(line), this.tail = this.tail.then(async () => {
-      await this.fs.mkdir(dirname3(this.filePath), { recursive: !0 }), await this.rotateIfOversized(), await this.fs.appendFile(this.filePath, `${line}
-`, "utf8");
-    }).catch(() => {
+    this.channel.appendLine(line), this.tail = this.tail.then(() => this.writeLine(`${line}
+`)).catch(() => {
     });
   }
+  async writeLine(data) {
+    this.dirEnsured || (await this.fs.mkdir(dirname3(this.filePath), { recursive: !0 }), this.dirEnsured = !0), await this.rotateIfOversized();
+    try {
+      await this.fs.appendFile(this.filePath, data, "utf8");
+    } catch (error) {
+      if (!isEnoent(error)) throw error;
+      this.dirEnsured = !1, this.estimatedBytes = 0, await this.fs.mkdir(dirname3(this.filePath), { recursive: !0 }), this.dirEnsured = !0, await this.fs.appendFile(this.filePath, data, "utf8");
+    }
+    this.estimatedBytes = (this.estimatedBytes ?? 0) + Buffer.byteLength(data, "utf8");
+  }
   /**
-   * Move the current file aside when the next append would cross the bound.
+   * Move the current file aside before the next append once it has reached the bound.
    *
    * The check and the append run inside the same serialized tail, so two concurrent tool
    * calls cannot both decide to rotate (the second would rename the freshly written file).
@@ -20873,10 +21897,20 @@ var AGENT_AUDIT_FILE_NAME = "agent-audit.jsonl", DEFAULT_MAX_FILE_BYTES = 5 * 10
     if (!Number.isFinite(this.maxFileBytes) || this.maxFileBytes <= 0) return;
     let measure = this.fs.stat, move = this.fs.rename;
     if (measure === void 0 || move === void 0) return;
-    let info2 = await measure.call(this.fs, this.filePath).catch(() => {
-    });
-    info2 === void 0 || info2.size < this.maxFileBytes || await move.call(this.fs, this.filePath, `${this.filePath}.1`).catch(() => {
-    });
+    let info2;
+    if (this.estimatedBytes === void 0 && (info2 = await measure.call(this.fs, this.filePath).catch(() => {
+    }), this.estimatedBytes = info2?.size ?? 0), !(this.estimatedBytes < this.maxFileBytes)) {
+      if (info2 === void 0 && (info2 = await measure.call(this.fs, this.filePath).catch(() => {
+      })), info2 !== void 0 && info2.size < this.maxFileBytes) {
+        this.estimatedBytes = info2.size;
+        return;
+      }
+      if (info2 !== void 0)
+        try {
+          await move.call(this.fs, this.filePath, `${this.filePath}.1`), this.estimatedBytes = 0;
+        } catch {
+        }
+    }
   }
   /** Resolves once every entry recorded so far has been written to disk. */
   async flush() {

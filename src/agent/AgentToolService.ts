@@ -104,6 +104,16 @@ export interface RunRemoteCommandInput {
    */
   preAuthorized?: 'auto-approved' | 'asked';
   /**
+   * The full pre-execute verdict, when the registry stage produced one for exactly these
+   * arguments (PERF-04).
+   *
+   * `preAuthorized` alone only proves *what* the gate concluded; this carries *why* — the
+   * resolved server and the policy verdict — so the body does not have to resolve the
+   * target and run tree-sitter a second time. The signature binds it to one call, one set
+   * of arguments; there is no TTL and no cross-call cache.
+   */
+  preAuthorizedContext?: PreAuthorizedCommandContext;
+  /**
    * Told about output as it arrives, in addition to the buffered result.
    *
    * The background path forwards this into the job's output ring. A foreground caller
@@ -126,6 +136,25 @@ export interface RemoteCommandAuthorizationInput {
   serverId?: string;
   command: string;
   cwd?: string;
+}
+
+/**
+ * The pre-execute verdict as it crosses from the registry stage into the tool body.
+ *
+ * `signature` is produced by `dsh/policy.js#commandSignature` over the raw arguments the
+ * gate saw; the body recomputes the same shape and refuses the context on any difference.
+ * The payload is the *complete* `authorizeCommand()` result, not a summary, because that
+ * is what lets the second evaluation be skipped rather than merely the second dialog.
+ */
+export interface PreAuthorizedCommandContext {
+  decision: 'auto-approved' | 'asked';
+  signature: string;
+  result: {
+    server: ServerConfig;
+    authorization: RemoteCommandAuthorization;
+    resolvedBy: ResolvedBy;
+    candidates?: ServerCandidate[];
+  };
 }
 
 export class AgentToolService {
@@ -216,18 +245,42 @@ export class AgentToolService {
       ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId })
     });
     try {
-      const { server, authorization, resolvedBy } = await this.authorizeCommand({
-        serverId: input.serverId,
-        command,
-        cwd: input.cwd
-      });
+      // One authorization fact source per call (PERF-04): when `tools/pre-execute` already
+      // resolved this exact `(serverId, command, cwd)`, the body consumes that verdict
+      // instead of resolving the target and re-running the policy evaluator. The signature
+      // is recomputed here as well as in the tool layer — a context whose arguments do not
+      // match this call falls back to a fresh evaluation, never to a stale approval.
+      const context = input.preAuthorizedContext;
+      const contextMatches =
+        context !== undefined &&
+        context.result !== undefined &&
+        context.result.server !== undefined &&
+        context.result.authorization !== undefined &&
+        context.signature === authorizationSignature({ serverId: input.serverId, command, cwd: input.cwd }) &&
+        (input.serverId === undefined ||
+          input.serverId === '' ||
+          input.serverId === 'active' ||
+          context.result.server.id === input.serverId);
+      const authorized =
+        contextMatches && context !== undefined
+          ? context.result
+          : await this.authorizeCommand({
+              serverId: input.serverId,
+              command,
+              cwd: input.cwd
+            });
+      const { server, authorization, resolvedBy } = authorized;
       // `pre-execute` either proved the server trusts this command (`auto-approved`) or put
       // the question to the user (`asked`). In both cases the answer is already in, and the
       // check below only decides whether *this* layer has to open a dialog — the
-      // authorization itself is never skipped.
+      // authorization itself is never skipped. When `preAuthorizedContext` was passed and did
+      // not match this call's signature, reject `preAuthorized` too so rewritten arguments
+      // cannot inherit a stale `'asked'` settlement.
+      const allowPreAuthorized = input.preAuthorizedContext === undefined || contextMatches;
       const settled =
-        input.preAuthorized === 'asked' ||
-        (input.preAuthorized === 'auto-approved' && authorization.autoApprove);
+        allowPreAuthorized &&
+        (input.preAuthorized === 'asked' ||
+          (input.preAuthorized === 'auto-approved' && authorization.autoApprove));
       if (!authorization.autoApprove) {
         if (settled) {
           reasonCode = 'user_approved';
@@ -886,6 +939,20 @@ export class AgentToolService {
     }
     return this.dependencies.sftp;
   }
+}
+
+/**
+ * The same normalisation as `dsh/policy.js#commandSignature`, restated for the TypeScript
+ * half. The two must stay character-for-character identical; the tool layer checks the
+ * policy copy first, so a drift here degrades to "context ignored, evaluate again" rather
+ * than to a false match. A shared module would be better, but `dsh/policy.js` is
+ * deliberately import-free so it can be loaded by the registry before any service exists.
+ */
+function authorizationSignature(input: { serverId?: string; command: string; cwd?: string }): string {
+  const serverId = typeof input.serverId === 'string' && input.serverId !== '' ? input.serverId : '';
+  const command = typeof input.command === 'string' ? input.command.trim() : '';
+  const cwd = typeof input.cwd === 'string' && input.cwd !== '' ? input.cwd : '';
+  return JSON.stringify([serverId, command, cwd]);
 }
 
 function auditReasonForError(error: unknown, fallback: string): string {

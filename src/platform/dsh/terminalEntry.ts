@@ -35,8 +35,11 @@
  * own.
  */
 
+import { StringDecoder } from 'node:string_decoder';
+
 import { createDshServerApi, createDshTerminalApi } from './services';
 import type { Platform } from '../../core/ports';
+import type { JumpHostPool } from '../../ssh/JumpHostPool';
 import { pendingPlatformAssembly, platform } from '../../platform/current';
 import { createSshTerminalBackend, type SshConnection } from './terminalBackend/sshBackend';
 
@@ -96,13 +99,46 @@ interface TerminalEvent {
   state?: string;
 }
 
+/** A decoder the Agent PTY face uses to turn raw SSH bytes into text. */
+export interface AgentPtyTextDecoder {
+  write(data: Buffer): void;
+  /** Flush a trailing partial code point; safe to call more than once. */
+  end(): void;
+}
+
+/**
+ * Streaming UTF-8 decode for the Agent PTY face.
+ *
+ * SSH `data` events are arbitrary byte boundaries: a three-byte Chinese character can arrive
+ * as `[... first 2 bytes]` + `[last byte]`, and decoding each chunk independently with
+ * `Buffer.toString('utf8')` would turn both halves into U+FFFD. `StringDecoder` keeps the
+ * incomplete sequence until the next chunk or `end()`.
+ *
+ * Exported as a small seam so the split-packet behaviour can be tested without dialing SSH.
+ */
+export function createAgentPtyTextDecoder(handlers: { output(text: string): void }): AgentPtyTextDecoder {
+  const decoder = new StringDecoder('utf8');
+  return {
+    write(data: Buffer): void {
+      const text = decoder.write(data);
+      if (text.length > 0) handlers.output(text);
+    },
+    end(): void {
+      const text = decoder.end();
+      if (text.length > 0) handlers.output(text);
+    }
+  };
+}
+
 interface TerminalApi {
   open(options: {
     serverId: string;
     rows: number;
     cols: number;
     emit(event: TerminalEvent): void;
+    outputRaw?(data: Buffer): void;
   }): Promise<{ write(data: string): void; close(): void; terminalId: string }>;
+  dispose?(): void;
 }
 
 /**
@@ -171,8 +207,12 @@ interface Prepared {
 async function assemble(): Promise<Prepared> {
   const resolved = await borrowedPlatform();
   const serverApi = createDshServerApi({ platform: resolved, privateKeyDirectory: '' });
+  const sharedPool = (resolved as { jumpHostPool?: JumpHostPool }).jumpHostPool;
   return {
-    api: createDshTerminalApi({ platform: resolved }) as unknown as TerminalApi,
+    api: createDshTerminalApi({
+      platform: resolved,
+      ...(sharedPool === undefined ? {} : { jumpHostPool: sharedPool })
+    }) as unknown as TerminalApi,
     servers: async () => {
       const listed = (await serverApi.list()) as { servers?: ServerRow[] };
       return listed.servers ?? [];
@@ -198,26 +238,45 @@ async function connect(
 ): Promise<SshConnection> {
   const server = resolveServerByName(await prepared.servers(), name);
   assertServerAllowsAgentTerminal(server, prepared.isServerConnected(server.id));
+  // The raw path keeps the exact byte boundaries from ssh2 and decodes them as one stream;
+  // the base64 `emit` branch below only remains for an older services face without outputRaw.
+  const decoder = createAgentPtyTextDecoder(handlers);
+  const flushAndExit = (): void => {
+    decoder.end();
+    handlers.exit({ exitCode: null, signal: null });
+  };
   const session = await prepared.api.open({
     serverId: server.id,
     rows: ROWS,
     cols: COLS,
+    outputRaw(data: Buffer) {
+      decoder.write(data);
+    },
     emit(event) {
       if (event.type === 'output' && typeof event.data === 'string') {
-        // The terminal face base64-encodes output so a byte stream survives JSON; the
-        // registry's `read`/`viewport` contract is text, so decode once, here.
-        handlers.output(Buffer.from(event.data, 'base64').toString('utf8'));
+        // Compatibility fallback: `output` is base64 so a byte stream survives JSON. Decode
+        // the bytes, then feed the *same* streaming decoder so split UTF-8 still assembles.
+        decoder.write(Buffer.from(event.data, 'base64'));
         return;
       }
-      if (event.type === 'status' && event.state === 'closed') {
-        handlers.exit({ exitCode: null, signal: null });
+      if (
+        event.type === 'status' &&
+        (event.state === 'closed' || event.state === 'disconnected')
+      ) {
+        flushAndExit();
+        return;
+      }
+      if (event.type === 'closed') {
+        // An explicit close/dispose boundary: flush before the registry hears the session is
+        // gone, otherwise a trailing partial character would be dropped.
+        flushAndExit();
         return;
       }
       if (event.type === 'error') {
         // A connect failure must reach the spawn caller as a rejection: `start()` waits for a
         // prompt, and an error nobody forwards becomes a 30-second hang that reads exactly
         // like a slow host.
-        handlers.exit({ exitCode: null, signal: null });
+        flushAndExit();
       }
     }
   });
@@ -232,16 +291,37 @@ async function connect(
  */
 export function apply(ctx: {
   inject(names: string[], callback: (scoped: Record<string, unknown>) => void): unknown;
+  effect?(callback: () => void | (() => void), label?: string): unknown;
 }): void {
   ctx.inject(['terminals', 'storageDomain', 'credentials'], (scoped) => {
     const terminals = scoped.terminals as { registerBackend(backend: unknown): () => void } | undefined;
     if (terminals === undefined) return;
     let prepared: Promise<Prepared> | undefined;
+    let resolvedPrepared: Prepared | undefined;
+    let disposed = false;
     const prepare = (): Promise<Prepared> => {
-      prepared ??= assemble();
+      if (disposed) {
+        return Promise.reject(new Error('at-terminal SSH backend has been disposed.'));
+      }
+      if (prepared === undefined) {
+        const pending = assemble()
+          .then((result) => {
+            if (disposed) {
+              result.api.dispose?.();
+              throw new Error('at-terminal SSH backend was disposed while assembling.');
+            }
+            resolvedPrepared = result;
+            return result;
+          })
+          .catch((error: unknown) => {
+            if (prepared === pending) prepared = undefined;
+            throw error;
+          });
+        prepared = pending;
+      }
       return prepared;
     };
-    terminals.registerBackend(
+    const unregister = terminals.registerBackend(
       createSshTerminalBackend({
         type: 'ssh',
         rows: ROWS,
@@ -252,5 +332,22 @@ export function apply(ctx: {
         ) => connect(await prepare(), name, handlers)
       })
     );
+    const cleanup = (): void => {
+      disposed = true;
+      prepared = undefined;
+      try {
+        unregister?.();
+      } catch {}
+      try {
+        resolvedPrepared?.api.dispose?.();
+      } catch {}
+      resolvedPrepared = undefined;
+    };
+    const scopedWithEffect = scoped as { effect?: (fn: () => () => void, label?: string) => void };
+    if (typeof scopedWithEffect.effect === 'function') {
+      scopedWithEffect.effect(() => cleanup, 'at-terminal: ssh backend');
+    } else if (typeof ctx.effect === 'function') {
+      ctx.effect(() => cleanup, 'at-terminal: ssh backend');
+    }
   });
 }

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { clampPosition } from '../../src/platform/dsh/client/views/monitorHud';
 import { needsCommandDisclosure, selectAuditRows } from '../../src/platform/dsh/client/views/monitorAgent';
@@ -31,6 +31,7 @@ const PANE = read('src/platform/dsh/client/views/monitorPane.ts');
 const AGENT = read('src/platform/dsh/client/views/monitorAgent.ts');
 const HARDWARE = read('src/platform/dsh/client/views/monitorHardware.ts');
 const MAIN = read('src/platform/dsh/client/main.ts');
+const CHANNEL = read('src/platform/dsh/client/channel.ts');
 const SHEET = read('src/platform/dsh/client/styles.ts');
 
 /** Body of the **last** rule for a selector — `.att-root` is declared more than once. */
@@ -89,6 +90,36 @@ describe('clampPosition (UI2-08)', () => {
     // edge — the ✕ goes with it. The widget must clamp against `getBoundingClientRect()`.
     expect(HUD).toContain('overlayRef.current?.getBoundingClientRect()');
     expect(HUD).toContain('clampPosition(prev.x, prev.y, box.width, box.height)');
+  });
+
+  it('defaults a first-run capsule to the bottom-right safe area, not under the tab strip', async () => {
+    const { loadSavedPosition } = await import('../../src/platform/dsh/client/views/monitorHud');
+    const storageMap: Record<string, string> = {};
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storageMap[key] ?? null,
+      setItem: (key: string, value: string) => {
+        storageMap[key] = value;
+      }
+    });
+    (globalThis as { window?: unknown }).window = {
+      innerWidth: 1200,
+      innerHeight: 800,
+      localStorage: { getItem: () => null, setItem: () => undefined }
+    };
+    const pos = loadSavedPosition();
+    expect(pos.x).toBeGreaterThan(1200 / 2);
+    expect(pos.y).toBeGreaterThan(56 + 40);
+    expect(pos.x + 420).toBeLessThanOrEqual(1200);
+    expect(pos.y + 40).toBeLessThanOrEqual(800);
+    vi.unstubAllGlobals();
+  });
+
+  it('gives the CPU and MEM chips a data-level for threshold tinting, and a static idle dot', () => {
+    expect(HUD).toContain("'data-level': cpuLevel");
+    expect(HUD).toContain("'data-level': memLevel");
+    expect(HUD).toContain('att-monitor-badge-static-dot');
+    expect(SHEET).toContain("button.att-hud-pill-chip[data-level='warn']");
+    expect(SHEET).toContain("button.att-hud-pill-chip[data-level='error']");
   });
 
   it('pulls a 398px capsule fully inside a 1148px viewport', () => {
@@ -645,5 +676,56 @@ describe('the capsule drags by its handle', () => {
     // The press that clears it must be the window-level one *before* the button exemption —
     // otherwise the first click on ✕ after a drag that released outside the pill is swallowed.
     expect(pressEffect).toContain('if (dragStateRef.current === null) suppressClickRef.current = false;');
+  });
+});
+
+/* ---------------------- 6. visibility-aware polling (PERF-13) ---------------------- */
+
+/**
+ * A hidden browser tab is not a reason to keep probing a remote host.
+ *
+ * Both the HUD (4s) and the monitor page (3s) used a bare `setInterval`, so minimising the app or
+ * switching tabs left a pty busy on the server for a screen nobody could see. PERF-13 adds one
+ * scheduler both surfaces share: `document.hidden` stops the timer, and returning to the tab
+ * triggers one immediate refresh before the cadence resumes. Both also ask for the same server's
+ * metrics while open, so the channel coalesces in-flight requests per `serverId`.
+ *
+ * The scheduler's own tick/pause/resume behaviour needs fake timers and is exercised behaviourally
+ * in `test/platform/dsh/client/monitor.test.ts`. What is asserted here is the wiring — that both
+ * surfaces use it, that the HUD's existing `visible` gate still comes first, and that the RPC
+ * layer keeps the per-server in-flight map that makes the sharing possible.
+ */
+describe('monitor polling follows document visibility (PERF-13)', () => {
+  it('routes the monitor page and the HUD through one visibility-aware scheduler', () => {
+    expect(PANE).toContain('export function startVisibilityAwarePolling');
+    expect(PANE).toContain("doc?.addEventListener('visibilitychange', onVisibilityChange)");
+    expect(PANE).toContain('doc?.hidden === true');
+    expect(PANE).toMatch(/startVisibilityAwarePolling\(\(\) => \{\s*void refresh\(\);\s*\}, 3000\)/);
+    expect(MAIN).toContain("import { startVisibilityAwarePolling } from './views/monitorPane';");
+    expect(MAIN).toContain('startVisibilityAwarePolling(fetchLatest, 4000)');
+  });
+
+  it('keeps the HUD visible gate outermost while adding the tab gate', () => {
+    const poll = MAIN.slice(
+      MAIN.indexOf('// Poll metrics for current activeServerId'),
+      MAIN.indexOf('if (!visible) return null;')
+    );
+    expect(poll).toContain('if (!visible) return;');
+    // The explicit window gate still returns before a scheduler is even created — a closed HUD
+    // must not poll, and a hidden tab adds a second reason rather than replacing the first.
+    expect(poll.indexOf('if (!visible) return;')).toBeLessThan(
+      poll.indexOf('startVisibilityAwarePolling(fetchLatest')
+    );
+  });
+
+  it('shares in-flight metrics requests per server in the channel layer', () => {
+    expect(CHANNEL).toContain('const hardwareMetricsInFlight = new Map<string, Promise<HardwareMetrics>>();');
+    expect(CHANNEL).toMatch(/const key = serverId \?\? '';/);
+    expect(CHANNEL).toContain('if (existing !== undefined) return existing;');
+    expect(CHANNEL).toContain('hardwareMetricsInFlight.delete(key)');
+    // The HUD and the pane both call this same function; the coalescing lives here so neither
+    // caller needs to know about the other.
+    expect(MAIN).toContain('getHardwareMetricsRpc(activeServerId || undefined)');
+    expect(PANE).toContain('getHardwareMetricsRpc(selectedServerId || undefined)');
   });
 });

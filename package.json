@@ -2,19 +2,42 @@
   "name": "@at-series/dsh-at-terminal",
   "displayName": "AT Terminal (DSH)",
   "description": "AT Terminal plugin for DeepSeek Harness (DSH): SSH/SFTP assets and remote SSH terminals.",
-  "version": "0.3.3",
+  "version": "1.0.0",
   "private": true,
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "plugin",
+    "at-terminal",
+    "ssh",
+    "sftp",
+    "terminal"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xwamt/at-terminal-dsh.git"
+  },
+  "homepage": "https://github.com/xwamt/at-terminal-dsh#readme",
+  "bugs": {
+    "url": "https://github.com/xwamt/at-terminal-dsh/issues"
+  },
+  "license": "MIT",
   "engines": {
-    "node": ">=24.9"
+    "node": ">=24.9",
+    "dsh": ">=0.2.1-rc.5 <0.2.2-0 || >=0.2.2-rc.1 <0.2.3-0 || >=0.3.0-rc.1 <0.4.0-0"
   },
   "type": "module",
   "main": "./dsh/index.js",
   "exports": {
     ".": "./dsh/index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./dsh/locale/*.json",
     "./client": "./dsh/client.js",
-    "./package.json": "./package.json"
+    "./terminal-backend": "./dsh/terminal.bundle.js"
   },
   "dsh": {
+    "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
@@ -22,8 +45,12 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-sidebar-right",
-        "@deepseek-ai/dsh-client-shortcuts"
+        "@deepseek-ai/dsh-client-shortcuts",
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-client-ui-file-actions",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
       ]
     }
   },

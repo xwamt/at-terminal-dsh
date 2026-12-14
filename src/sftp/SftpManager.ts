@@ -28,8 +28,17 @@ export interface SftpSessionLike {
   connect(): Promise<void>;
   realpath(path?: string): Promise<string>;
   listDirectory(path: string): Promise<SftpEntry[]>;
-  readFile(path: string, maxBytes: number, offset?: number): Promise<Buffer>;
-  writeFile(path: string, content: Buffer): Promise<void>;
+  readFile(
+    path: string,
+    maxBytes: number,
+    offset?: number,
+    onProgress?: (transferredBytes: number, totalBytes: number) => void
+  ): Promise<Buffer>;
+  writeFile(
+    path: string,
+    content: Buffer,
+    onProgress?: (transferredBytes: number, totalBytes: number) => void
+  ): Promise<void>;
   mkdir(path: string): Promise<void>;
   rename(oldPath: string, newPath: string): Promise<void>;
   deleteFile(path: string): Promise<void>;
@@ -330,9 +339,18 @@ export class SftpManager {
     );
   }
 
-  async readFile(remotePath: string, maxBytes: number, serverId?: string, offset = 0): Promise<Buffer> {
+  async readFile(
+    remotePath: string,
+    maxBytes: number,
+    serverId?: string,
+    offset = 0,
+    onProgress?: (transferredBytes: number, totalBytes: number) => void
+  ): Promise<Buffer> {
     const connection = this.requireConnection(serverId);
-    return await (await this.ensureSession(connection)).readFile(remotePath, maxBytes, offset);
+    const session = await this.ensureSession(connection);
+    return onProgress
+      ? await session.readFile(remotePath, maxBytes, offset, onProgress)
+      : await session.readFile(remotePath, maxBytes, offset);
   }
 
   /**
@@ -348,11 +366,16 @@ export class SftpManager {
    * Invalidated like every other mutator, so the next read of the parent directory reaches
    * the server instead of the 20-second TTL cache.
    */
-  async writeFile(path: string, content: Buffer, serverId?: string): Promise<void> {
+  async writeFile(
+    path: string,
+    content: Buffer,
+    serverId?: string,
+    onProgress?: (transferredBytes: number, totalBytes: number) => void
+  ): Promise<void> {
     try {
       await this.runConnected(
         t('Write {path}', { path }),
-        async (session) => session.writeFile(path, content),
+        async (session) => (onProgress ? session.writeFile(path, content, onProgress) : session.writeFile(path, content)),
         serverId,
         QUIET
       );

@@ -3,14 +3,14 @@
 > **DeepSeek Harness (DSH) 原生 SSH 终端、SFTP 远程文件工作区与 Agent 直连运维套件。**  
 > **Native SSH terminal, SFTP remote file workspace, and direct Agent ops suite for DeepSeek Harness.**
 
-[![DSH Verified](https://img.shields.io/badge/DSH-0.2.2--rc.5_Verified-brightgreen.svg)](#installation--setup--安装与配置)
-[![Test Coverage](https://img.shields.io/badge/tests-103%2F103%20passed%20(1593%20tests)-blue.svg)](#build--verification--构建与验证)
+[![DSH Verified](https://img.shields.io/badge/DSH-0.3.0--rc.1_Verified-brightgreen.svg)](#installation--setup--安装与配置)
+[![Test Coverage](https://img.shields.io/badge/tests-109%2F109%20passed%20(1745%20tests)-blue.svg)](#build--verification--构建与验证)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![GitHub Topics](https://img.shields.io/badge/topics-dsh--plugin-purple.svg)](https://github.com/topics/dsh-plugin)
 
 [English](#english) | [中文说明](#中文说明)
 
-> **Release 0.3.3 (2026-11-23)** — DSH 0.2.2-rc.5 compatibility, concurrency and reliability release: local-host metrics when no SSH server is connected, concurrent-tool scheduling and multi-agent action tracking, recursive multi-hop jump hosts with cycle detection, hardened persistent-terminal admission (`cwd`, SubAgent refusal, per-Agent session cap), long-lived `ssh2` error guards, 5 MiB audit-log rotation and honest metrics/progress reporting. Full notes: [docs/releases/0.3.3.md](docs/releases/0.3.3.md).
+> **Release 1.0.0 (2026-12-14)** — Main-panel workbench release: the AT Terminal entry lives in the left sidebar global panel list (`sidebar.panellist`), the resizable three-column workspace opens in the centre `main` column, and the previous right-sidebar tab surfaces are removed. Full notes: [docs/releases/1.0.0.md](docs/releases/1.0.0.md).
 
 ---
 
@@ -74,8 +74,18 @@ While retaining the mature SSH terminal session engine, SFTP protocol pipeline, 
    - `name` is the server selector (server id first, then label; an ambiguous label is refused rather than guessed), because the official tool takes no `serverId`.
    - Composed as `cordis:group` + `isolate: { terminals: true }`, so a profile without it is byte-for-byte unaffected, and the right-sidebar terminal (a different subsystem) keeps its own registry.
 10. **Settings Page, Trust Library & i18n**:
-   - A settings tab contributed into the host's own shell (Settings → Plugins → AT Terminal): authorization decision stats, the retained audit rows, and the **trust library** of saved SSH host keys with `SHA256:` fingerprints you can compare against `ssh-keygen -lf` (and "forget" per server).
+   - A settings page contributed into the host's own shell (Settings → AT Terminal): authorization decision stats, the retained audit rows, and the **trust library** of saved SSH host keys with `SHA256:` fingerprints you can compare against `ssh-keygen -lf` (and "forget" per server).
    - Approval dialogs follow the system language (English / 简体中文), and the panel's colors come from the host's `--dsw-*` tokens so they track the light/dark theme.
+
+### Main-Panel Workbench (1.0)
+
+- **Left-sidebar entry**: the `AT Terminal` row (`sidebar.panellist`, id `at-terminal`, order `5`) opens the centre `main` workspace; the old right-sidebar AT Terminal tab types and pane/chip seats are gone.
+- **Resizable three-column workspace**: persistent **资产** rail on the left (default 288 px, 200–520 px), multi-tab centre, and embedded **AT Terminal assistant** Agent rail on the right (default 360 px, 260–960 px). Both rails drag, collapse, double-click-reset, and persist their widths under `dsh.at-terminal.layout.v1`; the centre keeps a minimum usable width.
+- **Five centre tab kinds**: the fixed **Assets** home, one **Terminal** tab per connection (same server can open multiple tabs, labelled `server · n`), **File** editor/viewer tabs, **Server form** tabs for create/edit, and a single **Monitor** tab. Tabs support middle-click close, arrow-key switching, connection-status dots, and unsaved-change dots with close confirmation.
+- **Full asset rail**: search with automatic group expansion, collapsible groups, connected-terminal rows, row quick actions, host/local context menus, import/export dialogs, and toasts — replacing the old fullscreen asset manager overlay.
+- **Agent rail and at-ops mode**: the bundle creates the **AT Ops** preset and **at运维** workspace; the rail creates or reuses an at-ops Session in that workspace, with a session-history dropdown, new-conversation action, target-server chip, and the ops safety prompt.
+- **File and asset drafts survive tab switches**: file tabs keep local drafts, dirty markers, `Cmd/Ctrl+S`, stale-version protection via `expectedSize` / `expectedModifiedAt`, and download progress; server-form tabs keep drafts, show a sticky save footer, and confirm unsaved closes.
+- **Responsive and accessible layout**: the three-column shell collapses and clamps at narrow widths, terminal search/status chrome is consolidated into a connection capsule, and the monitor HUD sits in the lower-right with CPU/memory threshold colors.
 
 ### Installation & Setup
 
@@ -115,7 +125,7 @@ cost prompt tokens on every request.
 
 Two ways to add it:
 
-**From the panel (no terminal needed).** *Settings → Plugins → AT Terminal → 持久终端（可选）*
+**From the panel (no terminal needed).** *Settings → AT Terminal → 持久终端（可选）*
 renders one row: **Install** when the package is missing, **启用 / 停用** once it is there, and the
 number of running components when it is active. The install pulls the exact version that pairs with
 the running plugin, from npm.
@@ -136,7 +146,7 @@ backend lives in one place instead of being copied. It borrows this plugin's ser
 credentials and SSH layer; it has none of its own, and `terminal_open` says so if you disable AT
 Terminal afterwards.
 
-Verify it took: **Settings → Plugins → @at-series/dsh-at-terminal-ssh** should list three running
+Verify it took: **Plugins → @at-series/dsh-at-terminal-ssh** should list three running
 components (`dsh-terminal` → `…/terminal-backend` → `dsh-tool-terminal`). Turning it off is the same
 switch: those three rows move together, which is why the capability is a bundle and not three
 independently toggled rows.
@@ -159,7 +169,7 @@ independently toggled rows.
 | `at_terminal_sftp_create_directory` | SFTP | Create a remote directory after write authorization |
 | `at_terminal_sftp_rename` | SFTP | Move or rename a path; source and destination both need write authorization |
 | `at_terminal_sftp_delete` | SFTP | Delete a single file. Directories are refused — use `at_terminal_run_remote_command` with an explicit `rm` for one; the user always confirms |
-| `at_terminal_open_monitor` | UI | Open the monitor — `mode: "hud"` (default) floats it, `mode: "tab"` puts it in the right sidebar; answers `opened: false, reason: "no-client"` when no panel is connected |
+| `at_terminal_open_monitor` | UI | Open the monitor — `mode: "hud"` (default) floats it, `mode: "tab"` opens the AT Terminal main-panel monitor page; answers `opened: false, reason: "no-client"` when no panel is connected |
 | `at_terminal_get_hardware_metrics` | Metrics | Read CPU, memory, disk, network, and top processes for an SSH server, or for the local Host when no server is connected |
 | `at_terminal_get_agent_execution_status` | Audit | Report the live action, recent audits (with `source: file \| memory`), and active transfers |
 | `at_terminal_job_output` | Fallback job reader, registered only when the host's `job_output` is not visible. Reads what a background command has printed since the last read, with `wait` to block until it settles or the budget expires. Each call consumes what it returns |
@@ -186,7 +196,7 @@ independently toggled rows.
 #### 1. DSH Agent 原生直连工具链（无需 MCP 跨进程中转）
 传统的 AI IDE 往往依赖独立的 stdio/HTTP MCP Server 进程进行中转，存在进程通信开销大、状态同步复杂、生命周期脱节的问题。
 - **Cordis 原生接入**：直接在 DSH 宿主上下文（`ctx.tools`）中注册最多 19 个直连工具（默认 18 个，另加可选的 `apply_patch`），覆盖 SSH 服务器、远程命令（含后台作业与作业控制）、终端上下文、10 个 SFTP 操作、硬件指标、Agent 执行状态与监控面板，DSH Agent 可零延迟直接调用。每个工具都会校验参数并返回可操作的错误信息，而不是裸的 JavaScript 异常。
-- **运行期技能与提示词**：通过 `ctx.inject(['skills'])` 注册三个运行期技能（巡检 / 远端编辑 / 故障记录），工具规则集中在一个提示词段里，工具定义体积比逐条描述小 45%。
+- **运行期技能与提示词**：通过 `ctx.inject(['skills'])` 注册四个运行期技能（巡检 / 远端编辑 / 安全变更 / 故障记录），工具规则集中在一个提示词段里，工具定义体积比逐条描述小 45%。
 - **多服务器不猜目标**：同时连着多台服务器时，写类 / 执行类工具没拿到 `serverId` 会直接报错并列出候选（打错机器的写入会返回看起来成功的 `exitCode: 0`）；读类工具仍跟随活动终端，但结果里带 `resolvedBy` 与 `candidates`，事后能查「这次打到哪台、怎么定的」。
 - **后台作业与结果溢出**：`at_terminal_run_remote_command` 支持 `run_in_background`，命令不再占住一轮对话；标准 preset 下模型用宿主的 `job_output` / `job_kill` 取回与停止（只有在没有宿主 job 工具的组装里才会出现插件自带的 `at_terminal_job_*` fallback）。单个结果过大时写入溢出文件并返回 `spillPath`，按偏移分片读取，避免灌爆上下文。
 - **大文件直传**：`at_terminal_sftp_write_file` 新增宿主侧 `localPath`——由宿主进程读本机文件并流式上传，7.3 MB 二进制约 470 ms 完成、远端 sha256 与本地逐字节一致，且**零模型上下文开销**。
@@ -227,6 +237,10 @@ independently toggled rows.
 | **敏感远程写二次确认** | 标题：<br>`⚠️ Sensitive remote write warning`<br>展示：目标敏感文件路径与修改意图 | 针对敏感配置文件（如 `/etc/`、系统服务 unit 等）的 SFTP 覆盖或修改操作，防止误改关键系统环境。 |
 
 #### 6. 原生 WebGL 加速终端与多会话管理
+- **左侧栏入口 + 三栏工作台（1.0）**：入口位于左侧栏「插件」下方，打开中栏 `main` 工作台；左侧为常驻资产栏（搜索、分组、已连接终端、快捷操作、导入导出），中间为「资产 / 终端 / 文件 / 服务器表单 / 监控」多标签区，右侧为 **AT Terminal 助手**（嵌入式 Agent 对话）。两侧栏可拖动、折叠并记忆宽度（`dsh.at-terminal.layout.v1`），标签支持中键关闭、方向键切换、连接状态点和未保存标记；同服务器多终端显示「服务器 · 序号」。
+- **at-ops 助手**：插件安装时自动创建 **at运维模式** 和 **at运维** 工作区，右侧助手在该工作区内创建/复用会话，并支持会话历史下拉切换/新建 at-ops 对话；目标服务器 chip 随当前工作台上下文变化。
+- **文件与资产编辑标签**：SFTP 文件可在中栏打开独立文件标签，保留本地草稿、dirty 标记、`Cmd/Ctrl+S`、冲突检测与下载进度；服务器表单也可作为中心标签打开，保留草稿并确认未保存关闭。
+- **移除旧右侧栏表面**：旧右侧栏 `at-terminal` / `at-terminal-session` / `at-terminal-monitor` 类型及 pane/chip seat 不再注册；右侧栏 docking/splitting/floating 不再支持，浮动监控 HUD 保留。
 - **高性能前端渲染**：基于 `@xterm/xterm` 5.5 及 WebGL 插件，在 DSH 客户端界面流畅渲染海量日志与高频输出。
 - **增强视觉体验**：集成终端语义高亮（Semantic Highlight）、斑马纹交替行底色（Zebra Stripes）、多配色方案对比度自动校正。
 - **多标签会话管理**：原生多会话 Tab 自由切换与断线重连保障。
@@ -237,13 +251,13 @@ independently toggled rows.
 - **监控按钮只给胶囊**：会话头部按钮、终端工具条按钮、资产右键「监控」与 `⌘⇧M` 都只把胶囊显示出来（此前关掉再开也会弹成展开态）；只有 `at_terminal_open_monitor` 这种明确要看窗口的入口才展开。
 - **胶囊可拖动**：六点 grip 是标称把手，胶囊的非按钮区域（内边距、仪表图标、服务器标签）也可以拖动；CPU / 内存 / 展开 / 关闭仍是各自独立的按钮，不会误触发拖动。展开后的窗口仍可按住标题栏拖动、双击标题栏收起。
 - **无连接时看本机**：没有连接任何 SSH 服务器时，监控显示 Host 所在机器的 CPU / 内存 / 磁盘 / 网络——macOS 走 `vm_stat` 与 `netstat`，Windows 走 PowerShell CIM，Linux 走 `/proc`；胶囊上标注「本机」（展开后在目标栏显示「本机 · 平台」），不再显示空胶囊或上一台已关闭资产的数据。
-- **两种呈现**：`at_terminal_open_monitor` 的 `mode: "hud"` 浮窗、`mode: "tab"` 落到右侧栏页签（页签自带目标服务器，不会被「最近连接的那台」顶掉）。
+- **两种呈现**：`at_terminal_open_monitor` 的 `mode: "hud"` 浮窗、`mode: "tab"` 落到左侧「AT Terminal」入口打开的**中栏工作台监控页**（监控页自带目标服务器，不会被「最近连接的那台」顶掉）。
 - **按连接隔离的审计历史**：Agent 执行页默认展示最近 4 条审计，「历史执行」可查看本次连接以来的全部记录，断线或重连后自动重置。`agent-audit.jsonl` 超过 5 MiB 时轮转到 `.1`，而最近记录在首次读文件后会由内存环形缓冲直接应答，HUD 的轮询开销不再随历史增长。
 - **并发执行可见**：多个 Agent / SubAgent 同时执行远程命令时，每个动作按 `actionId` 独立跟踪并带 `agentId` / `sessionId`；Agent 执行页会列出所有进行中的动作，不再让新动作覆盖旧动作。
 - **长内容折叠**：超长命令与容器挂载路径单行省略并提供展开按钮，面板不再出现横向滚动。
 
 #### 8. 设置页（决策统计 / 审计 / 信任库）
-- **宿主原生位置**：设置 → 插件 → **AT Terminal**，是贡献进宿主设置外壳的一个 tab，不另开页面；颜色全部走 `--dsw-*` token，跟随明暗主题，文案中英双字典。
+- **宿主原生位置**：设置 → **AT Terminal**，是贡献进宿主设置外壳的一个页面（`settings.section`），不另开页面；颜色全部走 `--dsw-*` token，跟随明暗主题，文案中英双字典。
 - **决策统计**：最近 50 条授权判定的分布（放行 / 弹窗后确认 / 拒绝），与 Agent 读的是同一批审计行。
 - **信任库**：列出每条已保存的 SSH 主机密钥与 `SHA256:` 指纹（与 `ssh-keygen -lf` 同形可直接比对），可按服务器「忘记」；跳板机或被删服务器的残留密钥会写明原因，而不是给一个按下去没反应的按钮。
 
@@ -259,7 +273,7 @@ independently toggled rows.
 - **准入与工作目录**：Agent 打开的持久终端按后台连接准入——服务器要么允许后台连接，要么已在面板里开着该服务器的终端；SubAgent 一律拒绝（用户看不到它的终端），单个 Agent 最多同时持有 4 个会话；`terminal_open({ cwd })` 会先执行 `cd -- <安全引用后的路径>`，让 shell 从指定目录开始。
 - **隔离而非侵入**：组合成 `cordis:group` + `isolate: { terminals: true }`，不装它的 profile 完全不受影响，装上也不会和右侧栏终端（另一套子系统）抢同一个注册表。
 - **诚实边界**：就绪只认「看到提示符」，否则只能算 `inferred_idle`；`terminal_signal` 直接拒绝（`ssh2` 无 pty 信号通道，改用 `Ctrl+C` 或关闭会话）。
-- **怎么装**：**设置 → 插件 → AT Terminal → 持久终端（可选）** 一行搞定（安装 / 启用 / 停用），或自己装：
+- **怎么装**：**设置 → AT Terminal → 持久终端（可选）** 一行搞定（安装 / 启用 / 停用），或自己装：
   `npm install --save-exact @at-series/dsh-at-terminal-ssh`。**装主插件不会自动带上它**——那会给每个用户的工具表平白加 6 个工具，而工具是要按请求付 prompt token 的。
 
 ---
@@ -269,8 +283,8 @@ independently toggled rows.
 #### 1. 构建产物说明
 执行构建后，将在 `dsh/` 目录中生成供 DSH 运行的完整 bundle 产物：
 - [`dsh/host.bundle.js`](dsh/host.bundle.js)：宿主端核心 Bundle（汇聚 SSH 会话管理器、SFTP 协议引擎、安全策略评估器等）；
-- [`dsh/client.js`](dsh/client.js)：DSH 前端界面 Bundle（侧边栏 Tab 视图、面板与样式），首屏只取这一份；
-- [`dsh/client.xterm.js`](dsh/client.xterm.js)：按需加载的终端渲染 chunk（xterm 及其 addon，约 600 KB），首次打开终端面板才拉取；
+- [`dsh/client.js`](dsh/client.js)：DSH 前端界面 Bundle（主面板工作台、左侧栏入口与样式），首屏只取这一份；
+- [`dsh/client.xterm.js`](dsh/client.xterm.js)：按需加载的终端渲染 chunk（xterm 及其 addon，约 425 KB，比上一版缩小约 31%），首次打开终端面板才拉取；
 - [`dsh/policy-assets/`](dsh/policy-assets/)：安全策略规则库与白名单资产包；
 - [`cordis.patch.yml`](cordis.patch.yml)：DSH 插件规范清单与 Cordis 注入补丁。
 

@@ -439,7 +439,8 @@ ${ROOT_SELECTOR} *, ${ROOT_SELECTOR} *::before, ${ROOT_SELECTOR} *::after { box-
  */
 .att-icon-btn { width: 28px; padding: 0; }
 /* Icons inherit the label colour, so a disabled or danger button colours them for free. */
-.att-icon { display: block; width: 16px; height: 16px; flex: none; }
+.att-icon { display: block; flex: none; }
+.att-icon:not([width]) { width: 16px; height: 16px; }
 .att-content {
   flex: 1 1 auto; min-height: 0; overflow-y: auto;
   padding: 8px 0 8px 8px;
@@ -610,6 +611,7 @@ ${ROOT_SELECTOR} *, ${ROOT_SELECTOR} *::before, ${ROOT_SELECTOR} *::after { box-
   margin-top: 10px; font-size: 11px; line-height: 1.6; max-width: 34ch;
   color: var(--vscode-descriptionForeground); opacity: 0.8;
 }
+.att-statusbar-note { margin-left: auto; color: var(--dsw-alias-state-success-primary); font-size: 11px; white-space: nowrap; }
 .att-statusbar {
   display: flex; gap: 14px; flex-wrap: wrap; align-items: center;
   min-height: 28px;
@@ -743,7 +745,7 @@ ${ROOT_SELECTOR} *, ${ROOT_SELECTOR} *::before, ${ROOT_SELECTOR} *::after { box-
 .att-menu-item:hover, .att-menu-item:focus-visible { background: var(--vscode-list-hoverBackground); }
 .att-menu-item.danger { color: var(--vscode-errorForeground); }
 .att-overlay {
-  position: absolute; inset: 0; z-index: 900;
+  position: fixed; inset: 0; z-index: 1100;
   background: var(--dsw-alias-bg-mask-1);
   display: flex; align-items: flex-start; justify-content: center;
   padding: 36px 16px; overflow: auto;
@@ -810,6 +812,7 @@ ${ROOT_SELECTOR} *, ${ROOT_SELECTOR} *::before, ${ROOT_SELECTOR} *::after { box-
 .att-banner .att-banner-actions { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
 .att-progress-card {
   display: flex; flex-direction: column; gap: 6px;
+  flex-shrink: 0; margin: 8px 8px 0;
   padding: 8px 10px;
   border: 1px solid var(--vscode-panel-border); border-radius: 6px;
   background: var(--vscode-editor-background);
@@ -822,6 +825,7 @@ ${ROOT_SELECTOR} *, ${ROOT_SELECTOR} *::before, ${ROOT_SELECTOR} *::after { box-
   font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .att-progress-meta {
+  font-variant-numeric: tabular-nums;
   flex: 0 0 auto;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px; color: var(--vscode-descriptionForeground);
@@ -1410,6 +1414,7 @@ ${ROOT_SELECTOR} .group-combobox-toggle:hover {
   justify-content: space-between;
   align-items: center;
   font-size: 13px;
+  font-variant-numeric: tabular-nums;
   font-weight: 600;
   color: var(--dsw-alias-label-primary);
   border-bottom: 1px solid var(--dsw-alias-border-l1);
@@ -1443,7 +1448,9 @@ ${ROOT_SELECTOR} .group-combobox-toggle:hover {
 .att-monitor-table {
   width: 100%;
   border-collapse: collapse;
+  table-layout: fixed;
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .att-monitor-table th {
@@ -1635,6 +1642,7 @@ ${ROOT_SELECTOR} .group-combobox-toggle:hover {
  * whole reset — the rest of the geometry is the shared chip shape.
  */
 .att-hud-pill-chip {
+  font-variant-numeric: tabular-nums;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -2003,6 +2011,604 @@ button.att-hud-pill-chip:hover {
 
 @media (prefers-reduced-motion: reduce) {
   .att-tool-row { transition: none; }
+}
+
+/* -------------------------- main-panel workspace ---------------------------- */
+/*
+ * The main panel (main[key='at-terminal']): a logo bar over a three-column grid
+ * — persistent asset rail | terminal canvas | embedded Agent rail. The asset rail
+ * is a navigator, not a page, so the centre never shows a full-width server list.
+ * Every colour is a DSH token; the nested body roots drop the sidebar fill.
+ */
+.att-workspace-root {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  padding-top: var(--dsh-frame-top-clearance, 0px);
+  /* No leading clearance here: when the DSH sidebar collapses, its frame exposes the full
+     main-panel width to this workspace. Padding by the host's leading band leaves an empty
+     strip down the left edge instead of letting the asset rail meet the frame. */
+  container: att-workspace / inline-size;
+}
+.att-workspace-surface {
+  /* The centre tab body is the flex parent the pages assume: .att-page grows with
+     flex: 1 1 auto, but a block parent ignores that and collapses the terminal grid to its
+     intrinsic content height (the symptom was a terminal one line tall, half a glyph clipped). */
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: transparent;
+}
+.att-workspace-surface > .att-page { flex: 1 1 auto; min-height: 0; }
+.att-workspace-logo {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  height: 54px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-base);
+}
+.att-workspace-logo-mark {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border-radius: var(--dsw-radius-md);
+  overflow: hidden;
+}
+/* Brand geometry is media/at-terminal-icon.svg; its four fixed fills become theme tokens here,
+   so the mark follows light/dark instead of shipping a dark navy tile into a light toolbar. */
+.att-brand-chevron { stroke: var(--dsw-alias-state-business-primary); }
+.att-brand-t { stroke: var(--dsw-alias-label-primary); }
+.att-brand-underline { stroke: var(--dsw-alias-state-success-primary); }
+.att-workspace-logo-title { font-size: 13px; font-weight: 650; }
+.att-workspace-logo-sub { color: var(--dsw-alias-label-secondary); font-size: 11px; }
+.att-workspace-logo-spacer { flex: 1; }
+.att-workspace-grid {
+  display: grid;
+  grid-template-columns: 288px 5px minmax(0, 1fr) 5px 360px;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.att-workspace-root.is-resizing,
+.att-workspace-root.is-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+.att-workspace-root.is-resizing .terminal-surface,
+.att-workspace-root.is-resizing .att-chat-body {
+  pointer-events: none;
+}
+.att-resizer {
+  position: relative;
+  width: 5px;
+  min-height: 0;
+  background: transparent;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 4;
+}
+.att-resizer::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+  background: var(--dsw-alias-border-l1);
+  transition: background-color .15s ease, width .15s ease, left .15s ease;
+}
+.att-resizer:hover::before,
+.att-resizer:focus-visible::before,
+.att-resizer.is-active::before {
+  left: 1px;
+  width: 3px;
+  background: var(--dsw-alias-state-business-primary);
+}
+.att-resizer:focus-visible { outline: none; }
+
+/* ------------------------------- asset rail -------------------------------- */
+.att-asset-rail {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--dsw-specific-sidebar-fill);
+}
+.att-rail-head { position: relative; flex: none; padding: 12px 10px 8px; display: flex; flex-direction: column; gap: 8px; }
+.att-rail-title-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.att-rail-title { font-size: 13px; font-weight: 650; white-space: nowrap; }
+.att-rail-count-pill {
+  padding: 1px 6px; border-radius: 99px; background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary); font-size: 10px; flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.att-rail-connected-pill {
+  padding: 1px 6px; border-radius: 99px; background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-state-success-primary); font-size: 10px; white-space: nowrap;
+}
+.att-rail-head-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.att-rail-icon {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--dsw-radius-sm);
+  background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; cursor: pointer;
+}
+.att-rail-icon:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+.att-rail-icon:disabled { opacity: .45; cursor: default; }
+.att-rail-icon:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
+.att-rail-search {
+  width: 100%; height: 30px; border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary);
+  padding: 0 9px; font: inherit; font-size: 12px;
+}
+.att-rail-search:focus-visible, .att-rail-row:focus-visible, .att-rail-primary:focus-visible, .att-rail-group-head:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px;
+}
+.att-rail-notice {
+  flex: none; margin: 0 10px 6px; padding: 5px 8px; border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1); border: 1px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-secondary); font-size: 11px;
+}
+.att-rail-notice-error { flex: none; margin: 0 10px 6px; }
+.att-rail-scroll { flex: 1; min-height: 0; overflow: auto; padding: 0 7px 8px; }
+.att-rail-group { margin-top: 3px; }
+.att-rail-group-head {
+  display: flex; align-items: center; gap: 5px; width: 100%; height: 26px; padding: 0 7px;
+  border: 0; border-radius: var(--dsw-radius-sm); background: transparent; cursor: pointer;
+  color: var(--dsw-alias-label-secondary); font: inherit; font-size: 10.5px; text-align: left;
+}
+.att-rail-group-head:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+.att-rail-chevron { font-size: 9px; flex: none; }
+.att-rail-group-count { margin-left: auto; color: var(--dsw-alias-label-secondary); font-variant-numeric: tabular-nums; }
+.att-rail-row {
+  position: relative;
+  height: 48px; display: flex; align-items: center; gap: 8px; padding: 6px 8px;
+  border-radius: var(--dsw-radius-md); cursor: pointer; outline: none;
+}
+.att-rail-row:hover { background: var(--dsw-alias-bg-layer-2); }
+.att-rail-row[aria-selected='true'] { background: var(--dsw-alias-bg-layer-1); box-shadow: inset 2px 0 0 var(--dsw-alias-state-business-primary); }
+/* The action pair floats over the right edge of the row, and the auth badge only goes
+   invisible (not display:none) while it is shown, so the name/address text never reflows
+   between hover and rest — the 1-2px text jump this replaces was caused by both swaps. */
+.att-rail-row-actions {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .12s ease;
+}
+.att-rail-row:hover .att-rail-row-actions,
+.att-rail-row:focus-within .att-rail-row-actions,
+.att-rail-row[aria-selected='true'] .att-rail-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+.att-rail-row:hover .att-rail-auth,
+.att-rail-row:focus-within .att-rail-auth,
+.att-rail-row[aria-selected='true'] .att-rail-auth {
+  visibility: hidden;
+}
+.att-rail-status { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--dsw-alias-state-idle-primary); }
+.att-rail-status.connected { background: var(--dsw-alias-state-success-primary); }
+.att-rail-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.att-rail-name { font-size: 12px; color: var(--dsw-alias-label-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.att-rail-address { font-family: var(--ds-font-family-code, ui-monospace, monospace); font-size: 10.5px; color: var(--dsw-alias-label-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.att-rail-auth { flex: none; padding: 1px 5px; border: none; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size: 10px; }
+.att-rail-count { flex: none; min-width: 16px; padding: 1px 4px; border-radius: 99px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size: 10px; text-align: center; }
+.att-rail-muted, .att-rail-empty { padding: 16px 8px; color: var(--dsw-alias-label-secondary); font-size: 11px; text-align: center; }
+.att-rail-empty { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 24px 12px; }
+.att-rail-empty-title { color: var(--dsw-alias-label-primary); font-size: 12px; font-weight: 600; }
+.att-rail-empty-copy { color: var(--dsw-alias-label-secondary); font-size: 11px; line-height: 1.5; }
+.att-rail-empty-actions { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; justify-content: center; }
+.att-rail-error { padding: 12px 8px; color: var(--dsw-alias-state-error-primary); font-size: 11px; }
+.att-rail-foot { flex: none; height: 40px; display: flex; align-items: center; gap: 6px; padding: 0 10px; border-top: 1px solid var(--dsw-alias-border-l1); }
+.att-rail-primary { border: 0; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; cursor: pointer; padding: 4px; white-space: nowrap; }
+.att-rail-primary:hover { color: var(--dsw-alias-state-business-primary); }
+.att-rail-summary-hint { color: var(--dsw-alias-label-caption); font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.att-rail-spacer { flex: 1; }
+
+/* ------------------------------ terminal column ----------------------------- */
+.att-terminal-column {
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
+  background: var(--dsw-alias-bg-base);
+}
+.att-terminal-tabs {
+  display: flex; align-items: center; gap: 3px; flex: none; height: 40px;
+  padding: 0 9px; border-bottom: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-base); overflow-x: auto; scrollbar-width: thin;
+}
+.att-workspace-tab-wrap {
+  display: inline-flex; align-items: center; flex: none; height: 28px; padding: 0;
+  border: 1px solid transparent; border-radius: var(--dsw-radius-md); background: transparent;
+}
+/* The capsule belongs to the wrapper so the label, the dirty dot, the status dot and the close
+   button all sit inside one continuous shape instead of the close button hanging outside it. */
+.att-workspace-tab-wrap:hover { background: var(--dsw-alias-bg-layer-2); }
+.att-workspace-tab-wrap.active { background: var(--dsw-alias-bg-layer-1); border-color: var(--dsw-alias-border-l1); }
+.att-workspace-tab-wrap:focus-within { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
+.att-workspace-tab {
+  display: inline-flex; align-items: center; gap: 6px; height: 100%; padding: 0 4px 0 9px;
+  border: 0; border-radius: var(--dsw-radius-md); background: transparent;
+  color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11.5px;
+  white-space: nowrap; cursor: pointer; outline: none;
+}
+.att-workspace-tab:hover { background: transparent; }
+.att-workspace-tab.active { color: var(--dsw-alias-label-primary); }
+.att-workspace-tab:focus-visible, .att-workspace-tab-close:focus-visible, .att-terminal-tab-add:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px;
+}
+.att-workspace-tab-icon { display: inline-flex; align-items: center; flex: none; color: var(--dsw-alias-label-secondary); }
+.att-workspace-tab.active .att-workspace-tab-icon { color: var(--dsw-alias-state-business-primary); }
+.att-workspace-tab-label { max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+.att-workspace-tab-dirty {
+  width: 6px; height: 6px; flex: none; border-radius: 50%;
+  background: var(--dsw-alias-state-warn-primary);
+}
+.att-workspace-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--dsw-alias-state-idle-primary); }
+.att-workspace-dot[data-at-terminal-tab-state='connected'] { background: var(--dsw-alias-state-success-primary); }
+.att-workspace-dot[data-at-terminal-tab-state='connecting'] { background: var(--dsw-alias-state-warn-primary); }
+.att-workspace-dot[data-at-terminal-tab-state='problem'] { background: var(--dsw-alias-state-error-primary); }
+.att-workspace-tab-close {
+  display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px;
+  margin: 0 4px 0 0; padding: 0; border: 0; border-radius: var(--dsw-radius-sm);
+  background: transparent; color: var(--dsw-alias-label-secondary); opacity: .35; cursor: pointer;
+  transition: opacity .12s ease, background-color .12s ease;
+}
+.att-workspace-tab-wrap:hover .att-workspace-tab-close,
+.att-workspace-tab-wrap.active .att-workspace-tab-close,
+.att-workspace-tab-wrap[data-dirty='true'] .att-workspace-tab-close,
+.att-workspace-tab-close:focus-visible { opacity: 1; }
+.att-workspace-tab-close:hover { background: var(--dsw-alias-bg-layer-2); }
+.att-terminal-tab-add { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; flex: none; padding: 0; border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md); background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; cursor: pointer; }
+.att-terminal-tab-add:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+.att-terminal-column > .att-workspace-surface { flex: 1 1 auto; height: auto; min-height: 0; min-width: 0; }
+
+/* ------------------------------- asset detail ------------------------------- */
+.att-asset-detail { flex: 1; min-height: 0; overflow: auto; display: grid; place-items: center; padding: 32px; }
+.att-asset-detail-card {
+  width: min(620px, 86%); border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-bg-layer-1); padding: 22px 24px;
+}
+.att-asset-detail-eyebrow { color: var(--dsw-alias-label-secondary); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; }
+.att-asset-detail-title { margin-top: 8px; font-size: 22px; font-weight: 650; }
+.att-asset-detail-title .att-rail-auth { margin-left: 8px; vertical-align: middle; }
+.att-asset-detail-address { margin-top: 4px; font-family: var(--ds-font-family-code, ui-monospace, monospace); color: var(--dsw-alias-label-secondary); font-size: 11px; }
+.att-asset-detail-meta { display: flex; gap: 16px; margin-top: 12px; color: var(--dsw-alias-label-secondary); font-size: 11px; }
+.att-asset-detail-copy { color: var(--dsw-alias-label-secondary); line-height: 1.7; font-size: 12px; }
+.att-asset-detail-actions { display: flex; gap: 7px; margin-top: 18px; flex-wrap: wrap; }
+.att-asset-detail-empty { display: flex; flex-direction: column; align-items: center; gap: 7px; color: var(--dsw-alias-label-secondary); text-align: center; }
+.att-asset-detail-empty h2 { margin: 0; color: var(--dsw-alias-label-primary); font-size: 18px; }
+.att-asset-detail-empty p { margin: 0; font-size: 12px; }
+
+/* ------------------------------- chat rail ---------------------------------- */
+.att-chat-rail {
+  display: flex; flex-direction: column; min-height: 0; min-width: 0;
+  overflow: hidden;
+  background: var(--dsw-specific-sidebar-fill);
+}
+.att-chat-head { flex: none; display: flex; align-items: center; gap: 7px; height: 40px; padding: 0 10px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.att-chat-title { font-size: 12px; font-weight: 650; white-space: nowrap; }
+.att-chat-mode {
+  padding: 1px 6px; border-radius: 99px; background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-state-business-primary); font-size: 10px; white-space: nowrap;
+}
+.att-chat-sessionbar {
+  display: flex; align-items: center; gap: 6px; flex: 0 0 auto;
+  height: 36px; min-height: 36px; padding: 5px 10px; border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+.att-chat-new:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px;
+}
+.att-chat-new {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; flex: none; padding: 0; border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-md); background: transparent; color: var(--dsw-alias-label-secondary);
+  font: inherit; cursor: pointer;
+}
+.att-chat-new:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+.att-chat-context { margin-left: auto; color: var(--dsw-alias-label-secondary); font-size: 10px; white-space: nowrap; }
+.att-chat-collapse { flex: none; }
+.att-chat-rail > .att-chat-body,
+.att-chat-rail > .att-chat-empty {
+  flex: 1 1 0%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.att-chat-body > *,
+.att-chat-body > [data-slot-factory] > * {
+  flex: 1 1 0%;
+  min-height: 0;
+}
+.att-chat-empty { justify-content: center; align-items: center; gap: 6px; padding: 24px; color: var(--dsw-alias-label-secondary); text-align: center; font-size: 11px; line-height: 1.7; }
+.att-chat-empty-title { color: var(--dsw-alias-label-primary); font-size: 13px; font-weight: 600; }
+
+.att-panel-icon { display: block; }
+.att-panel-icon-active { color: var(--dsw-alias-state-business-primary); }
+
+
+/* ------------------------- workspace refinements (UI3) ------------------------ */
+
+.att-rail-restore {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-height: 0;
+  padding: 12px 0;
+  border: 0;
+  border-right: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-specific-sidebar-fill);
+  color: var(--dsw-alias-label-secondary);
+  cursor: pointer;
+}
+.att-rail-restore-left { border-left: 0; }
+.att-rail-restore-right {
+  border-right: 0;
+  border-left: 1px solid var(--dsw-alias-border-l1);
+}
+.att-rail-restore:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+.att-rail-restore:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+
+/* The live connection target, in place of the disabled <select> the toolbar used to keep. */
+.att-terminal-conn-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 280px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.att-terminal-conn-pill .att-terminal-conn-dot {
+  width: 6px; height: 6px; flex: none; border-radius: 50%;
+  background: var(--dsw-alias-state-success-primary);
+}
+.att-terminal-conn-pill[data-state='connecting'] .att-terminal-conn-dot { background: var(--dsw-alias-state-warn-primary); }
+.att-terminal-conn-pill .att-terminal-conn-target {
+  font-family: var(--ds-font-family-code, ui-monospace, monospace);
+  color: var(--dsw-alias-label-primary);
+  overflow: hidden; text-overflow: ellipsis;
+}
+
+/* The terminal status row is a conditional row inside the workbench: hidden while a healthy
+   connection is up unless the find box is open, shown for connecting/disconnected and search.
+   The :has() selector keeps the DOM contract (data-at-terminal-term-status stays rendered) while the
+   height only exists when it says something. */
+${ROOT_SELECTOR} .att-terminal-column .terminal-shell { grid-template-rows: auto minmax(0, 1fr); }
+/* Explicit placement: hiding the status row with display:none removes it from the grid, and
+   without grid-row: 2 the surface auto-placed into the zero-height first row — a terminal
+   canvas 16px tall (its padding) with the first text line clipped in half. */
+${ROOT_SELECTOR} .att-terminal-column .terminal-shell > .terminal-surface { grid-row: 2; grid-column: 1; }
+${ROOT_SELECTOR} .att-terminal-column .terminal-status { min-height: 32px; }
+${ROOT_SELECTOR} .att-terminal-column .terminal-status[data-at-terminal-term-status='connected']:has(.terminal-find[hidden]) { display: none; }
+
+/* Workbench-scoped override: the reused xterm sheet still carries the old card radius/shadow
+   for the VS Code variant; full-bleed terminal tabs must meet the panel edge cleanly. */
+${ROOT_SELECTOR} .att-workspace-surface .xterm { border-radius: 0; box-shadow: none; }
+
+/* Asset rail search: icon, live match count, and the same 30px control height. */
+.att-rail-search-box { position: relative; display: flex; align-items: center; }
+.att-rail-search-box > .att-rail-search-icon {
+  position: absolute; left: 8px; display: inline-flex; color: var(--dsw-alias-label-caption);
+  pointer-events: none;
+}
+.att-rail-search-box > .att-rail-search { padding-left: 27px; padding-right: 52px; }
+.att-rail-search-count {
+  position: absolute; right: 8px; color: var(--dsw-alias-label-caption);
+  font-size: 10px; font-variant-numeric: tabular-nums; pointer-events: none;
+}
+
+/* The rail's overflow menu (import/export/refresh live here; + and ⋯ remain in the header). */
+.att-rail-head-menu {
+  position: absolute; top: calc(100% + 4px); right: 10px; z-index: 30;
+  min-width: 148px; padding: 4px;
+  border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-shadow-lv2);
+}
+.att-rail-head-menu[hidden] { display: none; }
+.att-rail-menu-item {
+  display: flex; align-items: center; gap: 7px; width: 100%; height: 28px; padding: 0 8px;
+  border: 0; border-radius: var(--dsw-radius-sm); background: transparent;
+  color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; text-align: left; cursor: pointer;
+}
+.att-rail-menu-item:hover { background: var(--dsw-alias-bg-layer-2); }
+.att-rail-menu-item:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+.att-rail-menu-item .att-rail-menu-leading { display: inline-flex; color: var(--dsw-alias-label-secondary); }
+
+/* Bottom toast: floats above the rail footer instead of pushing the list. */
+.att-asset-rail { position: relative; }
+.att-rail-toast {
+  position: absolute; left: 10px; right: 10px; bottom: 48px; z-index: 25;
+  display: flex; align-items: center; gap: 6px; padding: 7px 9px;
+  border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
+  font-size: 11px; box-shadow: var(--dsw-shadow-lv2);
+}
+.att-rail-toast-copy { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.att-rail-toast-close {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; flex: none; padding: 0; border: 0; border-radius: var(--dsw-radius-sm);
+  background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer;
+}
+.att-rail-toast-close:hover { background: var(--dsw-alias-bg-layer-2); }
+.att-rail-toast-close:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
+
+.att-workspace-toast {
+  position: absolute; right: 18px; bottom: 18px; z-index: 60;
+  display: flex; align-items: center; gap: 8px; max-width: min(420px, calc(100% - 36px));
+  padding: 8px 10px;
+  border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary);
+  font-size: 12px; box-shadow: var(--dsw-shadow-lv2);
+}
+.att-workspace-toast-copy { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.att-workspace-toast-close {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; flex: none; padding: 0; border: 0; border-radius: var(--dsw-radius-sm);
+  background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; cursor: pointer;
+}
+.att-workspace-toast-close:hover { background: var(--dsw-alias-bg-layer-2); }
+.att-workspace-toast-close:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
+
+/* Agent rail: target chip + custom session menu (the native <select> could not follow the theme). */
+.att-chat-target {
+  display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 150px;
+  color: var(--dsw-alias-label-secondary); font-size: 10.5px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.att-chat-target-name { color: var(--dsw-alias-label-primary); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.att-chat-session-picker { position: relative; flex: 1; min-width: 0; }
+.att-chat-session-trigger {
+  display: flex; align-items: center; gap: 6px; width: 100%; height: 26px; padding: 0 8px;
+  border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary);
+  font: inherit; font-size: 11px; text-align: left; cursor: pointer;
+}
+.att-chat-session-trigger:hover { background: var(--dsw-alias-bg-layer-2); }
+.att-chat-session-trigger:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
+.att-chat-session-trigger-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att-chat-session-trigger-chevron { display: inline-flex; flex: none; color: var(--dsw-alias-label-secondary); }
+.att-chat-session-menu {
+  position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 30;
+  max-height: 240px; overflow: auto; padding: 4px;
+  border: 1px solid var(--dsw-alias-border-l1); border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: var(--dsw-shadow-lv2);
+}
+.att-chat-session-option {
+  display: flex; align-items: center; gap: 7px; width: 100%; height: 28px; padding: 0 8px;
+  border: 0; border-radius: var(--dsw-radius-sm); background: transparent;
+  color: var(--dsw-alias-label-primary); font: inherit; font-size: 11.5px; text-align: left;
+  cursor: pointer; outline: none;
+}
+.att-chat-session-option:hover,
+.att-chat-session-option[data-active='true'] { background: var(--dsw-alias-bg-layer-2); }
+.att-chat-session-option:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+.att-chat-session-option-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att-chat-session-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--dsw-alias-state-idle-primary); }
+.att-chat-session-dot[data-state='active'] { background: var(--dsw-alias-state-success-primary); }
+
+/* Detail card: 2-column metadata grid + a compact action hierarchy that stays on one line. */
+.att-asset-detail-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 18px; margin-top: 16px;
+}
+.att-asset-detail-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.att-asset-detail-label { color: var(--dsw-alias-label-caption); font-size: 10px; letter-spacing: .04em; text-transform: uppercase; }
+.att-asset-detail-value { color: var(--dsw-alias-label-primary); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.att-asset-detail-value.is-code { font-family: var(--ds-font-family-code, ui-monospace, monospace); font-size: 11px; }
+.att-asset-detail-actions { display: flex; flex-wrap: nowrap; align-items: center; gap: 7px; margin-top: 18px; }
+@container att-workspace (max-width: 900px) {
+  .att-asset-detail-actions { flex-wrap: wrap; }
+  .att-asset-detail-secondary { margin-left: 0; }
+}
+.att-asset-detail-actions > button { flex: none; }
+.att-asset-detail-secondary { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; min-width: 0; }
+.att-asset-detail-secondary > button { padding: 0 8px; height: 26px; white-space: nowrap; }
+
+/* SFTP breadcrumb + drag/drop target. */
+.att-breadcrumbs { display: inline-flex; align-items: center; gap: 2px; min-width: 0; overflow: hidden; }
+.att-breadcrumb {
+  padding: 1px 4px; border: 0; border-radius: var(--dsw-radius-sm); background: transparent;
+  color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11px; cursor: pointer;
+  max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.att-breadcrumb:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+.att-breadcrumb:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
+.att-breadcrumb[aria-current='page'] { color: var(--dsw-alias-label-primary); font-weight: 600; }
+.att-breadcrumb-sep { color: var(--dsw-alias-label-caption); font-size: 10px; }
+${ROOT_SELECTOR} .att-content.is-drop-target { outline: 2px dashed var(--dsw-alias-state-business-primary); outline-offset: -4px; }
+
+/* Auth-card copy must wrap long credential tokens such as SSH_AUTH_SOCK. Without
+   overflow-wrap: anywhere the token is laid out as one unbreakable word and paints through the
+   next card's background. */
+${ROOT_SELECTOR} .att-workspace-surface[data-at-terminal-body='form'] .auth-card-copy {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: normal;
+}
+${ROOT_SELECTOR} .att-workspace-surface[data-at-terminal-body='form'] .auth-card {
+  overflow: hidden;
+}
+
+/* Workbench form overrides: 3 equal auth cards in a wide panel, sticky footer. */
+${ROOT_SELECTOR} .att-workspace-surface[data-at-terminal-body='form'] .server-form-shell { container-type: inline-size; container-name: att-panel; }
+${ROOT_SELECTOR} .att-workspace-surface[data-at-terminal-body='form'] .form-footer {
+  position: sticky; bottom: 0; z-index: 5;
+  background: var(--dsw-alias-bg-base);
+  border-top: 1px solid var(--dsw-alias-border-l1);
+  padding: 10px 0;
+}
+@container att-panel (min-width: 681px) {
+  ${ROOT_SELECTOR} .auth-card-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+/* Numeric surfaces share tabular figures so 3-second polling cannot shift the column width. */
+.att-rail-count-pill,
+.att-rail-group-count,
+.att-hud-pill-chip,
+.att-monitor-table,
+.att-monitor-card-header,
+.att-progress-meta { font-variant-numeric: tabular-nums; }
+
+/* HUD chip thresholds: soft token tints rather than the full-saturation gauge colour. */
+button.att-hud-pill-chip[data-level='warn'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 18%, transparent);
+  color: var(--dsw-alias-state-warn-primary);
+}
+button.att-hud-pill-chip[data-level='error'] {
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 18%, transparent);
+  color: var(--dsw-alias-state-error-primary);
+}
+/* An idle agent is a fact, not an event: a static dot keeps the colour cue without the
+   infinite breathing animation the running/waiting states use. */
+.att-monitor-badge-static-dot {
+  display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor;
+}
+
+@container att-workspace (max-width: 640px) {
+  .att-workspace-logo-sub { display: none; }
+  .att-workspace-tab-label { max-width: 120px; }
 }
 `;
 
