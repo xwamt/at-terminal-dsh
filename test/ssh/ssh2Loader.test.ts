@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { getSsh2 } from '../../src/ssh/ssh2Loader';
+import { getSsh2, warmSsh2 } from '../../src/ssh/ssh2Loader';
 
 const loaderMocks = vi.hoisted(() => ({
   Client: vi.fn()
@@ -21,5 +21,13 @@ describe('getSsh2', () => {
     const second = await getSsh2();
 
     expect(second).toBe(first);
+  });
+
+  it('warms the lazy import without exposing the module value', async () => {
+    await expect(warmSsh2()).resolves.toBeUndefined();
+
+    // Still the same cached module the first real connect will receive.
+    const ssh2 = await getSsh2();
+    expect(ssh2.Client).toBe(loaderMocks.Client);
   });
 });

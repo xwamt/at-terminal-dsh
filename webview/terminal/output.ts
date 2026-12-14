@@ -69,12 +69,24 @@ export function writeTerminalOutputMessage(
   return false;
 }
 
+const FATAL_UTF8_DECODER =
+  typeof TextDecoder === 'function' ? new TextDecoder('utf-8', { fatal: true }) : undefined;
+
 function highlightBytes(bytes: Uint8Array, enabled: boolean): string | undefined {
   if (!enabled) {
     return undefined;
   }
 
-  const text = new TextDecoder().decode(bytes);
+  let text: string;
+  try {
+    text = FATAL_UTF8_DECODER !== undefined
+      ? FATAL_UTF8_DECODER.decode(bytes)
+      : new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    // A multi-byte UTF-8 sequence split across chunks cannot be highlighted safely in
+    // isolation; hand the raw bytes straight to xterm's stateful UTF-8 decoder.
+    return undefined;
+  }
   const highlighted = semanticHighlightText(text);
   return highlighted === text ? undefined : highlighted;
 }

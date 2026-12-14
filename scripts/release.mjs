@@ -4,7 +4,7 @@
  *
  * AT Terminal ships as **two** npm packages that must go out in lockstep:
  *
- *   @at-series/dsh-at-terminal       the plugin (Host services, 17 tools, three panes)
+ *   @at-series/dsh-at-terminal       the plugin (Host services, 19 tools, main-panel workbench)
  *   @at-series/dsh-at-terminal-ssh   the optional composition bundle
  *
  * They are not independent: the bundle references the plugin's SSH backend **by subpath**

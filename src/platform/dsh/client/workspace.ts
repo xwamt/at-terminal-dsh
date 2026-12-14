@@ -30,8 +30,8 @@ export const MONITOR_TAB_ID = 'monitor';
 /** Key for the browser-side workspace record. Versioned so a future shape can migrate. */
 export const WORKSPACE_STORAGE_KEY = 'dsh.at-terminal.workspace.v2';
 
-/** The three internally-rendered workspace surfaces. */
-export type WorkspaceTabKind = 'assets' | 'session' | 'monitor';
+/** The five internally-rendered workspace surfaces. */
+export type WorkspaceTabKind = 'assets' | 'session' | 'file' | 'asset-form' | 'monitor';
 
 /** One workspace tab. `assets` has no extra fields. */
 export interface WorkspaceTab {
@@ -39,10 +39,33 @@ export interface WorkspaceTab {
   readonly kind: WorkspaceTabKind;
   /** session: the SSH server this tab connects to. */
   readonly serverId?: string;
+  /** file: remote file opened from a live session. */
+  readonly sessionId?: string;
+  readonly hostTerminalId?: string;
+  readonly serverLabel?: string;
+  readonly filePath?: string;
+  readonly fileMode?: 'view' | 'edit';
+  /** asset-form: server id being edited, or empty/absent for a new server. */
+  readonly formServerId?: string;
+  readonly formServerLabel?: string;
   /** monitor: the sub-page the agent or user asked for. */
   readonly target?: 'hardware' | 'agent_execution';
   /** monitor: an explicitly named server; empty/absent means the active connection. */
   readonly monitorServerId?: string;
+}
+
+export interface OpenFileTabInput {
+  readonly sessionId: string;
+  readonly hostTerminalId?: string;
+  readonly serverId?: string;
+  readonly serverLabel?: string;
+  readonly path: string;
+  readonly mode: 'view' | 'edit';
+}
+
+export interface OpenAssetFormTabInput {
+  readonly serverId?: string;
+  readonly serverLabel?: string;
 }
 
 /** Immutable snapshot consumed by the workspace view and shortcut commands. */
@@ -70,13 +93,21 @@ export interface WorkspaceStore extends WorkspaceSource {
   ensureAssets(): string;
   /** Open a new session tab for one server. Multiple tabs for one server are allowed. */
   openSession(serverId: string): string;
+  /** Open (or focus) a file editor/viewer tab in the centre workbench. */
+  openFile(input: OpenFileTabInput): string;
+  /** Open (or focus) an asset create/edit form tab in the centre workbench. */
+  openAssetForm(input?: OpenAssetFormTabInput): string;
+  /** Update a file tab's mode or hostTerminalId in place. */
+  updateFileTab(id: string, patch: { mode?: 'view' | 'edit'; hostTerminalId?: string }): void;
+  /** Close any asset-form tabs targeting a deleted server. */
+  closeTabsForAsset(serverId: string): void;
   /** Open the singleton monitor tab, or retarget the one already present. */
   openMonitor(input: { target: 'hardware' | 'agent_execution'; serverId?: string }): string;
   /** Highlight one server in the asset rail (does not open a terminal). */
   selectServer(id: string): void;
   /** Select an existing tab; unknown ids are ignored. */
   selectTab(id: string): void;
-  /** Close a session/monitor tab. The assets tab ignores this call. */
+  /** Close a session/file/asset-form/monitor tab. The assets tab ignores this call. */
   closeTab(id: string): void;
 }
 
@@ -123,7 +154,7 @@ function defaultStorage(): WorkspaceStorage | null {
 const ASSETS_TAB: WorkspaceTab = Object.freeze({ id: ASSETS_TAB_ID, kind: 'assets' });
 
 function isTabKind(value: unknown): value is WorkspaceTabKind {
-  return value === 'assets' || value === 'session' || value === 'monitor';
+  return value === 'assets' || value === 'session' || value === 'file' || value === 'asset-form' || value === 'monitor';
 }
 
 function isTab(value: unknown): value is WorkspaceTab {
@@ -133,6 +164,15 @@ function isTab(value: unknown): value is WorkspaceTab {
   if (!isTabKind(record.kind)) return false;
   if (record.kind === 'session' && (typeof record.serverId !== 'string' || record.serverId === '')) {
     return false;
+  }
+  if (record.kind === 'file') {
+    if (typeof record.sessionId !== 'string' || record.sessionId === '') return false;
+    if (typeof record.filePath !== 'string' || record.filePath === '') return false;
+    if (record.fileMode !== undefined && record.fileMode !== 'view' && record.fileMode !== 'edit') return false;
+  }
+  if (record.kind === 'asset-form') {
+    if (record.formServerId !== undefined && typeof record.formServerId !== 'string') return false;
+    if (record.formServerLabel !== undefined && typeof record.formServerLabel !== 'string') return false;
   }
   if (record.kind === 'monitor') {
     if (record.target !== undefined && record.target !== 'hardware' && record.target !== 'agent_execution') {
@@ -264,6 +304,92 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions = {}): Works
       return tab.id;
     },
 
+    openFile(input) {
+      if (input.sessionId === '' || input.path === '') return snapshot.activeTabId;
+      const existing = snapshot.tabs.find(
+        (tab) => tab.kind === 'file' && tab.sessionId === input.sessionId && tab.filePath === input.path
+      );
+      if (existing !== undefined) {
+        const nextMode = input.mode === 'edit' ? 'edit' : existing.fileMode ?? input.mode;
+        const nextHostId = input.hostTerminalId ?? existing.hostTerminalId ?? '';
+        const nextLabel = input.serverLabel ?? existing.serverLabel;
+        const updated: WorkspaceTab = {
+          ...existing,
+          fileMode: nextMode,
+          hostTerminalId: nextHostId,
+          ...(nextLabel !== undefined ? { serverLabel: nextLabel } : {})
+        };
+        const tabs = snapshot.tabs.map((candidate) => (candidate.id === existing.id ? updated : candidate));
+        commit(tabs, existing.id);
+        return existing.id;
+      }
+      const rawId = newId();
+      const id = rawId.startsWith('session-') ? `file-${rawId.slice('session-'.length)}` : `file-${rawId}`;
+      const tab: WorkspaceTab = {
+        id,
+        kind: 'file',
+        sessionId: input.sessionId,
+        hostTerminalId: input.hostTerminalId ?? '',
+        serverId: input.serverId ?? '',
+        serverLabel: input.serverLabel ?? '',
+        filePath: input.path,
+        fileMode: input.mode
+      };
+      commit([...snapshot.tabs, tab], tab.id);
+      return tab.id;
+    },
+
+    openAssetForm(input = {}) {
+      const targetId = input.serverId ?? '';
+      const existing = snapshot.tabs.find(
+        (tab) => tab.kind === 'asset-form' && (tab.formServerId ?? '') === targetId
+      );
+      if (existing !== undefined) {
+        const nextLabel = input.serverLabel ?? existing.formServerLabel ?? '';
+        if (nextLabel !== (existing.formServerLabel ?? '')) {
+          const updated: WorkspaceTab = { ...existing, formServerLabel: nextLabel };
+          const tabs = snapshot.tabs.map((candidate) => (candidate.id === existing.id ? updated : candidate));
+          commit(tabs, existing.id, targetId !== '' ? targetId : snapshot.selectedServerId);
+        } else {
+          commit(snapshot.tabs, existing.id, targetId !== '' ? targetId : snapshot.selectedServerId);
+        }
+        return existing.id;
+      }
+      const rawId = newId();
+      const id = rawId.startsWith('session-') ? `asset-form-${rawId.slice('session-'.length)}` : `asset-form-${rawId}`;
+      const tab: WorkspaceTab = {
+        id,
+        kind: 'asset-form',
+        formServerId: targetId,
+        formServerLabel: input.serverLabel ?? ''
+      };
+      commit([...snapshot.tabs, tab], tab.id, targetId !== '' ? targetId : snapshot.selectedServerId);
+      return tab.id;
+    },
+
+    updateFileTab(id, patch) {
+      const existing = find(id);
+      if (existing === undefined || existing.kind !== 'file') return;
+      const next: WorkspaceTab = {
+        ...existing,
+        ...(patch.mode !== undefined ? { fileMode: patch.mode } : {}),
+        ...(patch.hostTerminalId !== undefined ? { hostTerminalId: patch.hostTerminalId } : {})
+      };
+      if (next.fileMode === existing.fileMode && next.hostTerminalId === existing.hostTerminalId) return;
+      const tabs = snapshot.tabs.map((candidate) => (candidate.id === id ? next : candidate));
+      commit(tabs, snapshot.activeTabId);
+    },
+
+    closeTabsForAsset(serverId) {
+      if (serverId === '') return;
+      const matching = snapshot.tabs.filter(
+        (tab) => tab.kind === 'asset-form' && tab.formServerId === serverId
+      );
+      for (const tab of matching) {
+        this.closeTab(tab.id);
+      }
+    },
+
     openMonitor(input) {
       const existing = snapshot.tabs.find((tab) => tab.kind === 'monitor');
       const tab: WorkspaceTab = {
@@ -292,7 +418,7 @@ export function createWorkspaceStore(options: WorkspaceStoreOptions = {}): Works
     closeTab(id) {
       const tab = find(id);
       if (tab === undefined || tab.kind === 'assets') return;
-      if (tab.kind === 'session') disposeSessionTab?.(tab);
+      disposeSessionTab?.(tab);
       const remaining = snapshot.tabs.filter((candidate) => candidate.id !== id);
       let active = snapshot.activeTabId;
       if (active === id) {

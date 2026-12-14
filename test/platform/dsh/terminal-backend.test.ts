@@ -1,12 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  BoundedScrollback,
   createSshTerminalBackend,
   looksLikePrompt,
   type SshConnection,
   type SshOutputHandlers
 } from '../../../src/platform/dsh/terminalBackend/sshBackend';
-import { assertServerAllowsAgentTerminal, resolveServerByName } from '../../../src/platform/dsh/terminalEntry';
+import {
+  assertServerAllowsAgentTerminal,
+  createAgentPtyTextDecoder,
+  resolveServerByName
+} from '../../../src/platform/dsh/terminalEntry';
 
 /**
  * The `ssh` PTY backend and its session adapter (S6-02).
@@ -25,7 +30,7 @@ import { assertServerAllowsAgentTerminal, resolveServerByName } from '../../../s
 
 const idle = 20;
 
-function harness(options: { banner?: string | null; pump?: boolean } = {}) {
+function harness(options: { banner?: string | null; pump?: boolean; idleSilenceMs?: number; sendTimeoutMs?: number } = {}) {
   const banner = options.banner === undefined ? 'Last login: Fri Oct 23\nroot@v:~# ' : options.banner;
   let handlers: SshOutputHandlers | undefined;
   const writes: string[] = [];
@@ -46,8 +51,8 @@ function harness(options: { banner?: string | null; pump?: boolean } = {}) {
   });
   const backend = createSshTerminalBackend({
     type: 'ssh',
-    idleSilenceMs: idle,
-    sendTimeoutMs: 400,
+    idleSilenceMs: options.idleSilenceMs ?? idle,
+    sendTimeoutMs: options.sendTimeoutMs ?? 400,
     open
   });
   const feed = (text: string): void => handlers?.output(text);
@@ -345,6 +350,203 @@ describe('looksLikePrompt', () => {
   });
 });
 
+describe('Agent PTY — streaming UTF-8 (PERF-11)', () => {
+  it('decodes a Chinese character whose UTF-8 bytes are split across TCP packets', () => {
+    const texts: string[] = [];
+    const decoder = createAgentPtyTextDecoder({ output: (text) => texts.push(text) });
+    const bytes = Buffer.from('中文测试', 'utf8');
+
+    // '中' is e4 b8 ad: deliver one byte at a time, the way arbitrary TCP boundaries can.
+    decoder.write(bytes.subarray(0, 1));
+    decoder.write(bytes.subarray(1, 2));
+    expect(texts).toEqual([]);
+    decoder.write(bytes.subarray(2));
+
+    expect(texts.join('')).toBe('中文测试');
+    expect(texts.join('')).not.toContain('\uFFFD');
+  });
+
+  it('flushes a trailing incomplete code point when the session decoder ends', () => {
+    const texts: string[] = [];
+    const decoder = createAgentPtyTextDecoder({ output: (text) => texts.push(text) });
+
+    // First two bytes of '中' alone are not a character; StringDecoder holds them back.
+    decoder.write(Buffer.from([0xe4, 0xb8]));
+    expect(texts).toEqual([]);
+
+    decoder.end();
+    // `end()` flushes the dangling bytes (as a replacement character) instead of dropping them.
+    expect(texts.join('')).toContain('\uFFFD');
+  });
+});
+
+describe('ssh backend — prompt fast settle (PERF-11)', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('settles stdin_read after 100ms of silence when the tail is a prompt', async () => {
+    vi.useFakeTimers();
+    const subject = harness({ idleSilenceMs: 350, sendTimeoutMs: 1500 });
+    const ready = subject.ready();
+    await vi.advanceTimersByTimeAsync(150);
+    const session = await ready;
+
+    const operation = session.startSend({ text: 'ls', submit: true });
+    subject.feed('file\nroot@v:~# ');
+    await vi.advanceTimersByTimeAsync(99);
+    expect(operation.settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(operation.settled).toBe(true);
+    expect((await operation.done).waitReason).toBe('stdin_read');
+  });
+
+  it('waits the full 350ms conservative window when the tail is not a prompt, reset by new output', async () => {
+    vi.useFakeTimers();
+    const subject = harness({ idleSilenceMs: 350, sendTimeoutMs: 1500 });
+    const ready = subject.ready();
+    await vi.advanceTimersByTimeAsync(150);
+    const session = await ready;
+
+    const operation = session.startSend({ text: 'tail -f app.log', submit: true });
+    subject.feed('line one\n');
+    await vi.advanceTimersByTimeAsync(90);
+    // New output must push the quiet window out: without a reset the first feed's 350ms
+    // deadline would settle at t=350; with it the window ends 350ms after this second feed.
+    subject.feed('line two\n');
+    await vi.advanceTimersByTimeAsync(260);
+    expect(operation.settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(89);
+    expect(operation.settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(operation.settled).toBe(true);
+    expect((await operation.done).waitReason).toBe('inferred_idle');
+  });
+});
+
+describe('BoundedScrollback — incremental line buffer (PERF-01)', () => {
+  it('evicts whole lines from the head, advances baseLineSeq, and sheds the partial tail exactly once', () => {
+    const buffer = new BoundedScrollback(1024, 3);
+    buffer.append('one\ntwo\nthree\nfour\n');
+
+    // Four complete lines plus the empty trailing line exceed the three-line cap; the oldest
+    // two are evicted, so the first retained sequence is 2 and the requested cursor 0 is stale.
+    expect(buffer.totalLines).toBe(3);
+    expect(buffer.truncated).toBe(true);
+    expect(buffer.sliceFrom(0)).toEqual({
+      text: 'three\nfour\n',
+      nextSeq: 4,
+      nextOffset: 0,
+      truncated: true
+    });
+
+    // A cursor taken now sees only what arrives afterwards, even while the tail line grows.
+    let cursor = buffer.endCursor();
+    buffer.append('five\nsix');
+    const first = buffer.sliceFrom(cursor.seq, cursor.offset);
+    expect(first).toEqual({ text: 'five\nsix', nextSeq: 5, nextOffset: 3, truncated: false });
+    cursor = { seq: first.nextSeq, offset: first.nextOffset };
+    buffer.append('seven\n');
+    expect(buffer.sliceFrom(cursor.seq, cursor.offset)).toEqual({
+      text: 'seven\n',
+      nextSeq: 6,
+      nextOffset: 0,
+      truncated: false
+    });
+  });
+
+  it('keeps only the newest maxBytes of a newline-free over-long line and invalidates old cursors', () => {
+    const buffer = new BoundedScrollback(1024, 100);
+    const marker = '-END-MARKER';
+    buffer.append(`${'a'.repeat(4096)}${marker}`);
+
+    expect(buffer.totalLines).toBe(1);
+    expect(buffer.truncated).toBe(true);
+    const text = buffer.sliceLines(0, buffer.totalLines);
+    // The first overflow trims to exactly the byte cap; the newest marker survives.
+    expect(text.length).toBe(1024);
+    expect(text.endsWith(marker)).toBe(true);
+
+    const stale = buffer.sliceFrom(0);
+    expect(stale.truncated).toBe(true);
+    expect(stale.text.endsWith(marker)).toBe(true);
+
+    // A cursor captured after the trim is still valid and sees only later appends.
+    const cursor = buffer.endCursor();
+    buffer.append('tail');
+    const delta = buffer.sliceFrom(cursor.seq, cursor.offset);
+    expect(delta).toEqual({
+      text: 'tail',
+      nextSeq: 0,
+      nextOffset: cursor.offset + 4,
+      truncated: false
+    });
+  });
+
+  it('trims a 100KB newline-free line at the session byte cap and marks the read truncated', async () => {
+    const subject = harness({ banner: 'root@v:~# ' });
+    const session = await subject.ready();
+    session.feed(`${'x'.repeat(100 * 1024)}-END`);
+
+    const page = session.read({ count: 10 });
+    expect(page.truncated).toBe(true);
+    expect(page.text.length).toBe(64 * 1024);
+    expect(page.text.endsWith('-END')).toBe(true);
+  });
+
+  it('reports truncated on both readOutput() and consume() when the send outruns the session scrollback', async () => {
+    const subject = harness({ banner: 'root@v:~# ' });
+    const session = await subject.ready();
+    const operation = session.startSend({ text: 'cat big.log', submit: true });
+
+    // 12000 lines is well past the session's 64KB/4000-line scrollback, so the send's start
+    // cursor is covered by the head; neither consumer may pretend its view is complete.
+    const lines = Array.from({ length: 12_000 }, (_, index) => `row-${String(index).padStart(5, '0')}`);
+    subject.feed(`${lines.join('\n')}\n`);
+
+    const polled = operation.readOutput();
+    expect(polled.truncated).toBe(true);
+    expect(polled.delta).toContain('row-11999');
+    expect(polled.delta).not.toContain('row-00000');
+    // The background pull advanced only its own cursor; the final viewport is still taken from
+    // the send start and keeps the newest 2000 lines of the retained output.
+    expect(polled.delta.split('\n').length).toBeLessThanOrEqual(2000);
+
+    subject.feed('root@v:~# ');
+    const outcome = await operation.done;
+    expect(outcome.truncated).toBe(true);
+    expect(outcome.viewport).toContain('row-11999');
+    expect(outcome.viewport).not.toContain('row-00000');
+    expect(outcome.viewport.split('\n').length).toBeLessThanOrEqual(2000);
+  });
+
+  it('appends a 10MB stream in ~246B chunks across three buffers in under 50ms', () => {
+    // The pre-PERF-01 path re-split the whole retained text on every chunk for the session,
+    // operation and unread buffers (~2045ms measured). Keep three buffers here so the
+    // regression bound covers that worst case even though the live session now uses one.
+    const buffers = [
+      new BoundedScrollback(64 * 1024, 4000),
+      new BoundedScrollback(48 * 1024, 2000),
+      new BoundedScrollback(48 * 1024, 2000)
+    ];
+    const chunk = `${'x'.repeat(245)}\n`; // 246 bytes including the newline, as measured in PERF-01
+    const chunkCount = Math.ceil((10 * 1024 * 1024) / chunk.length);
+    // Warm the JIT with the same shape before measuring; the bound is about the algorithm,
+    // not about which optimisation tier the first thousand chunks happened to hit.
+    const warmup = new BoundedScrollback(64 * 1024, 4000);
+    for (let index = 0; index < 2000; index += 1) warmup.append(chunk);
+
+    const startedAt = performance.now();
+    for (let index = 0; index < chunkCount; index += 1) {
+      for (const buffer of buffers) buffer.append(chunk);
+    }
+    const elapsed = performance.now() - startedAt;
+    expect(elapsed).toBeLessThan(50);
+  });
+});
+
 describe('resolveServerByName', () => {
   const servers = [
     { id: 'server-1', label: 'Production' },
@@ -436,5 +638,64 @@ describe('terminalEntry — background admission (E1)', () => {
     expect(() => assertServerAllowsAgentTerminal({ id: 'srv-1', label: 'Prod' }, false)).toThrow(
       /open a terminal tab for that server/
     );
+  });
+});
+
+describe('ssh backend — pre-release reliability regressions', () => {
+  it('captures early output arriving before spawn returns and closes connection on abort before start', async () => {
+    const closeSpy = vi.fn();
+    let emitEarly!: { output: (text: string) => void; exit: (info: { exitCode: number | null; signal: string | null }) => void };
+    const backend = createSshTerminalBackend({
+      type: 'ssh',
+      idleSilenceMs: 25,
+      sendTimeoutMs: 500,
+      open: async (_name, handlers) => {
+        emitEarly = handlers;
+        handlers.output('Welcome banner\nroot@host:~$ ');
+        return { write: vi.fn(), close: closeSpy };
+      }
+    });
+
+    const session = await backend.spawn({ sessionId: 'pty-1', type: 'ssh', name: 'srv-1' });
+    expect(session.motd).toContain('Welcome banner');
+    await session.close('done');
+
+    const controller = new AbortController();
+    const abortBackend = createSshTerminalBackend({
+      type: 'ssh',
+      idleSilenceMs: 25,
+      sendTimeoutMs: 500,
+      open: async () => {
+        controller.abort();
+        return { write: vi.fn(), close: closeSpy };
+      }
+    });
+    await expect(abortBackend.spawn({ sessionId: 'pty-2', type: 'ssh', name: 'srv-1', signal: controller.signal })).rejects.toThrow();
+    expect(closeSpy).toHaveBeenCalledTimes(2);
+    void emitEarly;
+  });
+
+  it('does not treat progress percentages like 45% as a shell prompt and preserves UTF-8 on tailBytes truncation', async () => {
+    expect(looksLikePrompt('Downloading... 45%')).toBe(false);
+    expect(looksLikePrompt('Downloading... 100% ')).toBe(false);
+    expect(looksLikePrompt('user@host% ')).toBe(true);
+
+    let handlers!: SshOutputHandlers;
+    const utf8Backend = createSshTerminalBackend({
+      type: 'ssh',
+      idleSilenceMs: 20,
+      sendTimeoutMs: 400,
+      maxReadBytes: 5,
+      open: async (_serverId, next) => {
+        handlers = next;
+        setTimeout(() => next.output('root@v:~# '), 0);
+        return { write: vi.fn(), close: vi.fn() };
+      }
+    });
+    const session = await utf8Backend.spawn({ sessionId: 'pty-3', type: 'ssh', name: 'srv-1' });
+    handlers.output('你好世界\n');
+    const page = session.read({ count: 5 });
+    expect(page.truncated).toBe(true);
+    expect(page.text).not.toContain('\uFFFD');
   });
 });

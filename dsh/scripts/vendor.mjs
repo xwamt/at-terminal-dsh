@@ -56,13 +56,13 @@ const MODULES_DIR = path.join(BUNDLE_DIR, 'node_modules')
 export const VENDORED = Object.freeze([
   Object.freeze({
     name: '@deepseek-ai/schemastery',
-    version: '3.19.0',
-    integrity: 'sha512-bDXoYQa7ghAhmdYD5VPlzKxEzJV/aKkz5l4V5h1u06z8GAPN1ROewSjvR9WiXhpa52E9fng8lpH5QdCRIQgnyQ=='
+    version: '3.20.0',
+    integrity: 'sha512-5jjK2uORfj3SK+mcoK+4gBCIDxuoL1mI3BQ5IDoAgRBQE98Znuxg6CBsyJAebuQY5iVbRfACFzggUg7qVW9B+Q=='
   }),
   Object.freeze({
     name: '@deepseek-ai/cosmokit',
-    version: '1.9.0',
-    integrity: 'sha512-5O1S53mZiJyZYcvxxD0Qv1EY7qFPSxbGyD8CbVK6gw7W9FvcXZj2YIX1ZkOqyQQ3Xt2rFkZDHJv0+V3Zmmp8CA=='
+    version: '1.10.0',
+    integrity: 'sha512-VsMEVAWWunVrksLYkVQAsfi/HXRswXaxzW3uP2ChLbTE6KWWXC9TbLYab3mYH2Mjrt10eIpN/+8HjhK22FQ8EQ=='
   })
 ])
 

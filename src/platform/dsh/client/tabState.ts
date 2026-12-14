@@ -32,7 +32,8 @@
  * a bound would keep every draft of a long session alive.
  */
 
-import type { FormModel } from './models';
+import React from 'react';
+import type { FormModel, SftpFilePaneState } from './models';
 
 /** Everything 资产 keeps across a body unmount. Password is always blank here. */
 export interface AssetsTabState {
@@ -52,9 +53,24 @@ export interface SftpTabState {
   scrollTop: number;
 }
 
+/** Draft state for an open `asset-form` workspace tab across tab switches. */
+export interface AssetFormTabState {
+  /** Draft form (`password` is omitted/blanked for security, or kept only in memory? Blanked like AssetsTabState). */
+  form: FormModel;
+  baseline: FormModel;
+  dirty: boolean;
+}
+
+/** Draft state for an open `file` editor tab across tab switches. */
+export interface FileEditorTabState {
+  pane: SftpFilePaneState;
+}
+
 interface Bucket {
   assets?: AssetsTabState;
   sftp?: SftpTabState;
+  assetForm?: AssetFormTabState;
+  file?: FileEditorTabState;
 }
 
 const MAX_TABS = 32;
@@ -117,6 +133,70 @@ export function saveSftpState(key: string, state: SftpTabState): void {
   target.sftp = state;
 }
 
+export function readAssetFormState(key: string): AssetFormTabState | undefined {
+  return buckets.get(key)?.assetForm;
+}
+
+export function saveAssetFormState(key: string, state: AssetFormTabState): void {
+  const target = bucket(key);
+  if (target === null) return;
+  target.assetForm = {
+    form: draftForm(state.form),
+    baseline: draftForm(state.baseline),
+    dirty: state.dirty
+  };
+}
+
+export function readFileEditorState(key: string): FileEditorTabState | undefined {
+  return buckets.get(key)?.file;
+}
+
+export function saveFileEditorState(key: string, state: FileEditorTabState): void {
+  const target = bucket(key);
+  if (target === null) return;
+  target.file = state;
+}
+
+/* ----------------------------- dirty tab tracking ---------------------------- */
+
+const dirtyTabs = new Set<string>();
+const dirtyListeners = new Set<() => void>();
+
+function emitDirty(): void {
+  for (const listener of [...dirtyListeners]) {
+    try {
+      listener();
+    } catch {
+      // Ignore broken listeners.
+    }
+  }
+}
+
+export function setTabDirty(key: string, dirty: boolean): void {
+  if (key === '') return;
+  const has = dirtyTabs.has(key);
+  if (dirty === has) return;
+  if (dirty) dirtyTabs.add(key);
+  else dirtyTabs.delete(key);
+  emitDirty();
+}
+
+export function isTabDirty(key: string): boolean {
+  return key !== '' && dirtyTabs.has(key);
+}
+
+export function useTabDirty(key: string): boolean {
+  const [, bump] = React.useReducer((value: number) => value + 1, 0);
+  React.useEffect(() => {
+    const listener = (): void => bump();
+    dirtyListeners.add(listener);
+    return () => {
+      dirtyListeners.delete(listener);
+    };
+  }, []);
+  return isTabDirty(key);
+}
+
 /**
  * Drop a tab's bucket. Called from the frame's close handler for each tab kind, and on unload.
  *
@@ -124,21 +204,34 @@ export function saveSftpState(key: string, state: SftpTabState): void {
  * and they are different `key`s anyway — the argument is there so a future shared key cannot
  * clear a neighbour by accident.
  */
-export function clearTabState(key: string, kind?: 'assets' | 'sftp'): void {
+export function clearTabState(key: string, kind?: 'assets' | 'sftp' | 'assetForm' | 'file'): void {
   if (key === '') return;
   if (kind === undefined) {
     buckets.delete(key);
+    setTabDirty(key, false);
     return;
   }
   const existing = buckets.get(key);
   if (existing === undefined) return;
   delete existing[kind];
-  if (existing.assets === undefined && existing.sftp === undefined) buckets.delete(key);
+  if (kind === 'assetForm' || kind === 'file') setTabDirty(key, false);
+  if (
+    existing.assets === undefined &&
+    existing.sftp === undefined &&
+    existing.assetForm === undefined &&
+    existing.file === undefined
+  ) {
+    buckets.delete(key);
+  }
 }
 
 /** Every bucket. For the plugin-unload path, where nothing survives its own teardown. */
 export function clearAllTabState(): void {
   buckets.clear();
+  if (dirtyTabs.size > 0) {
+    dirtyTabs.clear();
+    emitDirty();
+  }
 }
 
 /** How many tabs currently hold state. Exposed for the tests' leak check, not for the UI. */

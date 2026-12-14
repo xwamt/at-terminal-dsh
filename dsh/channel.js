@@ -520,6 +520,17 @@ export function registerChannel(ctx, options) {
     }
   }
 
+  function createSftpProgressReporter(transferId, kind) {
+    if (typeof transferId !== 'string' || transferId === '') return undefined
+    let lastEmit = 0
+    return ({ loaded, total, percent }) => {
+      const now = Date.now()
+      if (loaded < total && now - lastEmit < 100) return
+      lastEmit = now
+      broadcastSse('sftp-progress', { transferId, kind, loaded, total, percent })
+    }
+  }
+
   activeBroadcaster = broadcastSse
   disposers.push(() => {
     if (activeBroadcaster === broadcastSse) activeBroadcaster = null
@@ -1003,7 +1014,11 @@ export function registerChannel(ctx, options) {
 
     /** One file's bytes, base64, for the browser to save to disk. */
     'sftp.download'(params = {}) {
-      return requireSftp().download({ path: params.path, terminalId: params.terminalId })
+      return requireSftp().download({
+        path: params.path,
+        terminalId: params.terminalId,
+        onProgress: createSftpProgressReporter(params.transferId, 'download')
+      })
     },
 
     /** Write a browser-held file to one remote path; an existing one needs `overwrite`. */
@@ -1012,7 +1027,8 @@ export function registerChannel(ctx, options) {
         path: params.path,
         base64: params.base64,
         terminalId: params.terminalId,
-        overwrite: params.overwrite
+        overwrite: params.overwrite,
+        onProgress: createSftpProgressReporter(params.transferId, 'upload')
       })
     },
 
@@ -1311,13 +1327,22 @@ export function registerChannel(ctx, options) {
             while (chunksSent < totalChunks && !aborted) {
               const payloadBytes = Math.min(chunkBytes, bytes - chunksSent * chunkBytes)
               const chunk = buildChunk(chunksSent, payloadBytes, chunkBytes)
-              if (mode === 'drain' && !res.write(chunk)) {
-                // True backpressure: wait until the socket accepts more bytes.
+              const ok = res.write(chunk)
+              if (mode === 'drain' && !ok && !aborted) {
+                // True backpressure: wait until the socket accepts more bytes or closes.
                 // This is the pause the echo-terminal gauge is measuring.
                 drains += 1
-                await new Promise((resolve) => res.once('drain', resolve))
-              } else {
-                res.write(chunk)
+                await new Promise((resolve) => {
+                  const done = () => {
+                    res.off('drain', done)
+                    res.off('close', done)
+                    res.off('error', done)
+                    resolve()
+                  }
+                  res.once('drain', done)
+                  res.once('close', done)
+                  res.once('error', done)
+                })
               }
               written += chunk.length
               chunksSent += 1
@@ -1450,8 +1475,9 @@ export function registerChannel(ctx, options) {
 
 /* --------------------------- websocket frame plumbing -------------------------- */
 
-function sendWsFrame(socket, opcode, payloadString) {
-  const payload = Buffer.from(payloadString, 'utf8')
+function sendWsFrame(socket, opcode, payloadInput) {
+  if (socket.destroyed || socket.writableEnded) return
+  const payload = Buffer.isBuffer(payloadInput) ? payloadInput : Buffer.from(payloadInput, 'utf8')
   const length = payload.length
   let header
   if (length < 126) {
@@ -1472,6 +1498,59 @@ function sendWsFrame(socket, opcode, payloadString) {
 
 function sendWsJson(socket, message) {
   sendWsFrame(socket, 1, JSON.stringify(message))
+}
+
+/**
+ * Send one already-encoded RFC 6455 binary frame (FIN + opcode 0x82).
+ *
+ * Kept separate from `sendWsFrame` because that one takes a UTF-8 string: re-encoding PTY bytes
+ * through a JS string is exactly the corruption the binary path exists to avoid. The length
+ * header is built here rather than through a library so the Hot Host has no new dependency.
+ */
+function sendWsBinary(socket, payload) {
+  if (socket.destroyed || socket.writableEnded) return
+  const length = payload.length
+  let header
+  if (length < 126) {
+    header = Buffer.from([0x82, length])
+  } else if (length < 65536) {
+    header = Buffer.alloc(4)
+    header[0] = 0x82
+    header[1] = 126
+    header.writeUInt16BE(length, 2)
+  } else {
+    header = Buffer.alloc(10)
+    header[0] = 0x82
+    header[1] = 127
+    header.writeBigUInt64BE(BigInt(length), 2)
+  }
+  socket.write(Buffer.concat([header, payload]))
+}
+
+/** Frame-type byte for terminal output in the binary channel: `[0x01][idLen][UTF-8 id][bytes]`. */
+const TERMINAL_BINARY_OUTPUT_FRAME = 0x01
+
+/**
+ * Encode and send one `terminal.output` event as a binary frame.
+ *
+ * `data` is either the base64 string the legacy JSON path carries (the fallback when the
+ * service has no raw tap) or the `Buffer` a service-level `outputRaw` handed over directly.
+ * The raw form is the fast path: base64 exists only because a JSON string cannot carry
+ * arbitrary bytes, so a same-process consumer should never pay that round trip. `id` may be
+ * a pre-encoded `Buffer` for the same reason. The id must fit the one-byte length field;
+ * `false` means "cannot frame this, use the JSON fallback", never "sent".
+ */
+function sendTerminalOutputBinary(socket, id, data) {
+  const idBytes = Buffer.isBuffer(id) ? id : Buffer.from(String(id), 'utf8')
+  if (idBytes.length > 255) return false
+  const dataBytes = Buffer.isBuffer(data) ? data : Buffer.from(data, 'base64')
+  const payload = Buffer.allocUnsafe(2 + idBytes.length + dataBytes.length)
+  payload[0] = TERMINAL_BINARY_OUTPUT_FRAME
+  payload[1] = idBytes.length
+  idBytes.copy(payload, 2)
+  dataBytes.copy(payload, 2 + idBytes.length)
+  sendWsBinary(socket, payload)
+  return true
 }
 
 /**
@@ -1517,13 +1596,13 @@ function onWsData(_ctx, socket, session, data, dispatchText, dispatchBinary) {
     }
 
     if (opcode === 0x9) {
-      if (fin) sendWsFrame(socket, 0xa, payload.toString('utf8')) // ping → pong
+      if (fin) sendWsFrame(socket, 0xa, payload) // ping → pong
       continue
     }
     if (opcode === 0xa) continue // pong: peer alive
     if (opcode === 0x8) {
       if (fin) {
-        sendWsFrame(socket, 0x8, '\u0003\xe8')
+        sendWsFrame(socket, 0x8, Buffer.from([0x03, 0xe8]))
         socket.end()
       }
       continue
@@ -1556,11 +1635,13 @@ function onWsData(_ctx, socket, session, data, dispatchText, dispatchBinary) {
 /**
  * Terminal messages on the same socket as the flow-control pair.
  *
- * `terminal.*` is the only place the wire carries remote output, and it carries it as
- * **base64**: a PTY stream is arbitrary bytes, and a JSON string would corrupt anything
- * that is not valid UTF-8 on its own — a split multi-byte sequence being the obvious
- * case. Keystrokes travel the other way as plain text, because a keyboard always produces
- * a JavaScript string.
+ * `terminal.*` is the only place the wire carries remote output. By default it carries it as
+ * **base64**: a PTY stream is arbitrary bytes, and a JSON string would corrupt anything that is
+ * not valid UTF-8 on its own — a split multi-byte sequence being the obvious case. A client may
+ * opt into `binaryOutput` on `terminal.open`, after which output travels as RFC 6455 0x82
+ * binary frames (`[0x01][idLen][UTF-8 id][raw bytes]`), skipping the base64 tax without changing
+ * the order of frames. Keystrokes travel the other way as plain text, because a keyboard always
+ * produces a JavaScript string.
  *
  * `terminal.pause` is what lets the terminal survive `yes`: it calls through to the SSH
  * session's own `pauseOutput`/`resumeOutput`, so a renderer that cannot keep up applies
@@ -1590,6 +1671,29 @@ function handleTerminalMessage(ctx, socket, session, sessionSeq, message, env) {
     // keeps the **last** error it receives, so a trailing `connect-failed` replaced the
     // coded refusal and took its fingerprint with it — leaving the user staring at
     // "Host denied (verification failed)" with no way to accept the key.
+    /*
+     * PERF-10 capability negotiation. Only a client that asked for `binaryOutput` gets binary
+     * frames; everyone else — including an old client against this Host — keeps the JSON base64
+     * path byte-for-byte. The flag is per terminal open, captured in this emit closure.
+     */
+    const binaryOutput = message.binaryOutput === true
+    // Pre-encoded once: both the raw tap and the legacy emit path frame the same id, and the
+    // UTF-8 byte length is what the one-byte length field bounds.
+    const binaryIdBytes = Buffer.from(String(id), 'utf8')
+    const binaryCapable = binaryOutput && binaryIdBytes.length <= 255
+    /**
+     * Zero-copy output tap for the binary path. `services.ts` batches PTY chunks into one
+     * `Buffer` per 6 ms window; handing that Buffer straight to the frame builder avoids the
+     * base64 encode/decode pair the old `terminal.output` event necessarily carried. Ordering
+     * is preserved because `sendWsBinary` writes synchronously from the same callback that
+     * would have emitted the JSON frame.
+     */
+    const outputRaw = binaryCapable
+      ? (data) => {
+          if (socket.destroyed || socket.writableEnded) return
+          sendTerminalOutputBinary(socket, binaryIdBytes, data)
+        }
+      : undefined
     let reportedCodedError = false
     const emit = (event) => {
       // The namespace is added here, not by the service: the generic frames on this socket
@@ -1597,14 +1701,29 @@ function handleTerminalMessage(ctx, socket, session, sessionSeq, message, env) {
       // protocol-level one. Prefixing keeps both readable off one socket.
       // The socket can go away mid-connect; dropping is correct here because the close
       // handler disposes the session either way.
-      if (socket.destroyed) return
+      if (socket.destroyed || socket.writableEnded) return
       if (event.type === 'error') reportedCodedError = true
+      /*
+       * Decode base64 and write the binary frame **synchronously** inside this emit. `socket.write`
+       * preserves call order, so a binary output frame and the JSON status/error frames around it
+       * reach the browser in exactly the order the PTY produced them — the same guarantee the
+       * all-JSON path had.
+       */
+      if (event.type === 'output' && binaryOutput && typeof event.data === 'string') {
+        if (sendTerminalOutputBinary(socket, id, event.data)) return
+      }
       sendWsJson(socket, { ...event, type: `terminal.${event.type}`, id, seq: sessionSeq })
     }
     // Placeholder so a second `terminal.open` with the same id cannot race this one.
     session.terminals.set(id, { opening: true })
     api
-      .open({ serverId: message.serverId, rows: message.rows, cols: message.cols, emit })
+      .open({
+        serverId: message.serverId,
+        rows: message.rows,
+        cols: message.cols,
+        emit,
+        ...(outputRaw === undefined ? {} : { outputRaw })
+      })
       .then((terminal) => {
         const existing = session.terminals.get(id)
         if (existing === undefined || socket.destroyed) {
@@ -1790,9 +1909,7 @@ async function runWsSpike(ctx, socket, session, message) {
     }
     const payloadBytes = Math.min(chunkBytes, bytes - seq * chunkBytes)
     const chunk = buildChunk(seq, payloadBytes, chunkBytes)
-    const header = Buffer.from([0x82])
-    header.set(lengthHeader(chunk.length))
-    socket.write(Buffer.concat([header, chunk]))
+    sendWsBinary(socket, chunk)
     sent += 1
     if (sent % 512 === 0 && !socket.destroyed) {
       await new Promise((resolve) => setImmediate(resolve))

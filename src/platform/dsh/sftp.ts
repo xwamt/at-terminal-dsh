@@ -2,6 +2,7 @@ import { ConfigManager } from '../../config/ConfigManager';
 import type { ServerConfig } from '../../config/schema';
 import type { Platform } from '../../core/ports';
 import { HostKeyStore } from '../../ssh/HostKeyStore';
+import type { JumpHostPool } from '../../ssh/JumpHostPool';
 import type { HostKeyVerifier } from '../../ssh/SshConnectionConfig';
 import { safePreviewName } from '../../sftp/RemotePath';
 import { SftpManager, type SftpSessionLike } from '../../sftp/SftpManager';
@@ -166,7 +167,12 @@ export interface DshSftpApi extends DshTerminalObserver {
   ): Promise<DshSftpWriteResult>;
 
   /** Move one file's bytes to the caller, base64-encoded. */
-  download(request: SftpTerminalScope & { path: string }): Promise<DshSftpFileBytes>;
+  download(
+    request: SftpTerminalScope & {
+      path: string;
+      onProgress?: (progress: { loaded: number; total: number; percent: number }) => void;
+    }
+  ): Promise<DshSftpFileBytes>;
 
   /**
    * Write bytes the caller holds to one remote path.
@@ -176,7 +182,12 @@ export interface DshSftpApi extends DshTerminalObserver {
    * panel gets to do quietly.
    */
   upload(
-    request: SftpTerminalScope & { path: string; base64: string; overwrite?: boolean }
+    request: SftpTerminalScope & {
+      path: string;
+      base64: string;
+      overwrite?: boolean;
+      onProgress?: (progress: { loaded: number; total: number; percent: number }) => void;
+    }
   ): Promise<DshSftpWriteResult>;
 
   /** Create an empty file at one remote path. */
@@ -185,6 +196,10 @@ export interface DshSftpApi extends DshTerminalObserver {
   /** Delete a file or directory at one remote path. */
   delete(request: SftpTerminalScope & { path: string }): Promise<{ deleted: true; path: string }>;
 
+  /** Drop pooled SFTP sessions bound to a server (or its jump host), without clearing UI tracking. */
+  evictServer?(serverId: string): void;
+  /** Drop all pooled SFTP sessions, e.g. after forgetting host keys. */
+  evictAll?(): void;
   /** Release the manager and every SFTP connection it holds. Idempotent. */
   dispose(): void;
 }
@@ -284,6 +299,8 @@ export interface DshSftpApiOptions {
    * face takes an injectable id generator for the same reason.
    */
   readonly createSession?: DshSftpSessionFactory;
+  /** Shared jump-host tunnel pool from the host composition. */
+  readonly jumpHostPool?: JumpHostPool;
 }
 
 /** Codes this face throws. The browser half has copy for each. */
@@ -347,8 +364,11 @@ function isConnectFailure(error: unknown): boolean {
 // The face
 // ---------------------------------------------------------------------------
 
-export function createDshSftpApi({ platform, createSession }: DshSftpApiOptions): DshSftpApi {
-  const configManager = new ConfigManager(platform.state, platform.secrets);
+export function createDshSftpApi({ platform, createSession, jumpHostPool }: DshSftpApiOptions): DshSftpApi {
+  const configManager = Object.assign(
+    new ConfigManager(platform.state, platform.secrets),
+    jumpHostPool === undefined ? {} : { jumpHostPool }
+  );
   const hostKeyStore = new HostKeyStore(platform.state);
 
   /**
@@ -395,6 +415,23 @@ export function createDshSftpApi({ platform, createSession }: DshSftpApiOptions)
   const tracked = new Map<string, { presence: DshTerminalPresence; connected: boolean }>();
   /** The terminal the tree is currently following. */
   let followedId: string | undefined;
+  /**
+   * Serializes operations against `SftpManager` because it owns a single `activeTerminalId`
+   * pointer and a shared `refusal` slot. Concurrent multi-tab RPCs would otherwise switch
+   * `activeTerminalId` mid-flight between `stat()` and `writeFile()`/`readFile()`.
+   */
+  let opQueue: Promise<void> = Promise.resolve();
+
+  function enqueueOp<T>(run: () => Promise<T>): Promise<T> {
+    const next = opQueue.then(run, run);
+    opQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
+
+  function evictTerminal(terminalId: string): void {
+    manager.removeTerminalContext(terminalId);
+    if (followedId === terminalId) followedId = undefined;
+  }
 
   function liveTerminal(): DshTerminalPresence | undefined {
     let newest: DshTerminalPresence | undefined;
@@ -706,73 +743,79 @@ export function createDshSftpApi({ platform, createSession }: DshSftpApiOptions)
     /* -------------------------------- reads -------------------------------- */
 
     async list(request: { path?: string; terminalId?: string } = {}): Promise<DshSftpListing> {
-      followTerminal(request.terminalId);
-      const requested = typeof request.path === 'string' && request.path !== '' ? request.path : undefined;
-      const state = manager.getState();
+      return await enqueueOp(async () => {
+        followTerminal(request.terminalId);
+        const requested = typeof request.path === 'string' && request.path !== '' ? request.path : undefined;
+        const state = manager.getState();
 
-      if (state.kind === 'none') {
-        return listing('none', null, null, []);
-      }
-
-      if (state.kind === 'disconnected') {
-        if (requested !== undefined && requested !== state.rootPath) {
-          // The last listing is all this tree has; children of a subdirectory were never
-          // read, and reporting them as empty would claim a directory is empty when the
-          // truth is that nobody can look.
-          throw coded(
-            SFTP_ERROR_DISCONNECTED,
-            `The SSH terminal for this tree is no longer connected, so ${requested} cannot be read.`
-          );
+        if (state.kind === 'none') {
+          return listing('none', null, null, []);
         }
-        return listing('disconnected', state.rootPath, state.rootPath, state.entries);
-      }
 
-      await ensureRoot();
-      const resolved = manager.getState();
-      if (resolved.kind !== 'active') {
-        // The terminal dropped while the root was being resolved. Reporting that state is
-        // the honest answer; the next read picks up whatever the user reconnects.
-        return resolved.kind === 'disconnected'
-          ? listing('disconnected', resolved.rootPath, resolved.rootPath, resolved.entries)
-          : listing('none', null, null, []);
-      }
-      const path = requested ?? resolved.rootPath;
-      const entries = await readDirectory(path);
-      return listing('active', resolved.rootPath, path, entries);
+        if (state.kind === 'disconnected') {
+          if (requested !== undefined && requested !== state.rootPath) {
+            // The last listing is all this tree has; children of a subdirectory were never
+            // read, and reporting them as empty would claim a directory is empty when the
+            // truth is that nobody can look.
+            throw coded(
+              SFTP_ERROR_DISCONNECTED,
+              `The SSH terminal for this tree is no longer connected, so ${requested} cannot be read.`
+            );
+          }
+          return listing('disconnected', state.rootPath, state.rootPath, state.entries);
+        }
+
+        await ensureRoot();
+        const resolved = manager.getState();
+        if (resolved.kind !== 'active') {
+          // The terminal dropped while the root was being resolved. Reporting that state is
+          // the honest answer; the next read picks up whatever the user reconnects.
+          return resolved.kind === 'disconnected'
+            ? listing('disconnected', resolved.rootPath, resolved.rootPath, resolved.entries)
+            : listing('none', null, null, []);
+        }
+        const path = requested ?? resolved.rootPath;
+        const entries = await readDirectory(path);
+        return listing('active', resolved.rootPath, path, entries);
+      });
     },
 
     async goUp(request: { terminalId?: string } = {}): Promise<DshSftpListing> {
-      followTerminal(request.terminalId);
-      if (manager.getState().kind === 'active' && manager.getActiveViewDescriptor()?.rootPath === undefined) {
-        // Resolving the root is what `goUp` needs before it can walk to the parent; without
-        // it `changeToParentDirectory` would be walking up from the `'.'` placeholder.
-        await ensureRoot();
-      }
-      const state = manager.getState();
-      const presence = followed();
-      if (state.kind !== 'active' || presence === undefined) {
-        throw coded(SFTP_ERROR_NO_ACTIVE_TERMINAL, 'No connected SSH terminal is active.');
-      }
-      refusal = undefined;
-      let rootPath: string;
-      try {
-        rootPath = await manager.changeToParentDirectory();
-      } catch (error) {
-        throw translate(error, presence.presence.server);
-      }
-      const entries = await readDirectory(rootPath);
-      return listing('active', rootPath, rootPath, entries);
+      return await enqueueOp(async () => {
+        followTerminal(request.terminalId);
+        if (manager.getState().kind === 'active' && manager.getActiveViewDescriptor()?.rootPath === undefined) {
+          // Resolving the root is what `goUp` needs before it can walk to the parent; without
+          // it `changeToParentDirectory` would be walking up from the `'.'` placeholder.
+          await ensureRoot();
+        }
+        const state = manager.getState();
+        const presence = followed();
+        if (state.kind !== 'active' || presence === undefined) {
+          throw coded(SFTP_ERROR_NO_ACTIVE_TERMINAL, 'No connected SSH terminal is active.');
+        }
+        refusal = undefined;
+        let rootPath: string;
+        try {
+          rootPath = await manager.changeToParentDirectory();
+        } catch (error) {
+          throw translate(error, presence.presence.server);
+        }
+        const entries = await readDirectory(rootPath);
+        return listing('active', rootPath, rootPath, entries);
+      });
     },
 
     async refresh(request: { terminalId?: string } = {}): Promise<{ refreshed: true }> {
-      // Adopted so 刷新 in a background tab invalidates **that tab's** listing rather than
-      // whichever one the manager happened to be following.
-      followTerminal(request.terminalId);
-      // Deliberately cache-only: refresh is "do not serve me the 20s TTL cache", not "open a
-      // connection". A tree with no terminal can still be refreshed, and the next read says
-      // why there is nothing to show.
-      manager.invalidateAllListings();
-      return { refreshed: true };
+      return await enqueueOp(async () => {
+        // Adopted so 刷新 in a background tab invalidates **that tab's** listing rather than
+        // whichever one the manager happened to be following.
+        followTerminal(request.terminalId);
+        // Deliberately cache-only: refresh is "do not serve me the 20s TTL cache", not "open a
+        // connection". A tree with no terminal can still be refreshed, and the next read says
+        // why there is nothing to show.
+        manager.invalidateAllListings();
+        return { refreshed: true };
+      });
     },
 
     /* ------------------------------ transfer ops ------------------------------ */
@@ -780,35 +823,37 @@ export function createDshSftpApi({ platform, createSession }: DshSftpApiOptions)
     async readFile(request: { path: string; terminalId?: string; maxBytes?: number }): Promise<DshSftpFileText> {
       const path = requiredRemotePath(request?.path);
       const limit = clampTextLimit(request?.maxBytes);
-      return await runTransfer(request?.terminalId, 'read', path, async () => {
-        const stat = await manager.stat(path);
-        if (stat.type === 'directory') {
-          // Checked before any read: `open(dir, 'r')` fails with a protocol status that
-          // carries no remedy, while this sentence names the actual situation.
-          throw coded(SFTP_ERROR_NOT_A_FILE, `${path} is a directory, not a file.`);
-        }
-        const truncated = stat.size > limit;
-        // Only the window that will be shown is fetched. Asking for `stat.size` bytes of a
-        // 900 MiB log because the file is *text* would be the one way this cap could be
-        // defeated.
-        const bytes = await manager.readFile(path, truncated ? limit : stat.size);
-        if (looksBinary(bytes)) {
-          throw coded(
-            SFTP_ERROR_BINARY_FILE,
-            `${path} is not a text file, so it cannot be shown or edited here. Download it instead, or read it from the Terminal page.`
-          );
-        }
-        return {
-          path,
-          // NUL-stripped of its `\r`s so the wire text is LF-only and the editor cannot be
-          // tricked by a `\r` it will not reproduce (see `DshSftpFileText.text`).
-          text: bytes.toString('utf8').replace(/\r\n/g, '\n'),
-          eol: detectEol(bytes),
-          size: stat.size,
-          modifiedAt: stat.modifiedAt,
-          truncated
-        };
-      });
+      return await enqueueOp(() =>
+        runTransfer(request?.terminalId, 'read', path, async () => {
+          const stat = await manager.stat(path);
+          if (stat.type === 'directory') {
+            // Checked before any read: `open(dir, 'r')` fails with a protocol status that
+            // carries no remedy, while this sentence names the actual situation.
+            throw coded(SFTP_ERROR_NOT_A_FILE, `${path} is a directory, not a file.`);
+          }
+          const truncated = stat.size > limit;
+          // Only the window that will be shown is fetched. Asking for `stat.size` bytes of a
+          // 900 MiB log because the file is *text* would be the one way this cap could be
+          // defeated.
+          const bytes = await manager.readFile(path, truncated ? limit : stat.size);
+          if (looksBinary(bytes)) {
+            throw coded(
+              SFTP_ERROR_BINARY_FILE,
+              `${path} is not a text file, so it cannot be shown or edited here. Download it instead, or read it from the Terminal page.`
+            );
+          }
+          return {
+            path,
+            // NUL-stripped of its `\r`s so the wire text is LF-only and the editor cannot be
+            // tricked by a `\r` it will not reproduce (see `DshSftpFileText.text`).
+            text: bytes.toString('utf8').replace(/\r\n/g, '\n'),
+            eol: detectEol(bytes),
+            size: stat.size,
+            modifiedAt: stat.modifiedAt,
+            truncated
+          };
+        })
+      );
     },
 
     async writeFile(request: {
@@ -841,60 +886,81 @@ export function createDshSftpApi({ platform, createSession }: DshSftpApiOptions)
         Number.isFinite(Number(request.expectedSize)) && Number.isFinite(Number(request.expectedModifiedAt))
           ? { size: Number(request.expectedSize), modifiedAt: Number(request.expectedModifiedAt) }
           : undefined;
-      return await runTransfer(request?.terminalId, 'write', path, async () => {
-        const current = await manager.stat(path);
-        if (current.type === 'directory') {
-          throw coded(SFTP_ERROR_NOT_A_FILE, `${path} is a directory, not a file.`);
-        }
-        // The conflict rule from `SftpEditSessionManager#uploadIfUnchanged`, restated for a
-        // browser that has no document-save event to hang it on: the caller remembers the
-        // stat it opened, and a server that disagrees means somebody else wrote the file.
-        if (request.overwrite !== true && expected !== undefined) {
-          if (current.size !== expected.size || current.modifiedAt !== expected.modifiedAt) {
-            throw coded(
-              SFTP_ERROR_CONFLICT,
-              `${path} changed on the server since it was opened (${expected.size} bytes / ${expected.modifiedAt} then, ${current.size} bytes / ${current.modifiedAt} now). Overwrite it, or reload and redo the edit.`
-            );
+      return await enqueueOp(() =>
+        runTransfer(request?.terminalId, 'write', path, async () => {
+          const current = await manager.stat(path);
+          if (current.type === 'directory') {
+            throw coded(SFTP_ERROR_NOT_A_FILE, `${path} is a directory, not a file.`);
           }
-        }
-        await manager.writeFile(path, content);
-        // Re-statted rather than assumed: this is the baseline the *next* save will be
-        // checked against, and a server that rewrites through a temp file would otherwise
-        // leave the editor comparing against a timestamp that no longer exists.
-        const after = await manager.stat(path);
-        return { path, size: after.size, modifiedAt: after.modifiedAt };
-      });
+          // The conflict rule from `SftpEditSessionManager#uploadIfUnchanged`, restated for a
+          // browser that has no document-save event to hang it on: the caller remembers the
+          // stat it opened, and a server that disagrees means somebody else wrote the file.
+          if (request.overwrite !== true && expected !== undefined) {
+            if (current.size !== expected.size || current.modifiedAt !== expected.modifiedAt) {
+              throw coded(
+                SFTP_ERROR_CONFLICT,
+                `${path} changed on the server since it was opened (${expected.size} bytes / ${expected.modifiedAt} then, ${current.size} bytes / ${current.modifiedAt} now). Overwrite it, or reload and redo the edit.`
+              );
+            }
+          }
+          await manager.writeFile(path, content);
+          // Re-statted rather than assumed: this is the baseline the *next* save will be
+          // checked against, and a server that rewrites through a temp file would otherwise
+          // leave the editor comparing against a timestamp that no longer exists.
+          const after = await manager.stat(path);
+          return { path, size: after.size, modifiedAt: after.modifiedAt };
+        })
+      );
     },
 
-    async download(request: { path: string; terminalId?: string }): Promise<DshSftpFileBytes> {
+    async download(request: {
+      path: string;
+      terminalId?: string;
+      onProgress?: (progress: { loaded: number; total: number; percent: number }) => void;
+    }): Promise<DshSftpFileBytes> {
       const path = requiredRemotePath(request?.path);
-      return await runTransfer(request?.terminalId, 'read', path, async () => {
-        const stat = await manager.stat(path);
-        if (stat.type === 'directory') {
-          throw coded(
-            SFTP_ERROR_NOT_A_FILE,
-            `${path} is a directory. Recursive download is not available in this panel yet — use the Terminal page (tar over ssh, or scp -r).`
+      const reportProgress = request?.onProgress;
+      return await enqueueOp(() =>
+        runTransfer(request?.terminalId, 'read', path, async () => {
+          const stat = await manager.stat(path);
+          if (stat.type === 'directory') {
+            throw coded(
+              SFTP_ERROR_NOT_A_FILE,
+              `${path} is a directory. Recursive download is not available in this panel yet — use the Terminal page (tar over ssh, or scp -r).`
+            );
+          }
+          if (stat.size > SFTP_TRANSFER_MAX_BYTES) {
+            throw coded(
+              SFTP_ERROR_FILE_TOO_LARGE,
+              `${path} is ${stat.size} bytes, over the ${SFTP_TRANSFER_MAX_BYTES}-byte transfer limit. Use the Terminal page (scp or rsync) for a file this large.`
+            );
+          }
+          const bytes = await manager.readFile(
+            path,
+            SFTP_TRANSFER_MAX_BYTES,
+            undefined,
+            0,
+            reportProgress
+              ? (loaded, total) => {
+                  const effectiveTotal = total > 0 ? total : stat.size;
+                  const percent = effectiveTotal > 0 ? Math.min(100, Math.round((loaded / effectiveTotal) * 100)) : 100;
+                  reportProgress({ loaded, total: effectiveTotal, percent });
+                }
+              : undefined
           );
-        }
-        if (stat.size > SFTP_TRANSFER_MAX_BYTES) {
-          throw coded(
-            SFTP_ERROR_FILE_TOO_LARGE,
-            `${path} is ${stat.size} bytes, over the ${SFTP_TRANSFER_MAX_BYTES}-byte transfer limit. Use the Terminal page (scp or rsync) for a file this large.`
-          );
-        }
-        const bytes = await manager.readFile(path, SFTP_TRANSFER_MAX_BYTES);
-        return {
-          path,
-          // The domain's own sanitiser, so a filename with a `:` or a newline cannot become
-          // an invalid local name — the same rule the VS Code preview path follows.
-          name: safePreviewName(path),
-          size: bytes.length,
-          modifiedAt: stat.modifiedAt,
-          // Base64 for the same reason the PTY stream uses it: a JSON string cannot carry
-          // arbitrary bytes, and a split multi-byte sequence is the obvious casualty.
-          base64: bytes.toString('base64')
-        };
-      });
+          return {
+            path,
+            // The domain's own sanitiser, so a filename with a `:` or a newline cannot become
+            // an invalid local name — the same rule the VS Code preview path follows.
+            name: safePreviewName(path),
+            size: bytes.length,
+            modifiedAt: stat.modifiedAt,
+            // Base64 for the same reason the PTY stream uses it: a JSON string cannot carry
+            // arbitrary bytes, and a split multi-byte sequence is the obvious casualty.
+            base64: bytes.toString('base64')
+          };
+        })
+      );
     },
 
     async upload(request: {
@@ -902,8 +968,10 @@ export function createDshSftpApi({ platform, createSession }: DshSftpApiOptions)
       base64: string;
       terminalId?: string;
       overwrite?: boolean;
+      onProgress?: (progress: { loaded: number; total: number; percent: number }) => void;
     }): Promise<DshSftpWriteResult> {
       const path = requiredRemotePath(request?.path);
+      const reportProgress = request?.onProgress;
       if (typeof request?.base64 !== 'string' || request.base64 === '') {
         throw coded(SFTP_ERROR_BAD_PARAMS, 'the file content is required');
       }
@@ -924,53 +992,84 @@ export function createDshSftpApi({ platform, createSession }: DshSftpApiOptions)
           `The upload is ${content.length} bytes, over the ${SFTP_TRANSFER_MAX_BYTES}-byte limit for this panel.`
         );
       }
-      return await runTransfer(request?.terminalId, 'write', path, async () => {
-        if (request.overwrite !== true) {
-          const existing = await statIfPresent(path);
-          if (existing !== undefined && existing.type === 'directory') {
-            throw coded(SFTP_ERROR_NOT_A_FILE, `${path} is a directory, so a file cannot be written over it.`);
+      return await enqueueOp(() =>
+        runTransfer(request?.terminalId, 'write', path, async () => {
+          if (request.overwrite !== true) {
+            const existing = await statIfPresent(path);
+            if (existing !== undefined && existing.type === 'directory') {
+              throw coded(SFTP_ERROR_NOT_A_FILE, `${path} is a directory, so a file cannot be written over it.`);
+            }
+            if (existing !== undefined) {
+              // An upload is a whole-file replacement. The caller saw a tree that may be up to
+              // 20 seconds old, so "the name looked free" is not evidence that it is.
+              throw coded(
+                SFTP_ERROR_CONFLICT,
+                `${path} already exists on the server. Overwrite it, or upload under a different name.`
+              );
+            }
           }
-          if (existing !== undefined) {
-            // An upload is a whole-file replacement. The caller saw a tree that may be up to
-            // 20 seconds old, so "the name looked free" is not evidence that it is.
-            throw coded(
-              SFTP_ERROR_CONFLICT,
-              `${path} already exists on the server. Overwrite it, or upload under a different name.`
-            );
-          }
-        }
-        await manager.writeFile(path, content);
-        const after = await manager.stat(path);
-        return { path, size: after.size, modifiedAt: after.modifiedAt };
-      });
+          await manager.writeFile(
+            path,
+            content,
+            undefined,
+            reportProgress
+              ? (loaded, total) => {
+                  const effectiveTotal = total > 0 ? total : content.length;
+                  const percent = effectiveTotal > 0 ? Math.min(100, Math.round((loaded / effectiveTotal) * 100)) : 100;
+                  reportProgress({ loaded, total: effectiveTotal, percent });
+                }
+              : undefined
+          );
+          const after = await manager.stat(path);
+          return { path, size: after.size, modifiedAt: after.modifiedAt };
+        })
+      );
     },
 
     async createFile(request: { path: string; terminalId?: string }): Promise<{ created: true; path: string }> {
       const path = requiredRemotePath(request?.path);
-      return await runTransfer(request?.terminalId, 'write', path, async () => {
-        const existing = await statIfPresent(path);
-        if (existing !== undefined) {
-          throw coded(
-            SFTP_ERROR_CONFLICT,
-            `${path} already exists on the server.`
-          );
-        }
-        await manager.createFile(path);
-        return { created: true, path };
-      });
+      return await enqueueOp(() =>
+        runTransfer(request?.terminalId, 'write', path, async () => {
+          const existing = await statIfPresent(path);
+          if (existing !== undefined) {
+            throw coded(
+              SFTP_ERROR_CONFLICT,
+              `${path} already exists on the server.`
+            );
+          }
+          await manager.createFile(path);
+          return { created: true, path };
+        })
+      );
     },
 
     async delete(request: { path: string; terminalId?: string }): Promise<{ deleted: true; path: string }> {
       const path = requiredRemotePath(request?.path);
-      return await runTransfer(request?.terminalId, 'write', path, async () => {
-        const existing = await statIfPresent(path);
-        if (existing === undefined) {
-          throw coded(SFTP_ERROR_NO_SUCH_FILE, `No such file or directory: ${path}`);
+      return await enqueueOp(() =>
+        runTransfer(request?.terminalId, 'write', path, async () => {
+          const existing = await statIfPresent(path);
+          if (existing === undefined) {
+            throw coded(SFTP_ERROR_NO_SUCH_FILE, `No such file or directory: ${path}`);
+          }
+          const name = path.split('/').filter(Boolean).pop() || '';
+          await manager.deleteEntry({ path, type: existing.type ?? 'file', name });
+          return { deleted: true, path };
+        })
+      );
+    },
+
+    evictServer(serverId: string): void {
+      for (const [terminalId, entry] of tracked) {
+        if (entry.presence.server.id === serverId || entry.presence.server.jumpHostId === serverId) {
+          evictTerminal(terminalId);
         }
-        const name = path.split('/').filter(Boolean).pop() || '';
-        await manager.deleteEntry({ path, type: existing.type ?? 'file', name });
-        return { deleted: true, path };
-      });
+      }
+    },
+
+    evictAll(): void {
+      for (const terminalId of tracked.keys()) {
+        evictTerminal(terminalId);
+      }
     },
 
     dispose(): void {

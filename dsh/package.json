@@ -1,6 +1,7 @@
 {
   "name": "@at-series/dsh-at-terminal",
-  "version": "0.4.0",
+  "displayName": "AT Terminal (DSH)",
+  "version": "1.0.0",
   "type": "module",
   "description": "AT Terminal for DeepSeek Harness: SSH/SFTP assets and remote SSH terminals.",
   "icon": "./icon.svg",
@@ -16,11 +17,14 @@
   "keywords": [
     "dsh",
     "deepseek-harness",
+    "dsh-plugin",
     "plugin",
+    "at-terminal",
     "ssh",
     "sftp",
     "terminal"
   ],
+  "license": "MIT",
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json",
@@ -46,6 +50,7 @@
     "client.styles.js",
     "host.bundle.js",
     "terminal.bundle.js",
+    "README.md",
     "cordis.patch.yml",
     "icon.svg",
     "locale/*.json",
@@ -53,11 +58,11 @@
   ],
   "engines": {
     "node": ">=24.9",
-    "dsh": ">=0.2.1-rc.5 <0.2.2-0 || >=0.2.2-rc.1 <0.3.0-0"
+    "dsh": ">=0.2.1-rc.5 <0.2.2-0 || >=0.2.2-rc.1 <0.2.3-0 || >=0.3.0-rc.1 <0.4.0-0"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "3.19.0",
-    "@deepseek-ai/cosmokit": "1.9.0",
+    "@deepseek-ai/schemastery": "3.20.0",
+    "@deepseek-ai/cosmokit": "1.10.0",
     "ssh2": "^1.16.0"
   },
   "bundledDependencies": [

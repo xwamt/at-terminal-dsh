@@ -53,7 +53,10 @@ export interface ChatSessionsService {
     };
     subscribe(listener: () => void): () => void;
   };
-  retain(target: string, options: { source: string }): ChatSessionReference;
+  retain(
+    target: string,
+    options: { source: string; facets?: { conversation?: true } }
+  ): ChatSessionReference;
 }
 
 /** Minimal uiWorkspace face: creates a Session in a Workspace with a preset. */
@@ -86,11 +89,40 @@ export interface ChatSessionSource {
 
 export interface ChatSessionController {
   readonly source: ChatSessionSource;
+  /**
+   * Attach the services once the host publishes them.
+   *
+   * A dynamic plugin is activated before some of the workspace services exist, and a probe at
+   * apply time would latch `unavailable` for the lifetime of the tab. `connect` lets the
+   * controller move from that first snapshot to a live subscription without recreating the
+   * source object the slot already holds.
+   */
+  connect(
+    sessions: ChatSessionsService | null,
+    workspaces: ChatWorkspacesService | null,
+    uiWorkspace: ChatUiWorkspaceService | null
+  ): void;
   /** Create a new at-ops conversation in the workspace (or reuse its blank). */
   createSession(): void;
   /** Switch the Agent rail to another at-ops session without changing the main panel. */
   selectSession(sessionId: string): void;
   dispose(): void;
+}
+
+/** Whether two rail rows are the same list, so a subscription refresh does not repaint. */
+function sameSessionList(
+  left: readonly ChatSessionListItem[],
+  right: readonly ChatSessionListItem[]
+): boolean {
+  return left.length === right.length && left.every((item, index) => {
+    const other = right[index];
+    return other !== undefined
+      && item.id === other.id
+      && item.title === other.title
+      && item.blank === other.blank
+      && item.updatedAt === other.updatedAt
+      && item.agentPreset === other.agentPreset;
+  });
 }
 
 /**
@@ -102,10 +134,13 @@ export interface ChatSessionController {
  * between `uiWorkspace.connectWorkspace()` returning and the workspace follow publishing `sessionIds`.
  */
 export function createChatSessionController(
-  sessions: ChatSessionsService | null,
-  workspaces: ChatWorkspacesService | null,
-  uiWorkspace: ChatUiWorkspaceService | null
+  initialSessions: ChatSessionsService | null,
+  initialWorkspaces: ChatWorkspacesService | null,
+  initialUiWorkspace: ChatUiWorkspaceService | null
 ): ChatSessionController {
+  let sessions = initialSessions;
+  let workspaces = initialWorkspaces;
+  let uiWorkspace = initialUiWorkspace;
   let snapshot: ChatSessionSnapshot = {
     status: sessions === null || workspaces === null || uiWorkspace === null ? 'unavailable' : 'loading',
     sessionId: null,
@@ -117,9 +152,21 @@ export function createChatSessionController(
   let unsubscribeSessions: (() => void) | null = null;
   let unsubscribeWorkspaces: (() => void) | null = null;
   let ownedSessionId: string | null = null;
+  let pendingCreatedSessionId: string | null = null;
   let activeWorkspaceId: string | null = null;
   let creatingForWorkspace: string | null = null;
   let retaining = false;
+  let disposed = false;
+
+  const releaseCurrent = (): void => {
+    const ref = snapshot.reference;
+    if (ref !== null) {
+      snapshot = { ...snapshot, reference: null };
+      try {
+        ref.release();
+      } catch {}
+    }
+  };
 
   type ChatSessionNext = Omit<ChatSessionSnapshot, 'sessions'> & {
     sessions?: readonly ChatSessionListItem[];
@@ -148,13 +195,19 @@ export function createChatSessionController(
   };
 
   const attach = (id: string | null, sessionsForView: readonly ChatSessionListItem[] = snapshot.sessions): void => {
-    if (id === snapshot.sessionId) return;
+    if (disposed) return;
+    if (id === snapshot.sessionId && (id === null || snapshot.status === 'ready')) {
+      if (!sameSessionList(snapshot.sessions, sessionsForView)) {
+        publish({ ...snapshot, sessions: sessionsForView });
+      }
+      return;
+    }
     // `sessions.retain` publishes a retention change synchronously, which re-enters
     // `sync` through its list subscription. Without this guard the first retain recurses
     // forever before `snapshot` can record the id.
     if (retaining) return;
     retaining = true;
-    snapshot.reference?.release();
+    releaseCurrent();
     if (id === null) {
       retaining = false;
       publish({ status: 'empty', sessionId: null, reference: null, agentPreset: null, sessions: sessionsForView });
@@ -164,12 +217,19 @@ export function createChatSessionController(
       const row = sessions?.list.getSnapshot().byId[id];
       const recorded = row?.projectionValues?.agentPreset;
       const agentPreset = typeof recorded === 'string' ? recorded : OPS_AGENT_PRESET;
-      const reference = sessions?.retain(id, { source: 'at-terminal-chat' }) ?? null;
+      const reference =
+        sessions?.retain(id, { source: 'at-terminal-chat', facets: { conversation: true } }) ?? null;
+      if (disposed) {
+        try {
+          reference?.release();
+        } catch {}
+        return;
+      }
       publish(reference === null
-        ? { status: 'empty', sessionId: id, reference: null, agentPreset, sessions: sessionsForView }
+        ? { status: 'empty', sessionId: null, reference: null, agentPreset, sessions: sessionsForView }
         : { status: 'ready', sessionId: id, reference, agentPreset, sessions: sessionsForView });
     } catch {
-      publish({ status: 'empty', sessionId: id, reference: null, agentPreset: null, sessions: sessionsForView });
+      publish({ status: 'empty', sessionId: null, reference: null, agentPreset: null, sessions: sessionsForView });
     } finally {
       retaining = false;
     }
@@ -179,9 +239,13 @@ export function createChatSessionController(
     const rows = sessions?.list.getSnapshot().byId ?? {};
     return (workspace.sessionIds ?? []).flatMap((id) => {
       const row = rows[id];
+      // The at运维 workspace is owned by this plugin, so a member row without a loaded
+      // `agentPreset` projection is still an at-ops conversation. DSH 0.3's list snapshot
+      // can omit that projection for cold rows until their history is opened; filtering on
+      // it alone made every historical conversation disappear from the rail.
       const preset = typeof row?.projectionValues?.agentPreset === 'string'
         ? row.projectionValues.agentPreset
-        : (id === ownedSessionId ? OPS_AGENT_PRESET : null);
+        : OPS_AGENT_PRESET;
       if (preset !== OPS_AGENT_PRESET) return [];
       return [{
         id,
@@ -194,55 +258,71 @@ export function createChatSessionController(
   };
 
   const sync = (): void => {
-    if (sessions === null || workspaces === null || uiWorkspace === null) return;
+    if (disposed || sessions === null || workspaces === null || uiWorkspace === null) return;
     let workspace: ChatWorkspaceView | undefined;
     try {
       workspace = workspaces.list.getSnapshot().items.find(
         (item) => item.title === OPS_WORKSPACE_TITLE || item.path?.endsWith('/at-ops') === true
       );
     } catch {
+      releaseCurrent();
       publish({ status: 'unavailable', sessionId: null, reference: null, agentPreset: null });
       return;
     }
     if (workspace === undefined) {
       ownedSessionId = null;
+      pendingCreatedSessionId = null;
       activeWorkspaceId = null;
-      snapshot.reference?.release();
+      releaseCurrent();
       publish({ status: 'empty', sessionId: null, reference: null, agentPreset: null, sessions: [] });
       return;
     }
 
     const workspaceId = workspace.workspaceId ?? workspace.id;
     if (workspaceId === undefined || workspaceId === '') {
-      snapshot.reference?.release();
+      releaseCurrent();
       publish({ status: 'empty', sessionId: null, reference: null, agentPreset: null, sessions: [] });
       return;
     }
     activeWorkspaceId = workspaceId;
     const nextSessions = sessionList(workspace);
     const atOps = nextSessions.map((item) => item.id);
-    const existing = ownedSessionId !== null && (atOps.includes(ownedSessionId) || nextSessions.length === 0)
-      ? ownedSessionId
-      : atOps[0];
+    if (pendingCreatedSessionId !== null && atOps.includes(pendingCreatedSessionId)) {
+      pendingCreatedSessionId = null;
+    }
+    if (creatingForWorkspace === workspaceId) {
+      if (!sameSessionList(snapshot.sessions, nextSessions)) {
+        publish({ ...snapshot, sessions: nextSessions });
+      }
+      return;
+    }
+    const keepOwned =
+      ownedSessionId !== null &&
+      (atOps.includes(ownedSessionId) || ownedSessionId === pendingCreatedSessionId);
+    const existing = keepOwned ? ownedSessionId : atOps[0];
     if (existing !== null && existing !== undefined && existing !== '') {
       ownedSessionId = existing;
       attach(existing, nextSessions);
       return;
     }
 
-    if (creatingForWorkspace === workspaceId) return;
+    ownedSessionId = null;
     creatingForWorkspace = workspaceId;
+    releaseCurrent();
     publish({ status: 'loading', sessionId: null, reference: null, agentPreset: null, sessions: nextSessions });
     void uiWorkspace.connectWorkspace(workspaceId, { agentPreset: OPS_AGENT_PRESET }).then(
       (id) => {
+        if (disposed) return;
         if (id === '') {
           publish({ status: 'empty', sessionId: null, reference: null, agentPreset: null, sessions: nextSessions });
           return;
         }
         ownedSessionId = id;
+        pendingCreatedSessionId = id;
         attach(id, nextSessions);
       },
       () => {
+        if (disposed) return;
         publish({ status: 'empty', sessionId: null, reference: null, agentPreset: null, sessions: nextSessions });
       }
     ).finally(() => {
@@ -250,15 +330,28 @@ export function createChatSessionController(
     });
   };
 
-  if (sessions !== null && workspaces !== null && uiWorkspace !== null) {
+  const subscribe = (): void => {
+    unsubscribeSessions?.();
+    unsubscribeWorkspaces?.();
+    unsubscribeSessions = null;
+    unsubscribeWorkspaces = null;
+    if (disposed) return;
+    if (sessions === null || workspaces === null || uiWorkspace === null) {
+      releaseCurrent();
+      publish({ status: 'unavailable', sessionId: null, reference: null, agentPreset: null });
+      return;
+    }
     try {
       unsubscribeSessions = sessions.list.subscribe(sync);
       unsubscribeWorkspaces = workspaces.list.subscribe(sync);
       sync();
     } catch {
+      releaseCurrent();
       publish({ status: 'unavailable', sessionId: null, reference: null, agentPreset: null });
     }
-  }
+  };
+
+  if (sessions !== null && workspaces !== null && uiWorkspace !== null) subscribe();
 
   return {
     source: {
@@ -270,20 +363,32 @@ export function createChatSessionController(
         };
       }
     },
+    connect(nextSessions, nextWorkspaces, nextUiWorkspace) {
+      if (disposed) return;
+      if (nextSessions === sessions && nextWorkspaces === workspaces && nextUiWorkspace === uiWorkspace) return;
+      sessions = nextSessions;
+      workspaces = nextWorkspaces;
+      uiWorkspace = nextUiWorkspace;
+      subscribe();
+    },
     createSession() {
-      if (activeWorkspaceId === null || uiWorkspace === null || creatingForWorkspace === activeWorkspaceId) return;
+      if (disposed || activeWorkspaceId === null || uiWorkspace === null || creatingForWorkspace === activeWorkspaceId) return;
       creatingForWorkspace = activeWorkspaceId;
+      releaseCurrent();
       publish({ status: 'loading', sessionId: null, reference: null, agentPreset: null });
       void uiWorkspace.connectWorkspace(activeWorkspaceId, { agentPreset: OPS_AGENT_PRESET }).then(
         (id) => {
+          if (disposed) return;
           if (id === '') {
             publish({ status: 'empty', sessionId: null, reference: null, agentPreset: null });
             return;
           }
           ownedSessionId = id;
-          sync();
+          pendingCreatedSessionId = id;
+          attach(id, snapshot.sessions);
         },
         () => {
+          if (disposed) return;
           publish({ status: 'empty', sessionId: null, reference: null, agentPreset: null });
         }
       ).finally(() => {
@@ -291,18 +396,24 @@ export function createChatSessionController(
       });
     },
     selectSession(sessionId) {
-      if (sessionId === '' || sessionId === snapshot.sessionId) return;
+      if (disposed || sessionId === '' || sessionId === snapshot.sessionId) return;
       const row = sessions?.list.getSnapshot().byId[sessionId];
-      if (row?.projectionValues?.agentPreset !== OPS_AGENT_PRESET) return;
+      const recorded = row?.projectionValues?.agentPreset;
+      if (typeof recorded === 'string' && recorded !== OPS_AGENT_PRESET) return;
+      pendingCreatedSessionId = null;
       ownedSessionId = sessionId;
       attach(sessionId);
     },
     dispose() {
+      disposed = true;
       unsubscribeSessions?.();
       unsubscribeWorkspaces?.();
       unsubscribeSessions = null;
       unsubscribeWorkspaces = null;
-      snapshot.reference?.release();
+      sessions = null;
+      workspaces = null;
+      uiWorkspace = null;
+      releaseCurrent();
       snapshot = { status: 'unavailable', sessionId: null, reference: null, agentPreset: null, sessions: [] };
       listeners.clear();
     }

@@ -53,6 +53,8 @@ export interface FormViewProps {
   groupMenuOpen: boolean;
   formError: { field: string; message: string } | null;
   saveState: SaveState | SaveDone | SaveFailed;
+  /** Omit the "back to list" toolbar when rendered inside its own centre workbench tab. */
+  hideToolbar?: boolean;
   onField(field: keyof FormModel, value: string): void;
   onCheck(field: 'backgroundConnectionAllowed', value: boolean): void;
   onAuthType(value: string): void;
@@ -82,7 +84,32 @@ function renderGroupCombobox(t: Translate, props: FormViewProps): El {
   );
   return h(
     'div',
-    { className: 'group-combobox' },
+    {
+      className: 'group-combobox',
+      // Close on Escape and on focus moving outside the combobox (tab away, click elsewhere).
+      // `relatedTarget` is what tells a click on a suggestion apart from a genuine blur: the
+      // suggestion is inside the container, so it must not close the menu before it is chosen.
+      onKeyDown: (event: { key?: string; preventDefault?: () => void }) => {
+        if (event.key !== 'Escape' || !props.groupMenuOpen) return;
+        event.preventDefault?.();
+        props.onToggleGroupMenu();
+      },
+      onBlur: (event: {
+        currentTarget: { contains(node: unknown): boolean };
+        relatedTarget: unknown;
+      }) => {
+        const next = event.relatedTarget;
+        if (
+          next !== null &&
+          next !== undefined &&
+          typeof event.currentTarget?.contains === 'function' &&
+          event.currentTarget.contains(next)
+        ) {
+          return;
+        }
+        if (props.groupMenuOpen) props.onToggleGroupMenu();
+      }
+    },
     h('input', {
       name: 'group',
       value: props.form.group,
@@ -146,7 +173,7 @@ function renderTrustBlock(t: Translate, props: FormViewProps): El {
     { key: 'trust', className: 'trust-block field-wide' },
     h(
       'label',
-      { className: 'trust-toggle-row', for: 'agentCommandTrust' },
+      { className: 'trust-toggle-row', htmlFor: 'agentCommandTrust' },
       h(
         'span',
         { className: 'trust-toggle-copy' },
@@ -176,7 +203,7 @@ function renderTrustBlock(t: Translate, props: FormViewProps): El {
         { className: 'trust-sub-inner' },
         h(
           'label',
-          { className: 'trust-toggle-row', for: 'backgroundConnectionAllowed' },
+          { className: 'trust-toggle-row', htmlFor: 'backgroundConnectionAllowed' },
           h(
             'span',
             { className: 'trust-toggle-copy' },
@@ -248,23 +275,25 @@ export function renderFormView(props: FormViewProps): El {
   return h(
     'div',
     { className: 'att-page', key: 'form' },
-    h(
-      'div',
-      { className: 'att-toolbar' },
-      h(
-        'button',
-        {
-          type: 'button',
-          className: 'att-btn',
-          onClick: props.onBack,
-          'data-at-terminal-action': 'form-back'
-        },
-        '← ',
-        t('toolbar.back')
-      ),
-      h('div', { className: 'att-spacer' }),
-      h('span', { className: 'att-chip' }, isNew ? t('form.new') : t('form.edit'))
-    ),
+    props.hideToolbar === true
+      ? null
+      : h(
+          'div',
+          { className: 'att-toolbar' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'att-btn',
+              onClick: props.onBack,
+              'data-at-terminal-action': 'form-back'
+            },
+            '← ',
+            t('toolbar.back')
+          ),
+          h('div', { className: 'att-spacer' }),
+          h('span', { className: 'att-chip' }, isNew ? t('form.new') : t('form.edit'))
+        ),
     h(
       'div',
       { className: 'att-form-scroll' },
@@ -280,7 +309,9 @@ export function renderFormView(props: FormViewProps): El {
             h('h1', null, isNew ? t('form.new') : t('form.edit')),
             h('p', null, t('form.subtitle'))
           ),
-          h('div', { className: 'form-status', id: 'form-status' }, t('form.manual'))
+          props.hideToolbar === true
+            ? null
+            : h('div', { className: 'form-status', id: 'form-status' }, t('form.manual'))
         ),
         h(
           'form',

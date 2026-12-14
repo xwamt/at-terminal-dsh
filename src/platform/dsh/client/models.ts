@@ -688,7 +688,7 @@ export function sftpFileSize(entry: { size: number }): string {
  * MIME type is the only thing the two share. Both go through the same anchor mechanism,
  * because in a `dsh-app://` page it is the only download route there is.
  */
-export function saveBytes(filename: string, base64: string, type = 'application/octet-stream'): void {
+export function saveBytes(filename: string, base64: string, type = ''): void {
   let blob: Blob;
   if (typeof (Uint8Array as any).fromBase64 === 'function') {
     blob = new Blob([(Uint8Array as any).fromBase64(base64)], { type });

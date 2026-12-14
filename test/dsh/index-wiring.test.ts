@@ -8,6 +8,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { platform as currentPlatform, setPlatform } from '../../src/platform/current';
 import type { DshDomain, DshDomainSpec } from '../../src/platform/dsh/host';
 import { createStateDomainSpec } from '../../src/platform/dsh/state';
+import { warmAgentRuntime } from '../../src/platform/dsh/agent';
 import { createFakePlatform } from '../core/fakes';
 import {
   FakeDomainError,
@@ -28,7 +29,8 @@ import {
 const hostBundleOverrides = vi.hoisted(() => ({
   events: [] as string[],
   wrapPlatformClose: false,
-  wrapSftpDispose: false
+  wrapSftpDispose: false,
+  wrapAgentWarmup: false
 }));
 
 vi.mock('../../dsh/host.bundle.js', async (importOriginal) => {
@@ -54,6 +56,20 @@ vi.mock('../../dsh/host.bundle.js', async (importOriginal) => {
         dispose();
       };
       return face;
+    },
+    createDshAgentToolService(options: unknown) {
+      const service = actual.createDshAgentToolService(options);
+      if (!hostBundleOverrides.wrapAgentWarmup) return service;
+      const warm = service.warmAgentRuntime?.bind(service);
+      service.warmAgentRuntime = (logger: unknown) => {
+        hostBundleOverrides.events.push('agent.warm');
+        const cancel = warm === undefined ? () => {} : warm(logger);
+        return () => {
+          hostBundleOverrides.events.push('agent.warm.cancel');
+          cancel();
+        };
+      };
+      return service;
     }
   };
 });
@@ -141,6 +157,7 @@ beforeEach(async () => {
   hostBundleOverrides.events = [];
   hostBundleOverrides.wrapPlatformClose = false;
   hostBundleOverrides.wrapSftpDispose = false;
+  hostBundleOverrides.wrapAgentWarmup = false;
 });
 afterEach(async () => {
   if (previousHome === undefined) delete process.env.DSH_HOME;
@@ -1115,7 +1132,10 @@ describe('dsh Host half — wiring', () => {
 
     // Interpolation is strict: an unregistered `{{name}}` throws during assembly, which
     // fails every model request rather than one tool call. So the variable must exist.
-    expect(harness.promptVariables.map((entry) => entry.name)).toEqual(["at_terminal_trust"]);
+    expect(harness.promptVariables.map((entry) => entry.name)).toEqual([
+      "at_terminal_trust",
+      "at_terminal_active_target"
+    ]);
     expect(harness.promptSections).toHaveLength(1);
 
     const [section] = harness.promptSections;
@@ -1129,6 +1149,7 @@ describe('dsh Host half — wiring', () => {
       toolSet: { view: () => new Map([["at_terminal_run_remote_command", {}]]) }
     });
     expect(visibleText).toContain("{{at_terminal_trust}}");
+    expect(visibleText).toContain("{{at_terminal_active_target}}");
     const emptyText = (section.text as (context: unknown) => string)({
       scope: {},
       toolSet: {
@@ -1145,8 +1166,9 @@ describe('dsh Host half — wiring', () => {
 
     // `assemble()` calls providers synchronously — a promise here would interpolate as
     // "[object Promise]" rather than fail, which is the worse outcome.
-    const fact = harness.promptVariables[0].provider();
-    expect(typeof fact).toBe("string");
+    for (const variable of harness.promptVariables) {
+      expect(typeof variable.provider()).toBe("string");
+    }
 
     // The same fact, through the channel a caller actually has: `ping` reports whether the
     // section reached the host, because the assembled prompt is written nowhere readable.
@@ -1168,7 +1190,8 @@ describe('dsh Host half — wiring', () => {
     expect([...harness.skillCatalog.keys()].sort()).toEqual([
       "at-terminal-incident-log",
       "at-terminal-inspection",
-      "at-terminal-remote-edit"
+      "at-terminal-remote-edit",
+      "at-terminal-safe-change"
     ]);
 
     // The verification is asynchronous (it reads the catalog), so poll the value the model
@@ -1180,7 +1203,7 @@ describe('dsh Host half — wiring', () => {
       if (status.includes("catalog confirms")) break;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    expect(status).toBe("registered 3/3 (catalog confirms)");
+    expect(status).toBe("registered 4/4 (catalog confirms)");
   });
 
   it("registers both slash commands, and a second apply keeps the first ones", async () => {
@@ -1363,6 +1386,92 @@ describe('dsh Host half — wiring', () => {
     // notifier, so they must be gone before the platform is closed.
     expect(hostBundleOverrides.events).toEqual(["sftp.dispose", "platform.close"]);
   });
+
+  it("skips the default agent warm-up timer under Vitest", () => {
+    vi.useFakeTimers();
+    try {
+      const loadSsh2 = vi.fn(async () => undefined);
+      const loadPolicy = vi.fn(async () => undefined);
+      const cancel = warmAgentRuntime({ loadSsh2, loadPolicy });
+
+      expect(vi.getTimerCount()).toBe(0);
+      cancel();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("schedules the warm-up at 50ms, loads both runtimes, and cancels the timer", async () => {
+    let fire!: () => void;
+    const cancelTimer = vi.fn();
+    const schedule = vi.fn((callback: () => void, delayMs: number) => {
+      expect(delayMs).toBe(50);
+      fire = callback;
+      return cancelTimer;
+    });
+    const loadSsh2 = vi.fn(async () => undefined);
+    const loadPolicy = vi.fn(async () => undefined);
+
+    const cancel = warmAgentRuntime({ schedule, loadSsh2, loadPolicy });
+    expect(schedule).toHaveBeenCalledTimes(1);
+
+    fire();
+    await flush();
+    expect(loadSsh2).toHaveBeenCalledTimes(1);
+    expect(loadPolicy).toHaveBeenCalledTimes(1);
+
+    cancel();
+    expect(cancelTimer).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not warm a disposed service and logs failures instead of throwing", async () => {
+    let fireDisposed!: () => void;
+    const disposedLoad = vi.fn(async () => undefined);
+    warmAgentRuntime({
+      schedule: (callback) => {
+        fireDisposed = callback;
+        return () => {};
+      },
+      isDisposed: () => true,
+      loadSsh2: disposedLoad,
+      loadPolicy: disposedLoad
+    });
+    fireDisposed();
+    await flush();
+    expect(disposedLoad).not.toHaveBeenCalled();
+
+    let fireFailure!: () => void;
+    const logger = { warn: vi.fn() };
+    const failing = vi.fn(async () => {
+      throw new Error("warm-up boom");
+    });
+    warmAgentRuntime({
+      schedule: (callback) => {
+        fireFailure = callback;
+        return () => {};
+      },
+      logger,
+      loadSsh2: failing,
+      loadPolicy: failing
+    });
+    fireFailure();
+    await flush();
+    expect(logger.warn).toHaveBeenCalledTimes(2);
+  });
+
+  it("schedules the agent warm-up once services are assembled and cancels it during teardown", async () => {
+    hostBundleOverrides.wrapAgentWarmup = true;
+    const harness = createHarness();
+    hostHalf.apply(harness.ctx, {});
+    await waitForServices(harness);
+
+    expect(hostBundleOverrides.events).toContain("agent.warm");
+
+    const disposals = harness.disposers.map((dispose) => dispose());
+    await Promise.allSettled(disposals);
+
+    expect(hostBundleOverrides.events).toContain("agent.warm.cancel");
+  });
 });
 
 describe("dialog language volatile updates", () => {
@@ -1420,6 +1529,29 @@ describe("dialog language volatile updates", () => {
 
     const state = await callRpc(harness, "state.get");
     expect(state.json?.result.dialogLanguage).toMatchObject({ setting: "en", language: "en", strings: 0 });
+  });
+
+  it("reads PTC registered() tools for the prompt section when getAll() only returns run_code", async () => {
+    const harness = createHarness();
+    const registered = new Map<string, unknown>();
+    (harness.ctx.tools as Record<string, unknown>).register = vi.fn((def: { name: string }) => {
+      registered.set(def.name, def);
+      return () => registered.delete(def.name);
+    });
+    // Simulate PTC root: getAll() returns only run_code, while registered() answers bound tools.
+    (harness.ctx.tools as Record<string, unknown>).getAll = vi.fn(() => [{ name: "run_code" }]);
+    (harness.ctx.tools as Record<string, unknown>).registered = vi.fn((name: string) => registered.get(name));
+
+    hostHalf.apply(harness.ctx, {});
+    await waitForServices(harness);
+
+    const promptSectionEntry = harness.promptSections.at(-1) as {
+      text: (ctx: { scope: unknown }) => string;
+    };
+    const rendered = promptSectionEntry.text({ scope: {} });
+    expect(rendered).toContain("at_terminal_run_remote_command");
+    expect(rendered).toContain("sftp_read_file");
+    expect((harness.ctx.tools as { registered: ReturnType<typeof vi.fn> }).registered).toHaveBeenCalled();
   });
 });
 

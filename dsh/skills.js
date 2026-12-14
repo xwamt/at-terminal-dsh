@@ -1,5 +1,5 @@
 /**
- * Three runtime skills: the procedures that are too long for tool descriptions but too
+ * Four runtime skills: the procedures that are too long for tool descriptions but too
  * situational to put in the prompt section.
  *
  * What the host actually enforces, read out of `dsh-skill/lib/index.js` rather than assumed:
@@ -34,15 +34,23 @@ export const RUNTIME_SKILLS = Object.freeze([
 ## Before the first command
 
 1. \`at_terminal_list_ssh_servers\` — confirm the server exists, is reachable, and read its \`agentCommandTrust\`. The trust level tells you whether a command will be asked about, not whether it is safe.
-2. Pick the narrowest tool that answers the question. Hardware counters come from \`at_terminal_get_hardware_metrics\` (built-in probe, no shell); a command is for everything else.
+2. Pick the narrowest tool that answers the question. Hardware counters come from \`at_terminal_get_hardware_metrics\` (built-in probe, no shell); use \`at_terminal_open_monitor\` when continuous watching helps; use a command for everything else.
 3. If a terminal is already open on that host, \`at_terminal_get_terminal_context\` names it, and passing its id keeps the work in the session the user is watching.
 
 ## While running commands
 
 - One question per command. \`ps aux | head\` answers "is it running"; \`df -h\` answers "is the disk full". A compound command that answers three things cannot be re-run cheaply and cannot be attributed when it fails.
+- Non-interactive, bounded commands only: never run editors, TUI programs, pagers, or password-prompting commands (\`vim\`, \`top\`, \`less\`, \`tail -f\`, interactive \`sudo\`). Always bound \`journalctl\`, \`tail\`, and \`find\` with \`-n\`, \`--since\`, \`--no-pager\`, or \`-maxdepth\`.
 - Read the exit code on every result. A command that printed nothing and exited 1 is not "no output" — it is a failure, and the stderr says why.
 - Long output is spilled, not lost: when a result carries a \`spillPath\`, read that file with offset/limit instead of running the command again. Re-running a probe is not free on a production host.
 - A background job (\`run_in_background\`) is for something that outlives the turn. Collect it with the job-output tool visible in the current tool table, and stop it with the matching kill tool — the names differ by composition, so read them from the tool list rather than assuming.
+
+## Host triage layers
+
+- **Resource pressure**: start with \`at_terminal_get_hardware_metrics\`, then \`df -h\`, \`df -i\`, \`free -h\` when needed.
+- **Services and containers**: inspect \`systemctl status <unit> --no-pager\`, \`journalctl -u <unit> -n 100 --no-pager\`, \`docker ps\`, or \`docker logs --tail 100 <container>\`. Do not blindly restart a failing service before collecting evidence.
+- **Network and TLS**: check listening sockets and reachability with \`ss -tulpn\`, \`curl -I --max-time 5 <url>\`, and certificate expiry dates.
+- **Suspected compromise or corruption**: if evidence points to intrusion, credential exposure, or data corruption, stop routine remediation immediately, preserve forensic state, and escalate to the user.
 
 ## Reporting
 
@@ -51,7 +59,7 @@ State what you ran, what it returned, and what you did **not** verify. "The serv
   Object.freeze({
     name: 'at-terminal-remote-edit',
     description:
-      'Change a file on a remote host safely: read it first, write once, then read back what is actually there.',
+      'Change a file on a remote host safely: read it first, back up, write once, validate syntax, and read back what is actually there.',
     whenToUse:
       'Editing, replacing or creating a file over SFTP on a configured SSH server, especially a config file whose exact bytes matter.',
     content: `# Editing a remote file
@@ -61,10 +69,11 @@ State what you ran, what it returned, and what you did **not** verify. "The serv
 For a binary, an archive or anything large, skip the steps below: \`at_terminal_sftp_write_file\` with \`localPath\` is one call, and the Host reads that local file and streams it, so its bytes never pass through you. \`read_file\` + \`write_file\` is the wrong tool for it — text editing cannot round-trip bytes it never held, and re-emitting a multi-megabyte file as \`content\` costs more context than the file has bytes.
 
 1. \`at_terminal_sftp_stat_path\` — does it exist, how big is it, when did it last change. An edit that assumes the file exists fails at the write, after the user has already approved it.
-2. \`at_terminal_sftp_read_file\` — read the whole file (follow \`spillPath\` if it was spilled). You cannot safely rewrite a file you have only partially seen: \`sftp_write_file\` replaces content, it does not patch it.
-3. \`at_terminal_sftp_edit_file\` — replace one literal \`oldString\` with \`newString\`; add \`replaceAll\` only when every occurrence should change. For a whole-file rewrite, use \`at_terminal_sftp_write_file\` with \`overwrite: true\` instead.
-4. Pass the \`size\` and \`modifiedAt\` from steps 1–2 as \`expectedSize\` / \`expectedModifiedAt\`. If the write is refused because the file changed, re-read it and redo the edit — never retry the old bytes with \`overwrite\`.
-5. \`at_terminal_sftp_read_file\` again — read back the region you changed. A write that returned without error is a claim about the connection, not about the file.
+2. \`at_terminal_sftp_read_file\` — read the whole file (follow \`spillPath\` if it was spilled). Determine whether it is generated or externally managed (e.g. Ansible, Helm, cloud-init, or a drop-in directory) before modifying it in place. You cannot safely rewrite a file you have only partially seen: \`sftp_write_file\` replaces content, it does not patch it.
+3. Back up critical configs before modifying them (for example \`name.bak.YYYYMMDD-HHMMSS\`) and verify the backup exists with matching size or checksum.
+4. \`at_terminal_sftp_edit_file\` — replace one literal \`oldString\` with \`newString\`; add \`replaceAll\` only when every occurrence should change. For a whole-file rewrite, use \`at_terminal_sftp_write_file\` with \`overwrite: true\` instead.
+5. Pass the \`size\` and \`modifiedAt\` from steps 1–2 as \`expectedSize\` / \`expectedModifiedAt\`. If the write is refused because the file changed, re-read it and redo the edit — never retry the old bytes with \`overwrite\`.
+6. \`at_terminal_sftp_read_file\` again — read back the region you changed, then run a syntax or dry-run validation command when available (such as \`nginx -t\`, \`sshd -t\`, \`visudo -cf\`, or \`systemd-analyze verify\`) before reloading any service. A write that returned without error is a claim about the connection, not about the config being valid.
 
 ## Rules that save an incident
 
@@ -78,6 +87,39 @@ For a binary, an archive or anything large, skip the steps below: \`at_terminal_
 A refusal is information, not an obstacle: a sensitive path, a trust level that asks, or an overwrite the user declined. Say which one it was and stop. Retrying the same call is how a refusal turns into an argument.`
   }),
   Object.freeze({
+    name: 'at-terminal-safe-change',
+    description:
+      'Plan and execute state-changing or high-risk remote operations safely: approval brief, backups, verification, and rollback.',
+    whenToUse:
+      'Any remote restart, reload, deletion, package/firewall/SSH/permission/database change, or other production-impacting operation before running it.',
+    content: `# Safe remote changes
+
+## Authorization boundary
+
+- Inspection never authorizes mutation. Perform an ordinary reversible change only when the user explicitly requested it.
+- Treat an action as high risk when it can affect availability, data integrity, security, access, or production traffic: deletes or overwrites; service stop, restart, or reload; process kills; package install, upgrade, or removal; firewall, routing, DNS, proxy, SSH, account, permission, database, container, or orchestration changes; and \`sudo\`.
+- Obtain explicit approval in chat before any high-risk action. A server's \`full\` trust level or a host approval dialog never replaces conversational approval for high-risk or production-impacting changes.
+- Request approval again if the target, commands, impact, or rollback plan changes materially.
+
+## Approval brief
+
+Before running a high-risk action, stop and present a concise brief:
+
+1. **Target and reason** — exact serverId/host and what problem the change addresses.
+2. **Evidence** — inspected measurements, config, or logs supporting the change.
+3. **Expected impact** — downtime, connection drops, or blast radius.
+4. **Backup and rollback steps** — exact backup location and exact commands to revert if a rollback trigger fires.
+5. **Exact commands or file operations** — bounded, non-interactive actions to run.
+6. **Verification checks** — how recovery and health will be confirmed afterwards.
+
+## Execution, refusal, and rollback
+
+- If a step fails, stop dependent steps, preserve evidence, check for partial changes, and assess availability.
+- Roll back when declared triggers fire; if rollback introduces new risk, stop and ask for approval.
+- Verify actual service health beyond exit code \`0\` (process state, recent logs, listening ports, or health endpoints).
+- If an action is refused by policy or declined by the user, state the reason clearly and stop. Never bypass a refusal through another tool or repeat the denied call.`
+  }),
+  Object.freeze({
     name: 'at-terminal-incident-log',
     description:
       'Write up what happened on a host: a timeline of commands with their exit codes, the evidence each produced, and an explicit list of what was not checked.',
@@ -87,10 +129,10 @@ A refusal is information, not an obstacle: a sensitive path, a trust level that 
 
 ## Structure that survives review
 
-1. **What was asked.** One sentence, the user's own words.
+1. **What was asked.** One sentence, the user's own words, plus the target host(s).
 2. **Timeline.** Each line: time, command or tool, exit code, one-line result. The exit code is not decoration — \`0\` and \`1\` are the difference between "checked" and "assumed".
 3. **Evidence.** For anything from a spilled result, cite the \`spillPath\` rather than pasting the whole file. A reader who wants the detail can open it.
-4. **What changed.** Every write, rename and delete, with the path. If nothing changed, say so explicitly — an empty change list is a finding.
+4. **What changed.** Every write, rename, delete, service action, approval received, and backup created, with paths. If nothing changed, say so explicitly — an empty change list is a finding. Separate temporary mitigations from permanent follow-up work.
 5. **What was not verified.** Leave this section in even when it is short. A report with no gaps claims omniscience, and nobody believes that twice.
 
 ## Sourcing the timeline

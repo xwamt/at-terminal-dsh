@@ -6,7 +6,7 @@ Harness loads as a plugin; it does **not** touch the VS Code extension code
 path, and building or installing it must never change the `base` / `mcp`
 variants.
 
-- **Verified against:** DeepSeek Harness Desktop `0.2.2-rc.5` (the version this
+- **Verified against:** DeepSeek Harness Desktop `0.3.0-rc.1` (the version this
   machine has installed; the tool DSL is re-checked against that install on
   every `verify` run, and the sandbox is re-extracted whenever the install
   changes — a cached sandbox from a previous release is discarded, not reused).
@@ -29,9 +29,9 @@ variants.
 | `settings.js` | Settings schema, constraints and defaults. Also free of `@deepseek-ai/*` imports; the schema factory takes the schemastery instance as an argument |
 | `commands.js` | The two Host-side slash commands (`/ssh-metrics`, `/ssh-audit`) and the registration helper. `commands.register()` **throws** on a duplicate name, so the helper treats "already registered" as a skip — a reload applies the same bundle twice. Handlers never throw: they answer with an `error` result, because the host turns a thrown handler into a `command/done` failure and the person gets a stack trace where a sentence would do |
 | `prompt.js` | The guidance section and the one variable it interpolates. It says once what the tool descriptions used to repeat — the three tool families, what each trust tier means, the read-before-write order, and how to read a `spillPath`. `ctx.inject(['systemPrompt'])` rather than a required `inject` entry: a composition without `dsh-system-prompt` should lose the guidance, not the plugin |
-| `skills.js` | Three runtime skills — inspection, remote edit, incident write-up — registered on `ctx.skills` through `ctx.inject`, with the same "absent service costs the catalog, not the plugin" rule as the section. `register()` answers a duplicate with a warning and a no-op disposer rather than throwing, so the count it returns is not evidence: `verifyRegisteredSkills()` reads the catalog back and `ping` reports that. In this desktop build `tool-skill` is disabled at the base layer and enabled again for preset-run agents, which is why the model-facing catalog is a separate question from registration |
+| `skills.js` | Four runtime skills — inspection, remote edit, safe change, incident write-up — registered on `ctx.skills` through `ctx.inject`, with the same "absent service costs the catalog, not the plugin" rule as the section. `register()` answers a duplicate with a warning and a no-op disposer rather than throwing, so the count it returns is not evidence: `verifyRegisteredSkills()` reads the catalog back and `ping` reports that. In this desktop build `tool-skill` is disabled at the base layer and enabled again for preset-run agents, which is why the model-facing catalog is a separate question from registration |
 | `spill.js` | Puts a result too big to show into the Host's `ctx.spillStore` and keeps the head, the tail and the account of what fell between them inline. The store is read per call, so a preset that composes it later still works; its absence degrades to truncation, never to an error |
-| `jobs.js` | The job **producer** for `run_remote_command`: it hands `ctx.jobs.start()` a spec whose cancel signals the **remote** process group. `pidfileFor()` and `backgroundScript()` come from `host.bundle.js`, so the pidfile naming and the pid write have one definition each. The two `at_terminal_job_*` tools in `tools.js` are the fallback consumers: DSH 0.2.2's standard/cordis/ptc presets mount `dsh-tool-jobs`, so there the host `job_output` / `job_kill` own the job and the plugin hides its duplicates (`when`), while a composition without the host tools still gets the fallback pair |
+| `jobs.js` | The job **producer** for `run_remote_command`: it hands `ctx.jobs.start()` a spec whose cancel signals the **remote** process group. `pidfileFor()` and `backgroundScript()` come from `host.bundle.js`, so the pidfile naming and the pid write have one definition each. The two `at_terminal_job_*` tools in `tools.js` are the fallback consumers: DSH 0.2.2–0.3.x presets mount `dsh-tool-jobs`, so there the host `job_output` / `job_kill` own the job and the plugin hides its duplicates through the legacy `{ when }` or the 0.3 `agent.ctx.tools.restrict()` bridge, while a composition without the host tools still gets the fallback pair |
 | `host.bundle.js` | **Built** (committed): the TypeScript domain services (`src/platform/dsh/entry.ts`) compiled for the Host half |
 | `client.js` | **Built** (committed): the browser half — `src/platform/dsh/client/**` bundled with xterm and the reused webview assets into one ModuleLoader factory |
 | `esbuild.dsh.mjs` | Builds both artifacts; `--check` (wired into `verify:dsh`) fails when either is stale |
@@ -482,7 +482,7 @@ for either yet; a button that cannot work is worse than no button).
 
 ### Page layout
 
-The main-panel workspace renders four internal pages behind its own tab strip — the
+The main-panel workspace renders five internal surfaces behind its own tab strip — the
 assets page is a **list and nothing else**, with management where the original plugin
 puts it:
 
@@ -693,7 +693,7 @@ analysis in `docs/research/2026-09-28-at-terminal-迁移为DSH插件-可行性�
 Corrections that plan made on contact with the installed Harness (it assumed
 `0.1.1-rc.2` and a `dsh web` CLI):
 
-- the installed product is the **Desktop** app (`0.2.2-rc.5` as of this revision; it was
+- the installed product is the **Desktop** app (`0.3.0-rc.1` as of this revision; it was
   an earlier `rc` when the plan was written), and installs go
   through the Desktop Plugin Manager, not `dsh plugin --profile web add`;
 - the settings API is a schemastery `Config` export plus `.volatile()` fields,

@@ -159,6 +159,7 @@ export interface TerminalSession {
    */
   replaying: boolean;
   replayBacklog: Uint8Array[];
+  connectToken: number;
   readonly listeners: Set<() => void>;
   /**
    * Whether this tab's open-time target has already been turned into a connect attempt.
@@ -363,6 +364,7 @@ function createSession(key: string): TerminalSession {
     truncated: false,
     replaying: false,
     replayBacklog: [],
+    connectToken: 0,
     listeners: new Set(),
     autoConnected: false,
     frames: createTerminalFrameHandler({
@@ -373,7 +375,14 @@ function createSession(key: string): TerminalSession {
           id: TERMINAL_ID,
           serverId: session.serverId,
           rows: size.rows,
-          cols: size.cols
+          cols: size.cols,
+          /*
+           * PERF-10 capability negotiation. A Host that understands it answers `terminal.output`
+           * with raw 0x82 binary frames instead of JSON base64; an old Host ignores the unknown
+           * field and keeps sending JSON, which `frames.ts` still accepts. The flag is a request,
+           * not a demand — no version sniffing on either side.
+           */
+          binaryOutput: true
         });
       },
       onOpened: (terminalId: string) => {
@@ -431,6 +440,31 @@ function createSession(key: string): TerminalSession {
  */
 export function ensureSession(key: string): TerminalSession {
   return sessions.get(key) ?? createSession(key);
+}
+
+/** Read an existing session without creating a ghost entry. */
+export function peekSession(key: string): TerminalSession | undefined {
+  return key === '' ? undefined : sessions.get(key);
+}
+
+/** Subscribe to a session's hostTerminalId & connection kind without creating one if missing. */
+export function useSessionConnectionInfo(key: string): { hostTerminalId: string; connected: boolean } {
+  const [, bump] = React.useReducer((value: number) => value + 1, 0);
+  React.useEffect(() => {
+    const listener = (): void => bump();
+    badgeListeners.add(listener);
+    const existing = sessions.get(key);
+    existing?.listeners.add(listener);
+    return () => {
+      badgeListeners.delete(listener);
+      existing?.listeners.delete(listener);
+    };
+  }, [key]);
+  const existing = sessions.get(key);
+  return {
+    hostTerminalId: existing?.hostTerminalId ?? '',
+    connected: existing?.state.kind === 'connected'
+  };
 }
 
 /**
@@ -820,6 +854,7 @@ export function consume(session: TerminalSession, bytes: Uint8Array): void {
  * bytes would otherwise be replayed into a terminal that never produced them.
  */
 function teardown(session: TerminalSession, notifyHost: boolean): void {
+  session.connectToken += 1;
   session.opened = false;
   // The host mints a new terminalId per session, so the old one is dead the moment this socket
   // goes. Leaving it would have the file tree address a session that no longer exists.
@@ -871,6 +906,7 @@ export async function connectSession(session: TerminalSession): Promise<void> {
   session.trusted = null;
   session.page = 'terminal';
   teardown(session, false);
+  const token = session.connectToken;
   // A new PTY is a new screen, and this is the **only** place the ring is emptied. Every other way
   // a connection ends keeps the screen on purpose (see `teardown`); a fresh shell, though, must not
   // open onto the output of the one that just died.
@@ -903,7 +939,7 @@ export async function connectSession(session: TerminalSession): Promise<void> {
     notify(session);
     return;
   }
-  if (sessions.get(session.key) !== session) return;
+  if (sessions.get(session.key) !== session || session.connectToken !== token) return;
 
   const WebSocketImpl =
     typeof window !== 'undefined' && typeof window.WebSocket === 'function'
@@ -926,7 +962,7 @@ export async function connectSession(session: TerminalSession): Promise<void> {
    * see any more; the host then minted a PTY whose only handle was this closure, so nothing ever
    * closed it.
    */
-  if (sessions.get(session.key) !== session) return;
+  if (sessions.get(session.key) !== session || session.connectToken !== token) return;
 
   session.flow = createFlowController({
     onPauseChange: (paused) => sendWs(session, { type: 'terminal.pause', id: TERMINAL_ID, paused })
@@ -935,7 +971,7 @@ export async function connectSession(session: TerminalSession): Promise<void> {
   notify(session);
 
   // ...and once more after the flush: everything after this point acts on the socket.
-  if (sessions.get(session.key) !== session) {
+  if (sessions.get(session.key) !== session || session.connectToken !== token) {
     session.flow?.reset();
     session.flow = null;
     return;
@@ -943,13 +979,25 @@ export async function connectSession(session: TerminalSession): Promise<void> {
 
   const socket = new WebSocketImpl(url);
   session.socket = socket;
-  socket.onopen = () =>
+  /*
+   * Binary frames must arrive as `ArrayBuffer`, not as the browser default `Blob`: the frame
+   * handler is synchronous and cannot await `Blob.arrayBuffer()`, so a Blob would be dropped.
+   * Setting this before the socket opens applies to every message event from the first one.
+   */
+  socket.binaryType = 'arraybuffer';
+  socket.onopen = () => {
+    if (session.socket !== socket) return;
     postDiagnostic('info', `at-terminal ws-open key=${session.key} url=${url}`, 'session', null, null);
-  socket.onmessage = (event: { data?: unknown }) => session.frames.handle(event?.data);
+  };
+  socket.onmessage = (event: { data?: unknown }) => {
+    if (session.socket !== socket) return;
+    session.frames.handle(event?.data);
+  };
   // The three socket events are logged because a session that dies while its tab is in the
   // background has no body left to render the state change: without these lines the only evidence
   // is that the terminal is dead when the user comes back, which says nothing about who closed it.
   socket.onerror = () => {
+    if (session.socket !== socket) return;
     postDiagnostic('error', `at-terminal ws-error key=${session.key} url=${url}`, 'session', null, null);
     session.opened = false;
     session.failure = { code: 'websocket-error', message: url, fingerprint: '' };
@@ -1018,49 +1066,47 @@ export function attachEngine(session: TerminalSession, engine: TerminalEngine): 
       engine.writeOutput(bytes, (byteLength) => session.flow?.rendered(byteLength));
     }
   };
-  if (truncated) {
-    engine.writeOutput(RESET_BYTES, () => undefined);
-  }
-  // Batch chunks up to 64KB per write to avoid tens of thousands of engine calls
-  const BATCH_LIMIT = 64 * 1024;
-  let batchBuffer: Uint8Array[] = [];
-  let batchBytes = 0;
-
-  const flushBatch = () => {
-    if (batchBuffer.length === 0) return;
-    if (batchBuffer.length === 1) {
-      const b = batchBuffer[0];
-      engine.writeOutput(b, (byteLength) => session.flow?.rendered(byteLength));
-    } else {
-      const merged = new Uint8Array(batchBytes);
-      let offset = 0;
-      for (const piece of batchBuffer) {
-        merged.set(piece, offset);
-        offset += piece.length;
-      }
-      engine.writeOutput(merged, (byteLength) => session.flow?.rendered(byteLength));
+  try {
+    if (truncated) {
+      engine.writeOutput(RESET_BYTES, () => undefined);
     }
-    batchBuffer = [];
-    batchBytes = 0;
-  };
+    // Batch chunks up to 64KB per write to avoid tens of thousands of engine calls
+    const BATCH_LIMIT = 64 * 1024;
+    let batchBuffer: Uint8Array[] = [];
+    let batchBytes = 0;
 
-  for (const bytes of retained) {
-    batchBuffer.push(bytes);
-    batchBytes += bytes.length;
-    if (batchBytes >= BATCH_LIMIT) flushBatch();
+    const flushBatch = () => {
+      if (batchBuffer.length === 0) return;
+      if (batchBuffer.length === 1) {
+        const b = batchBuffer[0];
+        engine.writeOutput(b, (byteLength) => session.flow?.rendered(byteLength));
+      } else {
+        const merged = new Uint8Array(batchBytes);
+        let offset = 0;
+        for (const piece of batchBuffer) {
+          merged.set(piece, offset);
+          offset += piece.length;
+        }
+        engine.writeOutput(merged, (byteLength) => session.flow?.rendered(byteLength));
+      }
+      batchBuffer = [];
+      batchBytes = 0;
+    };
+
+    for (const bytes of retained) {
+      batchBuffer.push(bytes);
+      batchBytes += bytes.length;
+      if (batchBytes >= BATCH_LIMIT) flushBatch();
+    }
+    flushBatch();
+  } finally {
+    /*
+     * The replay ends here — the loop above is synchronous, so this is the first moment a live chunk
+     * may be written. `writeOutput` appends to xterm's queue in call order, which is exactly the
+     * ordering the backlog needs: every retained byte is queued before any held live byte.
+     */
+    drainBacklog();
   }
-  flushBatch();
-  /*
-   * The replay ends here — the loop above is synchronous, so this is the first moment a live chunk
-   * may be written. `writeOutput` appends to xterm's queue in call order, which is exactly the
-   * ordering the backlog needs: every retained byte is queued before any held live byte.
-   *
-   * Draining synchronously (rather than on a microtask or the replay's last acknowledgement) is
-   * what keeps `consume` from silently swallowing frames that arrive after `attachEngine` returned
-   * — a later callback would make the backlog's lifetime depend on xterm's parse schedule, and a
-   * session detached in between would hold bytes nobody writes.
-   */
-  drainBacklog();
   postDiagnostic(
     'info',
     `at-terminal replay key=${session.key} chunks=${retained.length} bytes=${session.retainedBytes} truncated=${String(truncated)}`,

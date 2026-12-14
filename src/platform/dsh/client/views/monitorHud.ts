@@ -52,7 +52,11 @@ export function loadSavedPosition(): { x: number; y: number } {
       : typeof localStorage !== 'undefined'
         ? localStorage
         : null;
-  if (!storage) return { x: 800, y: 56 };
+  const winW = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth : 1200;
+  const winH = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 800;
+  // First run lands in the bottom-right safe area: clear of the logo bar and the tab strip at
+  // the top, and one margin above the viewport floor. `clampPosition` still owns the edges.
+  if (!storage) return clampPosition(winW - 436, winH - 56, 420, 40);
   try {
     const raw = storage.getItem(STORAGE_KEY);
     if (raw) {
@@ -62,8 +66,7 @@ export function loadSavedPosition(): { x: number; y: number } {
       }
     }
   } catch {}
-  const fallbackX = typeof window !== 'undefined' && window.innerWidth ? window.innerWidth - 320 : 800;
-  return clampPosition(fallbackX, 56, 420, 40);
+  return clampPosition(winW - 436, winH - 56, 420, 40);
 }
 
 export function savePosition(pos: { x: number; y: number }): void {
@@ -608,6 +611,7 @@ export function MonitorHudWidget(props: MonitorHudWidgetProps): El {
             type: 'button',
             className: 'att-hud-pill-chip',
             title: t('monitor.tab.hardware'),
+            'data-level': cpuLevel,
             'aria-label': t('monitor.hud.cpuChip', { percent: cpuText }),
             onClick: () => openExpanded('hardware')
           },
@@ -619,6 +623,7 @@ export function MonitorHudWidget(props: MonitorHudWidgetProps): El {
             type: 'button',
             className: 'att-hud-pill-chip',
             title: t('monitor.tab.hardware'),
+            'data-level': memLevel,
             'aria-label': t('monitor.hud.memChip', { percent: memText }),
             onClick: () => openExpanded('hardware')
           },
@@ -639,7 +644,7 @@ export function MonitorHudWidget(props: MonitorHudWidgetProps): El {
               agentShort
             )
           : h('span', {
-              className: 'att-monitor-badge-pulse-dot',
+              className: 'att-monitor-badge-static-dot',
               'aria-hidden': true,
               style: { color: 'var(--dsw-alias-state-success-primary)' }
             }),
@@ -984,7 +989,7 @@ export function MonitorHudWidget(props: MonitorHudWidgetProps): El {
                     : h(
                         'span',
                         { style: { fontSize: '11px', color: 'var(--dsw-alias-state-success-primary)' } },
-                        h('span', { className: 'att-monitor-badge-pulse-dot', 'aria-hidden': true, style: { marginRight: '4px' } }),
+                        h('span', { className: 'att-monitor-badge-static-dot', 'aria-hidden': true, style: { marginRight: '4px' } }),
                         t('monitor.agent.ready')
                       )
                 ),

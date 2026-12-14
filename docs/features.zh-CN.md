@@ -1,20 +1,21 @@
 # 功能介绍
 
-AT Terminal MCP 将 AT Terminal 基础版的 SSH/SFTP 工作区能力与通过共享 **AT Series** MCP hub 暴露的 Agent 工具结合在一起。
+AT Terminal for DeepSeek Harness 将原生 SSH/SFTP 工作台与通过 DSH `ctx.tools` 暴露的 Agent 工具结合在一起，无需外部 MCP 代理进程。
 
 ## 基础 AT Terminal 能力
 
-MCP 版仍然包含基础版工作流：
+DSH 版仍然包含基础版工作流：
 
 - SSH 服务器管理。
 - 密码和私钥认证。
 - 主机指纹确认和已信任主机指纹变更阻断。
 - AT Terminal 中栏工作台内的 SSH 终端标签页。
-- 左侧「AT Terminal」入口打开三栏工作台：资产栏 / 终端 tabs / AT Terminal 助手（嵌入式 Agent 对话）。
+- 左侧「AT Terminal」入口打开可拖拽的三栏工作台：资产栏 / 多标签中心区（资产 / 终端 / 文件 / 服务器表单 / 监控）/ AT Terminal 助手（嵌入式 Agent 对话）。两侧栏可折叠，宽度持久化在 `dsh.at-terminal.layout.v1`。
 - 插件自动创建 **at运维模式**（`at-ops` Agent 预设）和 **at运维** 工作区，右侧助手复用/创建该工作区内的专用会话，并支持切换/新建 at-ops 对话。
 - SFTP 浏览、上传、下载和拖拽上传。
 - SFTP 新建、重命名、删除、复制路径和预览。
-- 远程文件本地编辑，并在保存时上传同步。
+- 远程文件本地编辑，并在保存时上传同步；文件在中心「文件」标签中打开，保留草稿、dirty 标记、冲突检测与下载进度。
+- 服务器新建/编辑表单作为中心标签打开，保留草稿并提供吸底保存栏。
 - 终端字体、滚动缓冲、语义高亮和 keep-alive 设置。
 
 ## SSH 终端
@@ -40,7 +41,7 @@ MCP 版仍然包含基础版工作流：
 - 刷新当前目录。
 - 跳转到父目录或输入远程路径。
 - 上传文件。
-- 从 VS Code Explorer 拖拽文件到 SFTP 视图上传。
+- 从 DSH 文件树或操作系统拖拽文件到 SFTP 视图上传。
 - 下载远程文件或目录。
 - 创建文件和目录。
 - 重命名、删除和复制远程路径。
@@ -62,9 +63,9 @@ MCP 版仍然包含基础版工作流：
 - 运维和部署脚本。
 - 需要 AI 辅助解释或重构的远程文件。
 
-## MCP 和 Agent 工具
+## Agent 工具
 
-AT Terminal MCP 通过共享 **AT Series** hub（`~/.at-series/mcp/hub.js`）发布工具。hub 会连接回正在运行的 AT Terminal MCP 扩展 bridge，因此凭据和主机信任仍保留在扩展宿主内。
+AT Terminal for DSH 通过 DSH 的 `ctx.tools` 直接注册工具；凭据和主机信任保留在 DSH Host 进程内。
 
 | 工具 | 类型 | 说明 |
 | --- | --- | --- |
@@ -102,7 +103,7 @@ AT Terminal MCP 通过共享 **AT Series** hub（`~/.at-series/mcp/hub.js`）发
 
 ## 设置页
 
-设置 → 插件 → **AT Terminal** 是本插件贡献到宿主设置外壳里的一个 tab（`settings.plugins.tab`），
+设置 → **AT Terminal** 是本插件贡献到宿主设置外壳里的一个页面（`settings.section`），
 外壳、导航与分页由 `ui-settings-plugins` 拥有。页面所有颜色都是 `--dsw-*` token，因此跟随明暗主题；
 文案走本插件的中英双字典，不写死在组件里。
 

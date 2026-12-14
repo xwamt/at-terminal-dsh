@@ -59,6 +59,23 @@ describe('the runtime skill catalog', () => {
     expect(inspection.content).toContain('job-output tool visible in the current tool table');
     expect(inspection.content).not.toContain('`at_terminal_job_output`');
     expect(inspection.content).not.toContain('`at_terminal_job_kill`');
+    expect(inspection.content).toContain('Non-interactive, bounded commands only');
+    expect(inspection.content).toContain('preserve forensic state');
+  });
+
+  it('requires timestamped backups and syntax validation when editing remote configs', () => {
+    const edit = RUNTIME_SKILLS.find((skill: { name: string }) => skill.name === 'at-terminal-remote-edit')!;
+    expect(edit.content).toContain('name.bak.YYYYMMDD-HHMMSS');
+    expect(edit.content).toContain('syntax or dry-run validation');
+  });
+
+  it('includes at-terminal-safe-change with approval brief, rollback, and refusal stop rules', () => {
+    const safeChange = RUNTIME_SKILLS.find((skill: { name: string }) => skill.name === 'at-terminal-safe-change')!;
+    expect(safeChange).toBeDefined();
+    expect(safeChange.content).toContain('## Approval brief');
+    expect(safeChange.content).toContain('never replaces conversational approval');
+    expect(safeChange.content).toContain('Roll back when declared triggers fire');
+    expect(safeChange.content).toContain('Never bypass a refusal');
   });
 
   it('registers every skill, and the catalog agrees', async () => {

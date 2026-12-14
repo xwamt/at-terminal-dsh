@@ -1,20 +1,21 @@
 # Features
 
-AT Terminal MCP combines the base AT Terminal SSH/SFTP workspace with agent-facing tools exposed through the shared **AT Series** MCP hub.
+AT Terminal for DeepSeek Harness combines a native SSH/SFTP workbench with direct Agent tools exposed through DSH's `ctx.tools` — no external MCP proxy process is required.
 
 ## Base AT Terminal Features
 
-The MCP build still includes the base AT Terminal workflow:
+The DSH build still includes the base AT Terminal workflow:
 
 - SSH server management.
 - Password and private-key authentication.
 - Host key verification and changed-host-key blocking.
 - SSH terminal tabs inside the AT Terminal main-panel workspace.
-- The left-sidebar **AT Terminal** entry opens a three-column workspace: asset navigator / terminal tabs / the embedded **AT Terminal assistant** Agent rail.
+- The left-sidebar **AT Terminal** entry opens a resizable three-column workspace: asset rail / multi-tab centre (`Assets`, `Terminal`, `File`, `Server form`, `Monitor`) / the embedded **AT Terminal assistant** Agent rail. Both side rails drag, collapse and persist widths under `dsh.at-terminal.layout.v1`.
 - The plugin creates the **AT Ops mode** (`at-ops` agent preset) and the **at运维** workspace automatically; the Agent rail creates or reuses a dedicated Session in that workspace, with a selector and new-conversation action for at-ops sessions.
 - SFTP browse, upload, download, and drag upload.
 - SFTP create, rename, delete, copy path, and preview.
-- Local editing for remote files with upload-on-save.
+- Local editing for remote files with upload-on-save, opened as a centre File tab with draft/dirty/conflict protection.
+- Server create/edit form opened as a centre tab with draft preservation and a sticky save footer.
 - Terminal font, scrollback, semantic highlighting, and keep-alive settings.
 
 ## SSH Terminal
@@ -41,7 +42,7 @@ Supported actions:
 - Refresh the current directory.
 - Go to the parent directory or jump to a typed remote path.
 - Upload files.
-- Drag files from VS Code Explorer into the SFTP view.
+- Drag files from the DSH file tree or the operating system into the SFTP view.
 - Download remote files or folders.
 - Create files and folders.
 - Rename, delete, and copy remote paths.
@@ -64,9 +65,9 @@ This workflow is useful for:
 - Operations and deployment scripts.
 - Remote files that need AI-assisted explanation or refactoring.
 
-## MCP And Agent Tools
+## Agent Tools
 
-AT Terminal MCP publishes tools through the shared **AT Series** hub (`~/.at-series/mcp/hub.js`). The hub connects back to the running AT Terminal MCP extension bridge, so credentials and host trust stay inside the extension host.
+AT Terminal for DSH registers its tools directly through DSH's `ctx.tools`; credentials and host trust stay inside the DSH Host process.
 
 | Tool | Type | Description |
 | --- | --- | --- |
@@ -106,8 +107,8 @@ answer with a sentence naming what is missing.
 
 ## Settings Page
 
-Settings → Plugins → **AT Terminal** is a tab this plugin contributes into the host's own settings
-shell (`settings.plugins.tab`); the page follows the light/dark theme because every colour on it is
+Settings → **AT Terminal** is a page this plugin contributes into the host's own settings
+shell (`settings.section`); the page follows the light/dark theme because every colour on it is
 a `--dsw-*` token, and its copy comes from this plugin's dictionary in both languages.
 
 **Approval dialogs follow the system language.** They are composed on the Host side, so the

@@ -45,6 +45,7 @@ import {
 import { forgetRememberedSftpFile } from './body-session';
 import { AtTerminalCommandRow, TOOL_RUN_REMOTE_COMMAND } from './views/toolCall';
 import { MonitorHudWidget } from './views/monitorHud';
+import { startVisibilityAwarePolling } from './views/monitorPane';
 import {
   disposeAllSessions,
   disposeSession,
@@ -77,7 +78,7 @@ export interface ClientContext {
     bind(ns: string): Translate;
     register(ns: string, dicts: { zh: Record<string, string>; en: Record<string, string> }): () => void;
     /** Optional in the host's service directory — probed, never assumed. See `apply`. */
-    getLocale?: () => string;
+    getLocale?: () => string | { active?: string };
   };
   shortcuts: {
     register(command: ShortcutCommand): () => void;
@@ -103,6 +104,8 @@ export interface ClientContext {
   get?(name: string): unknown;
   /** Optional-dependency form: the callback runs only if/when every named service exists. */
   inject?(deps: string[], callback: (scoped: ClientContext) => unknown): unknown;
+  /** Cordis service lifecycle event; used to attach late-published workspace services. */
+  on?(event: string, listener: (name: string, value: unknown) => void): () => void;
   contextMenus?: ContextMenuService;
   fileActions?: FileActionsService;
 }
@@ -289,10 +292,14 @@ function panelBodies(): HTMLElement[] {
  * returning `null` then leaves the gesture alone rather than guessing which pane to move.
  */
 function activeBody(target: Element | null): HTMLElement | null {
-  const fromTarget = target?.closest<HTMLElement>('[data-at-terminal-body]') ?? null;
+  const fromTarget = target?.closest<HTMLElement>('[data-at-terminal-body], [data-at-terminal-workspace]') ?? null;
   if (fromTarget !== null) return fromTarget;
   const bodies = panelBodies();
-  return bodies.length === 1 ? (bodies[0] as HTMLElement) : null;
+  if (bodies.length === 1) return bodies[0] as HTMLElement;
+  if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    return document.querySelector<HTMLElement>('[data-at-terminal-workspace]');
+  }
+  return null;
 }
 
 /**
@@ -325,9 +332,14 @@ function focusedServerId(body: HTMLElement): string {
     const row = body.querySelector<HTMLElement>('[data-at-terminal-row][aria-selected="true"]');
     return row?.getAttribute('data-at-terminal-row') ?? '';
   }
-  if (page !== 'terminal' && page !== 'sftp') return '';
-  const select = body.querySelector<HTMLSelectElement>('[data-at-terminal-action="term-select"]');
-  return typeof select?.value === 'string' ? select.value : '';
+  if (page === 'terminal' || page === 'sftp') {
+    const select = body.querySelector<HTMLSelectElement>('[data-at-terminal-action="term-select"]');
+    return typeof select?.value === 'string' ? select.value : '';
+  }
+  const railRow = body.querySelector<HTMLElement>('[data-at-terminal-rail-row][aria-selected="true"]');
+  if (railRow !== null) return railRow.getAttribute('data-at-terminal-rail-row') ?? '';
+  const termSelect = body.querySelector<HTMLSelectElement>('[data-at-terminal-action="term-select"]');
+  return typeof termSelect?.value === 'string' ? termSelect.value : '';
 }
 
 /**
@@ -734,11 +746,17 @@ function MonitorHudContainer(props: {
         }
       });
     };
-    fetchLatest();
-    const interval = setInterval(fetchLatest, 4000);
+    /*
+     * `visible` only says the HUD window is on screen; it says nothing about the browser tab.
+     * A minimised window or a background tab still had this interval probing the host every
+     * four seconds for pixels nobody could see. The visibility-aware scheduler adds that second
+     * gate without weakening the first: this effect still only runs while the HUD is visible,
+     * and it re-runs (fetching immediately) when the HUD is switched back on.
+     */
+    const stopPolling = startVisibilityAwarePolling(fetchLatest, 4000);
     return () => {
       unmounted = true;
-      clearInterval(interval);
+      stopPolling();
     };
   }, [activeServerId, visible]);
 
@@ -813,7 +831,8 @@ export function apply(ctx: ClientContext): void {
    */
   if (typeof ctx.locale.getLocale === 'function') {
     try {
-      setFormatLocale(ctx.locale.getLocale());
+      const locale = ctx.locale.getLocale();
+      setFormatLocale(typeof locale === 'string' ? locale : locale?.active);
     } catch {
       // A locale service that throws on read is not worth failing activation over.
     }
@@ -925,9 +944,11 @@ export function apply(ctx: ClientContext): void {
    */
   const workspace = createWorkspaceStore({
     disposeSessionTab: (tab) => {
-      disposeSession(tab.id, true, 'workspace-close');
+      if (tab.kind === 'session') {
+        disposeSession(tab.id, true, 'workspace-close');
+        forgetRememberedSftpFile(tab.id);
+      }
       clearTabState(tab.id);
-      forgetRememberedSftpFile(tab.id);
     }
   });
 
@@ -935,11 +956,43 @@ export function apply(ctx: ClientContext): void {
    * The right Agent rail follows the main view's selected Session. The controller retains
    * one SessionReference and releases it when the selection or the plugin goes away.
    */
-  const chatSession = createChatSessionController(
-    optionalService<ChatSessionsService>(ctx, 'sessions') ?? null,
-    optionalService<ChatWorkspacesService>(ctx, 'workspaces') ?? null,
-    optionalService<ChatUiWorkspaceService>(ctx, 'uiWorkspace') ?? null
-  );
+  const chatSession = createChatSessionController(null, null, null);
+  const attachChatSessionServices = (scope: ClientContext): void => {
+    const sessions = optionalService<ChatSessionsService>(scope, 'sessions') ?? null;
+    const workspaces = optionalService<ChatWorkspacesService>(scope, 'workspaces') ?? null;
+    const uiWorkspace = optionalService<ChatUiWorkspaceService>(scope, 'uiWorkspace') ?? null;
+    if (sessions !== null && workspaces !== null && uiWorkspace !== null) {
+      chatSession.connect(sessions, workspaces, uiWorkspace);
+    }
+  };
+  /*
+   * These services are published by other client plugins and can appear after this dynamic
+   * plugin is applied. Probe immediately for hosts that already have them, then wait through
+   * `ctx.inject` for the rest; a one-shot `ctx.get` at apply time latches the rail into
+   * `unavailable` even though the host is about to mount the workspace/session services.
+   */
+  attachChatSessionServices(ctx);
+  if (typeof ctx.on === 'function') {
+    /*
+     * Dynamic client packages do not expose `ctx.inject`; the only observable seam is Cordis's
+     * `internal/service` event. Listen for the three workspace services and attach as soon as
+     * each provider is active — this is what lets the rail leave its initial `unavailable`
+     * snapshot without recreating the slot-held source object.
+     */
+    ctx.effect(
+      () =>
+        ctx.on?.('internal/service', (name: string) => {
+          if (name === 'sessions' || name === 'workspaces' || name === 'uiWorkspace') {
+            attachChatSessionServices(ctx);
+          }
+        }),
+      'at-terminal: chat session services'
+    );
+  } else if (typeof ctx.inject === 'function') {
+    ctx.inject(['sessions', 'workspaces', 'uiWorkspace'], (scoped) => {
+      attachChatSessionServices(scoped as ClientContext);
+    });
+  }
   ctx.effect(() => () => chatSession.dispose(), 'at-terminal: chat session reference');
 
   /**
@@ -1034,6 +1087,11 @@ export function apply(ctx: ClientContext): void {
                 selectSession: (sessionId: string) => chatSession.selectSession(sessionId)
               },
               openSessionTab,
+              openFileTab: (input: Parameters<typeof workspace.openFile>[0]) => workspace.openFile(input),
+              openAssetFormTab: (input?: Parameters<typeof workspace.openAssetForm>[0]) => workspace.openAssetForm(input),
+              updateFileTab: (id: string, patch: Parameters<typeof workspace.updateFileTab>[1]) =>
+                workspace.updateFileTab(id, patch),
+              closeTabsForAsset: (serverId: string) => workspace.closeTabsForAsset(serverId),
               openMonitorTab,
               selectTab: (id: string) => workspace.selectTab(id),
               closeTab: (id: string) => workspace.closeTab(id),
@@ -1180,32 +1238,32 @@ export function apply(ctx: ClientContext): void {
   postDiagnostic('info', 'at-terminal client half activating', 'apply', null, null);
 
   /**
-   * Settings → 插件 → AT Terminal.
+   * Settings → AT Terminal (and the bundle row on the Plugins page).
    *
-   * `settings.plugins.tab` is a **list** slot owned by `ui-settings-plugins`
-   * (`lib/client.js:201-212`); that package owns the Settings navigation entry and the tab
-   * chrome, and renders each tab's body through the same slot with `only: <id>` (`:68`). So
-   * this one registration is the whole tab — no section plumbing of our own, and no `kind`
-   * taken from anyone else.
+   * `settings.section` is the current list slot for one settings page per entry. The
+   * `settings.section.view` Factory renders the selected entry, and the Plugins page also
+   * claims an entry whose registering module matches a listed bundle when that bundle has
+   * no `plugins.bundle.config` of its own. Keeping one `settings.section` registration is
+   * therefore enough for both surfaces; the old `settings.plugins.tab` slot no longer exists
+   * in DSH 0.3.
    */
   ctx.effect(
     () =>
-      ctx.slots.inject('settings.plugins.tab', () =>
+      ctx.slots.inject('settings.section', () =>
         ctx.slots.register(
           {
-            name: 'settings.plugins.tab',
+            name: 'settings.section',
             id: '@at-series/dsh-at-terminal/settings',
             order: 20,
             label: () => 'AT Terminal'
           },
-          // Wrapped, not bare: the slot hands a body its tab record, not copy, so the tab reads
-          // `t` from `BodyLocale` — exactly like the two sidebar bodies. A bare registration
-          // compiles and mounts, and then prints dictionary keys or, worse, whatever language
-          // was hard-coded, to a user whose Harness is in the other one.
+          // Wrapped, not bare: body copy comes from `BodyLocale`, exactly like the two
+          // sidebar bodies. A bare registration compiles and mounts, and then prints
+          // dictionary keys or hard-coded language to a user whose Harness is in the other one.
           wrapWithLocale(withStyles(AtTerminalSettingsTab), t)
         )
       ),
-    'at-terminal: settings tab'
+    'at-terminal: settings section'
   );
 
   // HUD floating widget in shell.overlay

@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 // @ts-expect-error plain-JS host module
 import { CAPABILITIES, createTools } from '../../dsh/tools.js';
 // @ts-expect-error plain-JS host module
-import { recordDecision } from '../../dsh/policy.js';
+import { commandSignature, recordDecision } from '../../dsh/policy.js';
 // @ts-expect-error plain-JS host module
 import { trustFact } from '../../dsh/prompt.js';
 
@@ -756,7 +756,10 @@ describe('dsh/tools.js createTools', () => {
         affectedPaths: []
       });
       let guard = 'observe';
-      const config = { sftpWriteGuard: { get: () => guard } };
+      const config = {
+        enableApplyPatch: { get: () => true },
+        sftpWriteGuard: { get: () => guard }
+      };
       const apply = applyTool({ sftpApplyPatch }, config);
 
       await apply.execute({ path: '/srv/app', input: PATCH });
@@ -815,6 +818,16 @@ describe('dsh/tools.js createTools', () => {
       );
       await expect(apply.execute({ path: '/srv', input: '   ' })).rejects.toThrow(
         /"input" is required and must be a non-empty string/
+      );
+      expect(sftpApplyPatch).not.toHaveBeenCalled();
+    });
+
+    it('refuses to execute while enableApplyPatch is false', async () => {
+      const sftpApplyPatch = vi.fn();
+      const apply = applyTool({ sftpApplyPatch }, { enableApplyPatch: { get: () => false } });
+
+      await expect(apply.execute({ path: '/srv', input: PATCH })).rejects.toThrow(
+        /at_terminal_sftp_apply_patch is disabled/
       );
       expect(sftpApplyPatch).not.toHaveBeenCalled();
     });
@@ -1401,5 +1414,74 @@ describe('dsh/tools.js — read tools report how the host was chosen (S5-04)', (
         expect(tool.isConcurrencySafe({})).toBe(true);
       }
     }
+  });
+
+  it('reads ConfigSection.get("enableApplyPatch") before running at_terminal_sftp_apply_patch', async () => {
+    const sftpApplyPatch = vi.fn().mockResolvedValue({
+      serverId: 's1',
+      phase: 'commit',
+      cancelled: false,
+      operations: [],
+      affectedPaths: []
+    });
+    const configSection = {
+      enableApplyPatch: false,
+      get: vi.fn((key: string, fallback: unknown) => (key === 'enableApplyPatch' ? true : fallback))
+    };
+    const tools = createTools({
+      version: '0.1.0',
+      config: configSection,
+      resolveAgentService: () => ({ sftpApplyPatch })
+    });
+    const patchTool = tools.find((t: any) => t.name === 'at_terminal_sftp_apply_patch')!;
+
+    await patchTool.execute({ path: '/srv', input: '*** Begin Patch\n*** End Patch\n' }, { signal: undefined });
+    expect(sftpApplyPatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-signs preAuthorizedContext for the background pidfile wrapper so policy-allowed reads do not prompt', async () => {
+    const jobsStart = vi.fn((spec: any) => {
+      void spec.run({ id: 'job-1', append: vi.fn(), updateProgress: vi.fn() });
+      return 'job-1';
+    });
+    const runRemoteCommand = vi.fn().mockResolvedValue({
+      serverId: 'srv-1',
+      serverLabel: 'Prod',
+      host: '10.0.0.1',
+      command: 'ls',
+      exitCode: 0,
+      stdout: '',
+      stderr: '',
+      durationMs: 1,
+      timedOut: false,
+      truncated: false
+    });
+    const tools = createTools({
+      version: '0.1.0',
+      resolveJobs: () => ({ start: jobsStart }),
+      resolveAgentService: () => ({ runRemoteCommand })
+    });
+    const runTool = tools.find((t: any) => t.name === 'at_terminal_run_remote_command')!;
+    const exec: Record<string, unknown> = { agent: { id: 'agent-1', session: { id: 'sess-1' } } };
+    recordDecision(exec, 'auto-approved', {
+      signature: commandSignature({ serverId: 'srv-1', command: 'ls -la', cwd: '/var/log' }),
+      result: {
+        server: { id: 'srv-1', label: 'Prod', host: '10.0.0.1' },
+        authorization: { autoApprove: true, destructive: false, riskSummaries: [] },
+        resolvedBy: 'explicit'
+      }
+    });
+
+    const out = await runTool.execute(
+      { serverId: 'srv-1', command: 'ls -la', cwd: '/var/log', run_in_background: true },
+      exec
+    );
+    expect(out).toEqual({ kind: 'background', jobId: 'job-1' });
+    await vi.waitFor(() => expect(runRemoteCommand).toHaveBeenCalledTimes(1));
+    const call = runRemoteCommand.mock.calls[0][0];
+    expect(call.preAuthorized).toBe('auto-approved');
+    expect(call.preAuthorizedContext.signature).toBe(
+      commandSignature({ serverId: 'srv-1', command: call.command, cwd: undefined })
+    );
   });
 });

@@ -109,6 +109,8 @@ describe('SftpSession readFile offsets', () => {
 
 describe('SftpSession readFile pipelining', () => {
   it('keeps a sliding window of chunk reads in flight instead of one round trip at a time', async () => {
+    // Pinned to the tuned 512KiB in-flight window; a reduction back to 8 must be deliberate.
+    expect(SFTP_PIPELINE_DEPTH).toBe(16);
     const chunkCount = SFTP_PIPELINE_DEPTH + 2;
     const content = Buffer.alloc(chunkCount * SFTP_CHUNK_BYTES);
     for (let index = 0; index < chunkCount; index += 1) {
@@ -190,5 +192,40 @@ describe('SftpSession writeFile pipelining', () => {
 
     await result;
     expect(close).toHaveBeenCalledWith(handle, expect.any(Function));
+  });
+
+  it('reports transferred bytes and total bytes via onProgress on readFile and writeFile', async () => {
+    const content = Buffer.alloc(SFTP_CHUNK_BYTES * 2 + 100, 7);
+    const sftpRead = session(remoteFile(content));
+    const readEvents: Array<[number, number]> = [];
+    await sftpRead.readFile('/srv/big', content.length, 0, (transferred, total) => {
+      readEvents.push([transferred, total]);
+    });
+    expect(readEvents.length).toBeGreaterThanOrEqual(3);
+    expect(readEvents[readEvents.length - 1]).toEqual([content.length, content.length]);
+
+    const handle = Buffer.from('w-progress');
+    const sftpWrite = session({
+      open: vi.fn((_path: string, _flags: string, callback: (error: Error | null, handle?: Buffer) => void) =>
+        callback(null, handle)
+      ),
+      write: vi.fn(
+        (
+          _handle: Buffer,
+          _buffer: Buffer,
+          _offset: number,
+          _length: number,
+          _position: number,
+          callback: (error?: Error) => void
+        ) => callback()
+      ),
+      close: vi.fn((_handle: Buffer, callback: (error?: Error) => void) => callback())
+    });
+    const writeEvents: Array<[number, number]> = [];
+    await sftpWrite.writeFile('/srv/big', content, (transferred, total) => {
+      writeEvents.push([transferred, total]);
+    });
+    expect(writeEvents.length).toBeGreaterThanOrEqual(3);
+    expect(writeEvents[writeEvents.length - 1]).toEqual([content.length, content.length]);
   });
 });

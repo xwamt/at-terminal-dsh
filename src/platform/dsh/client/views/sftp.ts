@@ -1,11 +1,9 @@
 /**
  * The file page: a **read-only** tree of the followed SSH terminal's remote filesystem.
  *
- * Read-only is the whole of DSH-23, and it shows in what is deliberately absent: no
- * rename, no delete, no upload, no drag and drop. Those exist in the VS Code variant and
- * they will arrive here when the Host half grows the RPCs for them; a control that cannot
- * work is worse than no control, which is the same reason the server form ships without
- * its "Test Connection" button.
+ * DSH-23 keeps the tree itself read-only: no rename or delete. Upload is the one write
+ * affordance the Host supports, offered from the toolbar picker and by dropping files on the
+ * tree; the picker's glyph points out of the tray so it cannot read as a download.
  *
  * The page renders exactly the rows `flattenSftpTree` returns — all the recursion and all
  * four state cases live there, where they are unit-tested without a DOM.
@@ -39,8 +37,8 @@ import {
   chevronUpRegular,
   fileRegular,
   folderRegular,
-  importRegular,
   refreshRegular,
+  uploadRegular,
   symlinkRegular,
   warningTriangleRegular
 } from '../icons';
@@ -48,7 +46,6 @@ import {
   h,
   navPanelId,
   navTabId,
-  pathLabel,
   renderFailure,
   renderNav,
   type AsyncState,
@@ -89,6 +86,8 @@ export interface SftpViewProps {
   onScrollTop?(top: number): void;
   onToggle(path: string): void;
   onGoUp(): void;
+  /** Jump the tree root to an ancestor picked from the breadcrumb. */
+  onNavigate?(path: string): void;
   onRefresh(): void;
   /**
    * The file the toolbar's actions act on, or `null`.
@@ -291,7 +290,12 @@ function renderDisclosure(t: Translate, row: SftpRow, onToggle: (path: string) =
       'data-at-terminal-action': 'sftp-toggle',
       'data-at-terminal-path': path,
       title: row.expanded ? t('sftp.collapse') : t('sftp.expand'),
-      onClick: () => onToggle(path)
+      onClick: (event?: { stopPropagation?(): void }) => {
+        // The row below toggles too; without this a click on the chevron flips twice and
+        // appears to do nothing.
+        event?.stopPropagation?.();
+        onToggle(path);
+      }
     },
     h(
       'span',
@@ -512,7 +516,13 @@ function renderRow(t: Translate, row: SftpRow, props: SftpViewProps, focusedKey:
       'data-at-terminal-entry': entry.type,
       title: entry.path,
       ...rowInteraction(props, row, focused, {
-        onClick: selectable ? () => props.onSelect(entry.path) : undefined,
+        // A directory row is a toggle target across its whole width; a file row selects. The
+        // disclosure button still owns its own click (it stops propagation above).
+        onClick: selectable
+          ? () => props.onSelect(entry.path)
+          : row.expandable
+            ? () => props.onToggle(entry.path)
+            : undefined,
         // Double-click is the gesture the 资产 list already taught this panel for "open the
         // thing this row names", so it opens the viewer rather than inventing a second one.
         onDoubleClick: selectable ? () => props.onOpen(entry.path, 'view') : undefined,
@@ -582,10 +592,6 @@ function renderTransferProgress(t: Translate, progress: SftpTransferProgress): E
 function renderStatus(t: Translate, props: SftpViewProps): El[] {
   const nodes: El[] = [];
   const state = props.state;
-
-  if (props.progress !== null) {
-    nodes.push(renderTransferProgress(t, props.progress));
-  }
 
   // Above everything, including the read's own state: an upload's outcome is about the
   // action the user just took, and burying it under a fresh `pending` spinner would hide it
@@ -771,8 +777,9 @@ function renderUploadControl(t: Translate, props: SftpViewProps): El {
       'data-at-terminal-action': 'sftp-upload'
     },
     // The icon is the visible half; the name is on the input below, which is the focusable element
-    // inside this label — and on the tooltip, which is what a mouse user reads.
-    h('span', { 'aria-hidden': 'true' }, importRegular({ size: 16 })),
+    // inside this label — and on the tooltip, which is what a mouse user reads. The arrow points
+    // **out of** the tray so this cannot be mistaken for the download action two rows below.
+    h('span', { 'aria-hidden': 'true' }, uploadRegular({ size: 16 })),
     h('input', {
       type: 'file',
       multiple: true,
@@ -800,7 +807,8 @@ function renderToolbar(t: Translate, props: SftpViewProps): El {
   const state = props.state;
   const listing = state.kind === 'ok' ? sftpListing(state.result) : undefined;
   const live = listing !== undefined && listing.kind === 'active';
-  const canGoUp = live && listing.rootPath !== '' && listing.rootPath !== '/';
+  const currentDir = listing === undefined ? '' : listing.path || listing.rootPath;
+  const canGoUp = live && currentDir !== '' && currentDir !== '/';
   return h(
     'div',
     { className: 'att-toolbar' },
@@ -915,18 +923,85 @@ function renderFileActions(t: Translate, props: SftpViewProps): El | null {
   );
 }
 
+/**
+ * The path bar doubles as a breadcrumb.
+ *
+ * `sftp.list` accepts a `path`, so every ancestor segment is a real destination rather than a
+ * label. Clicking one asks the body to re-root the tree there; the body owns the request because
+ * only it knows the terminal id. With no `onNavigate` the segments still render as plain text,
+ * which keeps the VS Code-style fallback honest.
+ */
 function renderPath(t: Translate, props: SftpViewProps): El {
   const listing = props.state.kind === 'ok' ? sftpListing(props.state.result) : undefined;
   const rootPath = listing === undefined ? '' : listing.rootPath;
+  const currentPath = listing !== undefined && listing.path !== '' ? listing.path : rootPath;
+  const crumbs: El[] = [];
+  if (currentPath !== '') {
+    const absolute = currentPath.startsWith('/');
+    const parts = currentPath.split('/').filter(Boolean);
+    let accumulated = absolute ? '' : '';
+    // The filesystem root itself is a destination (`/`); the first crumb names it.
+    if (absolute) {
+      crumbs.push(
+        props.onNavigate === undefined
+          ? h('span', { key: 'root', className: 'att-breadcrumb', 'aria-current': currentPath === '/' ? 'page' : undefined }, '/')
+          : h(
+              'button',
+              {
+                key: 'root',
+                type: 'button',
+                className: 'att-breadcrumb',
+                'aria-current': currentPath === '/' ? 'page' : undefined,
+                onClick: () => props.onNavigate?.('/'),
+                'data-at-terminal-action': 'sftp-crumb',
+                'data-at-terminal-path': '/'
+              },
+              '/'
+            )
+      );
+    }
+    parts.forEach((part, index) => {
+      accumulated = absolute ? `${accumulated}/${part}` : accumulated === '' ? part : `${accumulated}/${part}`;
+      const target = accumulated;
+      const isLast = index === parts.length - 1;
+      if (crumbs.length > 0) crumbs.push(h('span', { key: `sep-${target}`, className: 'att-breadcrumb-sep', 'aria-hidden': 'true' }, '›'));
+      crumbs.push(
+        props.onNavigate === undefined || isLast
+          ? h(
+              'span',
+              {
+                key: target,
+                className: 'att-breadcrumb',
+                'aria-current': isLast ? 'page' : undefined,
+                title: target
+              },
+              part
+            )
+          : h(
+              'button',
+              {
+                key: target,
+                type: 'button',
+                className: 'att-breadcrumb',
+                title: target,
+                onClick: () => props.onNavigate?.(target),
+                'data-at-terminal-action': 'sftp-crumb',
+                'data-at-terminal-path': target
+              },
+              part
+            )
+      );
+    });
+  }
   return h(
     'div',
-    { className: 'att-statusbar', role: 'status', 'data-at-terminal-sftp-path': text(rootPath) },
+    { className: 'att-statusbar', role: 'status', 'data-at-terminal-sftp-path': text(currentPath) },
     // An unresolved root keeps its own sentence rather than an empty path label:
     // "unknown" and "the empty string" are different answers, and the bar is the
     // only place that knows which one it has.
-    rootPath === ''
+    currentPath === ''
       ? h('span', { className: 'att-dir', title: '' }, t('sftp.pathUnknown'))
-      : pathLabel(rootPath),
+      : h('span', { className: 'att-breadcrumbs', 'aria-label': t('sftp.title') }, ...crumbs),
     listing !== undefined && listing.kind === 'active'
       ? h('span', { className: 'att-chip' }, t('sftp.entryCount', { count: count(listing.entries.length) }))
       : null
@@ -965,6 +1040,57 @@ export function SftpTree(props: SftpViewProps): El {
       ref: props.scrollRef,
       onScroll: (event: { currentTarget?: { scrollTop?: unknown } }) =>
         props.onScrollTop?.(Number(event?.currentTarget?.scrollTop ?? 0)),
+      // Dropping files anywhere on the tree uploads to the directory the tree is rooted at.
+      // The class is toggled directly because this is a pure render function: a `useState` for
+      // a transient drag highlight would make every row re-render on dragover.
+      onDragOver: (event: {
+        preventDefault(): void;
+        stopPropagation(): void;
+        currentTarget: { classList: { add(name: string): void } };
+        dataTransfer?: { types?: ArrayLike<string> | null };
+      }) => {
+        if (props.busy || props.uploading || props.uploadTarget === '') return;
+        const types = event.dataTransfer?.types;
+        const hasFiles = types === undefined || types === null || Array.from(types).includes('Files');
+        if (!hasFiles) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.currentTarget.classList.add('is-drop-target');
+      },
+      onDragLeave: (event: {
+        currentTarget: { classList: { remove(name: string): void }; contains(node: unknown): boolean };
+        relatedTarget?: unknown;
+      }) => {
+        // Moving between rows fires dragleave/dragenter pairs; only a leave that exits the whole
+        // tree ends the highlight.
+        const next = event.relatedTarget;
+        if (next !== null && next !== undefined && event.currentTarget.contains(next)) return;
+        event.currentTarget.classList.remove('is-drop-target');
+      },
+      onDrop: (event: {
+        preventDefault(): void;
+        stopPropagation(): void;
+        currentTarget: { classList: { remove(name: string): void } };
+        dataTransfer?: {
+          files?: ArrayLike<File> | null;
+          items?: ArrayLike<{ webkitGetAsEntry?: () => { isDirectory?: boolean } | null }> | null;
+        };
+      }) => {
+        event.preventDefault();
+        event.stopPropagation();
+        event.currentTarget.classList.remove('is-drop-target');
+        if (props.busy || props.uploading || props.uploadTarget === '') return;
+        const items = event.dataTransfer?.items;
+        const files = event.dataTransfer?.files;
+        const picked: File[] = [];
+        for (let index = 0; index < (files?.length ?? 0); index += 1) {
+          const entry = items?.[index]?.webkitGetAsEntry?.();
+          if (entry?.isDirectory === true) continue;
+          const file = files?.[index];
+          if (file !== undefined) picked.push(file);
+        }
+        if (picked.length > 0) props.onUpload(picked);
+      },
       ...hostContainer
     },
     renderStatus(t, props),
@@ -1007,6 +1133,7 @@ export function renderSftpView(props: SftpViewProps): El {
         'data-at-terminal-sftp-compact': 'true',
         style: { display: 'flex', flexDirection: 'column', minHeight: 0, height: '100%' }
       },
+      props.progress !== null ? renderTransferProgress(t, props.progress) : null,
       SftpTree(props)
     );
   }
@@ -1024,6 +1151,7 @@ export function renderSftpView(props: SftpViewProps): El {
     },
     renderToolbar(t, props),
     renderFileActions(t, props),
+    props.progress !== null ? renderTransferProgress(t, props.progress) : null,
     SftpTree(props),
     renderPath(t, props)
   );

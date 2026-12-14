@@ -20,7 +20,7 @@
  * registry keeps its state outside React, so React only has to exist for the module to import.
  */
 
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   attachEngine,
@@ -33,8 +33,10 @@ import {
   isSessionLive,
   retainSessionKeys,
   setSessionTarget,
+  TERMINAL_ID,
   type TerminalSession
 } from '../../src/platform/dsh/client/sessions';
+import { createTerminalFrameHandler } from '../../src/platform/dsh/client/frames';
 import type { TerminalEngine } from '../../src/platform/dsh/client/xtermEngine';
 
 /* ---------------------------------- doubles ---------------------------------- */
@@ -308,5 +310,156 @@ describe('session inventory — the workspace store is authoritative', () => {
     const before = ensureSession('tab-one');
     retainSessionKeys([]);
     expect(ensureSession('tab-one')).not.toBe(before);
+  });
+});
+
+/* ------------------- PERF-10: binary terminal output frames ------------------- */
+
+/** Build one `[0x01][idLen][UTF-8 id][raw bytes]` frame. */
+function binaryTerminalFrame(id: string, bytes: Uint8Array): Uint8Array {
+  const idBytes = new TextEncoder().encode(id);
+  const frame = new Uint8Array(2 + idBytes.length + bytes.length);
+  frame[0] = 0x01;
+  frame[1] = idBytes.length;
+  frame.set(idBytes, 2);
+  frame.set(bytes, 2 + idBytes.length);
+  return frame;
+}
+
+function frameHarness() {
+  const outputs: Uint8Array[] = [];
+  const handler = createTerminalFrameHandler({
+    requestOpen: () => undefined,
+    onOpened: () => undefined,
+    onState: () => undefined,
+    onOutput: (bytes) => outputs.push(bytes.slice()),
+    onError: () => undefined,
+    onClosed: () => undefined
+  });
+  return { handler, outputs };
+}
+
+describe('terminal frame handler — binary output frames (PERF-10)', () => {
+  it('decodes ArrayBuffer and Uint8Array frames with the same layout', () => {
+    const { handler, outputs } = frameHarness();
+    const bytes = new Uint8Array([0x68, 0xc3, 0xa9]); // "hé" in UTF-8, split nowhere
+    const frame = binaryTerminalFrame('at-terminal-pane', bytes);
+
+    handler.handle(frame);
+    const arrayBuffer = frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength);
+    handler.handle(arrayBuffer);
+
+    expect(outputs).toHaveLength(2);
+    expect(outputs[0]).toEqual(bytes);
+    expect(outputs[1]).toEqual(bytes);
+  });
+
+  it('ignores unknown frame types and truncated frames instead of inventing output', () => {
+    const { handler, outputs } = frameHarness();
+    // Frame type 0x02 is not terminal output in this build.
+    handler.handle(new Uint8Array([0x02, 0x01, 0x61, 0x62]));
+    // idLen promises more bytes than the frame contains.
+    handler.handle(new Uint8Array([0x01, 0x0a, 0x61]));
+    // Too short for the two-byte header.
+    handler.handle(new Uint8Array([0x01]));
+    expect(outputs).toEqual([]);
+  });
+
+  it('keeps legacy JSON output and binary output in arrival order', () => {
+    const { handler, outputs } = frameHarness();
+    handler.handle(
+      JSON.stringify({ type: 'terminal.output', data: Buffer.from('A').toString('base64') })
+    );
+    handler.handle(binaryTerminalFrame('at-terminal-pane', new Uint8Array([0x42])));
+    handler.handle(
+      JSON.stringify({ type: 'terminal.output', data: Buffer.from('C').toString('base64') })
+    );
+
+    expect(outputs.map((bytes) => String.fromCharCode(...bytes)).join('')).toBe('ABC');
+  });
+});
+
+describe('session wire — binaryOutput negotiation (PERF-10)', () => {
+  interface FakeWebSocketInstance {
+    url: string;
+    binaryType: string;
+    readyState: number;
+    sent: string[];
+    onmessage: ((event: { data?: unknown }) => void) | null;
+    send(data: string): void;
+    close(): void;
+    emitMessage(data: unknown): void;
+  }
+
+  function fakeWebSocketClass(): { instances: FakeWebSocketInstance[]; WebSocket: new (url: string) => FakeWebSocketInstance } {
+    const instances: FakeWebSocketInstance[] = [];
+    class FakeWebSocket implements FakeWebSocketInstance {
+      url: string;
+      binaryType = 'blob';
+      readyState = 1;
+      sent: string[] = [];
+      onmessage: ((event: { data?: unknown }) => void) | null = null;
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((event?: unknown) => void) | null = null;
+
+      constructor(url: string) {
+        this.url = url;
+        instances.push(this);
+      }
+
+      send(data: string): void {
+        this.sent.push(data);
+      }
+
+      close(): void {
+        this.readyState = 3;
+      }
+
+      emitMessage(data: unknown): void {
+        this.onmessage?.({ data });
+      }
+    }
+    return { instances, WebSocket: FakeWebSocket };
+  }
+
+  beforeEach(() => {
+    disposeAllSessions('test');
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    disposeAllSessions('test');
+  });
+
+  it('sets binaryType, requests binary output, and decodes a binary frame into the engine', async () => {
+    const fake = fakeWebSocketClass();
+    vi.stubGlobal('window', {
+      location: { protocol: 'http:', host: '127.0.0.1:4321' },
+      WebSocket: fake.WebSocket
+    });
+
+    const session = ensureSession('tab-wire');
+    setSessionTarget(session, 'srv-1');
+    const engine = fakeEngine();
+    attachEngine(session, engine.engine);
+
+    await connectSession(session);
+    expect(fake.instances).toHaveLength(1);
+    const socket = fake.instances[0];
+    // Before the first message can arrive: a Blob would be undecodable by the synchronous handler.
+    expect(socket.binaryType).toBe('arraybuffer');
+
+    socket.emitMessage(JSON.stringify({ type: 'hello' }));
+    expect(socket.sent).toHaveLength(1);
+    expect(JSON.parse(socket.sent[0])).toMatchObject({
+      type: 'terminal.open',
+      id: TERMINAL_ID,
+      binaryOutput: true
+    });
+
+    socket.emitMessage(binaryTerminalFrame(TERMINAL_ID, new Uint8Array([0x68, 0x69])));
+    expect(textOf(engine)).toBe('hi');
+    disconnectSession(session);
   });
 });

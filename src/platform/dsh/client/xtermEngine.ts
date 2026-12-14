@@ -89,6 +89,8 @@ export interface TerminalEngine {
   /** Re-fit to the container and report the size, e.g. after the page becomes visible. */
   fit(): void;
   focus(): void;
+  /** Open the in-terminal find bar (the toolbar button shares what Ctrl/⌘+F does). */
+  openSearch?(): void;
   readonly cols: number;
   readonly rows: number;
   dispose(): void;
@@ -258,6 +260,9 @@ export function createTerminalEngine(options: CreateTerminalEngineOptions): Term
     },
     focus(): void {
       term.focus();
+    },
+    openSearch(): void {
+      searchController.open();
     },
     get cols(): number {
       return term.cols;

@@ -25,7 +25,7 @@
  */
 
 import { SETTINGS_FIELDS, readSettings } from './settings.js'
-import { readPreExecuteDecision } from './policy.js'
+import { commandSignature, readPreExecuteContext, readPreExecuteDecision } from './policy.js'
 import { spillIfOverBudget } from './spill.js'
 import { sectionStatusText, updateTrustFact } from './prompt.js'
 import { skillStatusText } from './skills.js'
@@ -525,6 +525,7 @@ export function createRunRemoteCommandTool({
   resolveSpillStore,
   resolveJobs,
   resolveJobToolNames,
+  onJobStarted,
   logger
 } = {}) {
   return {
@@ -589,7 +590,7 @@ export function createRunRemoteCommandTool({
           // `job_output`/`job_kill` in a standard preset, the plugin's fallback pair when
           // that preset has no job tools. Naming the wrong pair sends the model to a tool it
           // cannot see; the resolver is updated by the job-tool `when` during step admission.
-          const names = resolveJobToolNames?.() ?? { output: 'job_output', kill: 'job_kill' }
+          const names = resolveJobToolNames?.(val.jobId) ?? { output: 'job_output', kill: 'job_kill' }
           return [
             {
               type: 'text',
@@ -632,18 +633,31 @@ export function createRunRemoteCommandTool({
         // Read once, before either path: the value is what lets the service skip a second
         // dialog, and a background job must hand it over as well or it would raise the
         // question from a detached context where nobody can answer.
-        const preAuthorized = readPreExecuteDecision(exec)
+        const expectedSignature = commandSignature({
+          serverId: input.serverId,
+          command: input.command,
+          cwd: input.cwd
+        })
+        const preAuthorized = readPreExecuteDecision(exec, expectedSignature)
+        // The full verdict is accepted only when it was produced for exactly these
+        // arguments. Anything else (a middleware rewrite, another call's exec) yields
+        // `undefined`, and both paths below fall back to a fresh authorization.
+        const preAuthorizedContext = readPreExecuteContext(exec, expectedSignature)
         let notice
         if (input.run_in_background === true) {
           // Resolve the server *now* rather than inside the job. `serverId: 'active'` is
           // resolved against the focused terminal, which is not a stable answer across the
           // lifetime of a job — the job would run on one host and its kill would look up
-          // another. One resolution, used by both.
-          const { server } = await service.authorizeCommand({
-            serverId: input.serverId,
-            command: input.command,
-            cwd: input.cwd
-          })
+          // another. One resolution, used by both — and when the gate already resolved it
+          // for this exact call, reuse that answer instead of evaluating the policy again.
+          const { server } =
+            preAuthorizedContext?.result?.server !== undefined
+              ? preAuthorizedContext.result
+              : await service.authorizeCommand({
+                  serverId: input.serverId,
+                  command: input.command,
+                  cwd: input.cwd
+                })
           const started = startRemoteCommandJob({
             jobs: resolveJobs?.(),
             exec,
@@ -653,11 +667,13 @@ export function createRunRemoteCommandTool({
             cwd: input.cwd,
             maxOutputBytes: input.maxOutputBytes,
             preAuthorized,
+            preAuthorizedContext,
             logger,
             agentId: typeof exec?.agent?.id === 'string' ? exec.agent.id : undefined,
             sessionId: typeof exec?.agent?.session?.id === 'string' ? exec.agent.session.id : undefined
           })
           if (started.ok) {
+            onJobStarted?.(started.jobId, typeof exec?.agent?.id === 'string' ? exec.agent.id : undefined)
             return { kind: 'background', jobId: started.jobId }
           }
           notice = `run_in_background was not honoured — ${started.reason}. The command ran in the foreground instead, under the usual timeout.`
@@ -668,8 +684,11 @@ export function createRunRemoteCommandTool({
           // The registry's `tools/pre-execute` stage already put this question to the user
           // (or proved the server trusts the command). Handing that conclusion over is what
           // keeps one prompt per command: the service keeps its own authorization check, but
-          // it no longer opens a second dialog.
+          // it no longer opens a second dialog. `preAuthorizedContext` additionally carries
+          // the resolved server and policy verdict, so the body skips the second evaluation
+          // entirely (PERF-04) — only for this call's exact arguments, never across calls.
           preAuthorized,
+          ...(preAuthorizedContext === undefined ? {} : { preAuthorizedContext }),
           // Concurrent SubAgent/AgentTeam calls share one monitor. Passing the identity lets
           // each action be attributed and kept side by side instead of overwriting the last.
           agentId: typeof exec?.agent?.id === 'string' ? exec.agent.id : undefined,
@@ -1459,6 +1478,16 @@ export function createSftpApplyPatchTool({ resolveAgentService, runInContext, se
       if (typeof input.input !== 'string' || input.input.trim() === '') {
         throw new Error('at_terminal_sftp_apply_patch: "input" is required and must be a non-empty string.')
       }
+      const fallbackEnableApplyPatch = readSettings(config).enableApplyPatch
+      const enableApplyPatch =
+        config !== null && typeof config === 'object' && typeof config.get === 'function'
+          ? config.get('enableApplyPatch', fallbackEnableApplyPatch)
+          : fallbackEnableApplyPatch
+      if (enableApplyPatch !== true) {
+        throw new Error(
+          'at_terminal_sftp_apply_patch is disabled: enable "enableApplyPatch" in AT Terminal settings first.'
+        )
+      }
       const callCtx = {
         agent: exec?.agent ?? 'default',
         callId: exec?.callId ?? exec?.id,
@@ -2047,6 +2076,7 @@ export function createTools({
   resolveSpillStore,
   resolveJobs,
   resolveJobToolNames,
+  onJobStarted,
   onServersListed,
   logger,
   now
@@ -2066,6 +2096,7 @@ export function createTools({
     resolveSpillStore,
     resolveJobs,
     resolveJobToolNames,
+    onJobStarted,
     onServersListed,
     logger
   }
@@ -2093,6 +2124,4 @@ export function createTools({
     createJobKillTool(shared)
   ]
 }
-
-
 

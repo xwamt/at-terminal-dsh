@@ -163,4 +163,59 @@ describe('workspace store', () => {
     expect(warn).toHaveBeenCalledTimes(1);
     warn.mockRestore();
   });
+
+  it('opens and deduplicates file tabs per session and path', () => {
+    let n = 0;
+    const store = createWorkspaceStore({ storage: null, newId: () => `session-${++n}` });
+    const first = store.openFile({
+      sessionId: 'sess-1',
+      hostTerminalId: 'pty-1',
+      serverId: 'srv-1',
+      serverLabel: 'web-01',
+      path: '/etc/hosts',
+      mode: 'view'
+    });
+    expect(first).toBe('file-1');
+    expect(store.getSnapshot().activeTabId).toBe('file-1');
+
+    // Re-opening same file in edit mode reuses the same tab and upgrades mode
+    const again = store.openFile({
+      sessionId: 'sess-1',
+      hostTerminalId: 'pty-1',
+      serverId: 'srv-1',
+      path: '/etc/hosts',
+      mode: 'edit'
+    });
+    expect(again).toBe('file-1');
+    expect(store.getSnapshot().tabs.filter((t) => t.kind === 'file')).toHaveLength(1);
+    expect(store.getSnapshot().tabs.find((t) => t.id === 'file-1')?.fileMode).toBe('edit');
+
+    // Different session with same path opens a distinct tab
+    const other = store.openFile({
+      sessionId: 'sess-2',
+      hostTerminalId: 'pty-2',
+      serverId: 'srv-2',
+      path: '/etc/hosts',
+      mode: 'view'
+    });
+    expect(other).not.toBe('file-1');
+    expect(store.getSnapshot().tabs.filter((t) => t.kind === 'file')).toHaveLength(2);
+  });
+
+  it('opens, deduplicates, and closes asset-form tabs when the asset is deleted', () => {
+    let n = 0;
+    const store = createWorkspaceStore({ storage: null, newId: () => `session-${++n}` });
+    const newForm = store.openAssetForm({});
+    const newFormAgain = store.openAssetForm({});
+    expect(newFormAgain).toBe(newForm);
+
+    const editForm = store.openAssetForm({ serverId: 'srv-1', serverLabel: 'web-01' });
+    const editFormAgain = store.openAssetForm({ serverId: 'srv-1', serverLabel: 'web-01' });
+    expect(editFormAgain).toBe(editForm);
+    expect(editForm).not.toBe(newForm);
+
+    store.closeTabsForAsset('srv-1');
+    expect(store.getSnapshot().tabs.some((t) => t.id === editForm)).toBe(false);
+    expect(store.getSnapshot().tabs.some((t) => t.id === newForm)).toBe(true);
+  });
 });

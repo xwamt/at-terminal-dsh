@@ -89,16 +89,17 @@ function createReactShim() {
       useContext: (context: { current?: unknown; defaultValue?: unknown }) =>
         context.current === undefined ? context.defaultValue : context.current,
       useState: (initial: unknown) => {
+        const slots = activeSlots;
         const index = cursor;
         cursor += 1;
-        if (!(index in activeSlots.state)) {
-          activeSlots.state[index] = typeof initial === 'function' ? (initial as () => unknown)() : initial;
+        if (!(index in slots.state)) {
+          slots.state[index] = typeof initial === 'function' ? (initial as () => unknown)() : initial;
         }
         return [
-          activeSlots.state[index],
+          slots.state[index],
           (next: unknown) => {
-            activeSlots.state[index] =
-              typeof next === 'function' ? (next as (prev: unknown) => unknown)(activeSlots.state[index]) : next;
+            slots.state[index] =
+              typeof next === 'function' ? (next as (prev: unknown) => unknown)(slots.state[index]) : next;
           }
         ];
       },
@@ -120,13 +121,14 @@ function createReactShim() {
        * body whose hook order drifts between renders.
        */
       useReducer: (reducer: (state: unknown, action: unknown) => unknown, initial: unknown) => {
+        const slots = activeSlots;
         const index = cursor;
         cursor += 1;
-        if (!(index in activeSlots.state)) activeSlots.state[index] = initial;
+        if (!(index in slots.state)) slots.state[index] = initial;
         return [
-          activeSlots.state[index],
+          slots.state[index],
           (action: unknown) => {
-            activeSlots.state[index] = reducer(activeSlots.state[index], action);
+            slots.state[index] = reducer(slots.state[index], action);
           }
         ];
       },
@@ -1778,7 +1780,7 @@ describe('client bundle — apply wiring', () => {
       'main',
       'at-terminal.chat',
       'sidebar.panellist',
-      'settings.plugins.tab',
+      'settings.section',
       'shell.overlay',
       'conversation.session.header.utilities',
       'tool.call.toolview'
@@ -1792,16 +1794,16 @@ describe('client bundle — apply wiring', () => {
   /**
    * The Settings tab, through the same kind of registration the host package uses.
    *
-   * `settings.plugins.tab` is a list slot: a feature contributes a tab by registering into it
-   * through `inject`, and the section renders the body with `only: <id>`. Registering on a bare
-   * `register` (no inject) or under a different slot name would leave a body nothing renders —
-   * visible only as a missing tab in a page nobody in a test would think to open.
+   * `settings.section` is the list slot the settings shell renders through the
+   * `settings.section.view` Factory. Registering on a bare `register` (no inject) or under a
+   * different slot name would leave a body nothing renders — visible only as a missing page
+   * in a test nobody would think to open.
    */
   it('contributes a Settings tab into the slot that owns that page', () => {
-    const tab = harness.slotRegisters.find((entry) => entry.parent === 'settings.plugins.tab');
+    const tab = harness.slotRegisters.find((entry) => entry.parent === 'settings.section');
     expect(tab).toBeDefined();
     expect(tab?.options).toMatchObject({
-      name: 'settings.plugins.tab',
+      name: 'settings.section',
       id: '@at-series/dsh-at-terminal/settings',
       order: 20
     });
@@ -2831,19 +2833,22 @@ describe('client bundle — terminal over the websocket', () => {
       termState: { kind: 'connected', text: '' }
     });
 
+    // UI3-05: the disabled selector is replaced by a compact read-only connection pill, so
+    // there is no *visible* grey truncated <select> occupying the toolbar while the PTY is live.
+    // Its contract node remains in the tree, hidden and disabled.
     const select = findByAction(rendered as Tree, 'term-select');
     expect(select).not.toBeNull();
+    expect(select?.props.hidden).toBe(true);
     expect(select?.props.disabled).toBe(true);
     expect(select?.props['data-at-terminal-locked']).toBe('true');
-    // The reason is reachable by a screen reader, which cannot read a `title` on a disabled
-    // control reliably — and in some browsers not at all.
-    const hints = findAllByClass(rendered as Tree, 'att-sr-only');
-    expect(hints).toHaveLength(1);
-    expect(hints[0].props.id).toBe('att-term-lock-hint');
-    expect(select?.props['aria-describedby']).toBe('att-term-lock-hint');
+    const connection = findByAttribute(rendered as Tree, 'data-at-terminal-connection');
+    expect(connection).not.toBeNull();
+    expect(connection?.props['data-at-terminal-connection']).toBe('connected');
     expect(collectText(rendered as Tree)).toContain('断开');
     // 连接 is gone while live: the same state that locks the target offers the way out.
     expect(findByAction(rendered as Tree, 'term-connect')).toBeNull();
+    // The find trigger is still one click away from the toolbar.
+    expect(findByAction(rendered as Tree, 'term-find')).not.toBeNull();
   });
 
   it('leaves the server selector operable when nothing is connected', async () => {
@@ -3517,7 +3522,7 @@ describe('client bundle — the file tree (DSH-23)', () => {
     expect(harness.fileActionCalls).toHaveLength(1);
     expect(harness.fileActionCalls[0].mode).toBe('download');
     expect(harness.fileActionCalls[0].source.name).toBe('app.js');
-    expect(harness.fileActionCalls[0].source.mediaType).toBe('application/octet-stream');
+    expect(harness.fileActionCalls[0].source.mediaType).toBe('application/x-at-terminal-file');
     // The read callback is the file's bytes, not a URL: the service never fetches for us.
     const blob = await harness.fileActionCalls[0].source.read?.(new AbortController().signal);
     expect((blob as unknown as { parts?: unknown[] })?.parts?.length).toBeGreaterThan(0);
@@ -3965,5 +3970,290 @@ describe('client bundle — sidebar entry icon', () => {
     expect(svg.props['aria-hidden']).toBe('true');
     expect(String(svg.props.className)).toContain('att-panel-icon');
     expect(String(svg.props.className)).toContain('att-panel-icon-active');
+  });
+});
+
+describe('client bundle — integrated workbench UI', () => {
+  function findAttrValue(tree: Tree, name: string, value: string): ElementLike | null {
+    let found: ElementLike | null = null;
+    walk(tree, (node) => {
+      if (found === null && node.props?.[name] === value) found = node;
+    });
+    return found;
+  }
+
+  function mountRealWorkspace(harness: Harness) {
+    const mainEntry = harness.slotRegisters.find(
+      (candidate) => candidate.options.name === 'main' && candidate.options.key === 'at-terminal'
+    );
+    expect(mainEntry).toBeDefined();
+    const injected = (mainEntry!.options.inject as () => Record<string, unknown>)();
+    const hooks = injected.hooks as {
+      workspace: { getSnapshot(): unknown; subscribe(fn: () => void): () => void };
+      chatSession: { getSnapshot(): unknown; subscribe(fn: () => void): () => void };
+    };
+    const Workspace = mainEntry!.component as (props: Record<string, unknown>) => unknown;
+    const renderWorkspace = (): Tree => {
+      harness.tree = deepRender(
+        harness,
+        Workspace({
+          ...injected,
+          useWorkspace: (selector: (s: unknown) => unknown) => selector(hooks.workspace.getSnapshot()),
+          useChatSession: (selector: (s: unknown) => unknown) => selector(hooks.chatSession.getSnapshot())
+        })
+      );
+      return harness.tree;
+    };
+    const settleWorkspace = async (): Promise<Tree> => {
+      renderWorkspace();
+      for (let round = 0; round < 4; round += 1) {
+        harness.shim.drainEffects();
+        await flush();
+        renderWorkspace();
+      }
+      return harness.tree;
+    };
+    return { injected, hooks, renderWorkspace, settleWorkspace };
+  }
+
+  it('renders three resizable & collapsible columns without the legacy asset manager overlay', async () => {
+    const harness = createHarness();
+    primeHappyPath(harness);
+    harness.apply();
+    const { settleWorkspace, renderWorkspace } = mountRealWorkspace(harness);
+    await settleWorkspace();
+
+    expect(findAllByClass(harness.tree, 'att-asset-manager-overlay')).toHaveLength(0);
+    // The top logo row has no second 「new terminal」 + button; the tab strip owns that action.
+    expect(findByAction(harness.tree, 'logo-new-terminal')).toBeNull();
+    expect(findAllByClass(harness.tree, 'att-asset-rail')).toHaveLength(1);
+    expect(findAllByClass(harness.tree, 'att-chat-rail')).toHaveLength(1);
+    expect(findAttrValue(harness.tree, 'data-at-terminal-resizer', 'left')).not.toBeNull();
+    expect(findAttrValue(harness.tree, 'data-at-terminal-resizer', 'right')).not.toBeNull();
+
+    // The collapse control lives in the rail it collapses, not in the logo bar.
+    expect(findByAction(harness.tree, 'toggle-left-rail')).toBeNull();
+    expect(findByAction(harness.tree, 'toggle-right-rail')).toBeNull();
+
+    // Collapse left asset rail from its own header. The collapsed rail leaves a narrow restore
+    // strip at its edge, so the mouse path back is in the same column rather than the logo bar.
+    (findByAction(harness.tree, 'rail-collapse-left')?.props.onClick as () => void)();
+    renderWorkspace();
+    expect(findAllByClass(harness.tree, 'att-asset-rail')).toHaveLength(0);
+    expect(findAttrValue(harness.tree, 'data-at-terminal-resizer', 'left')).toBeNull();
+    expect(findByAction(harness.tree, 'rail-collapse-left')).toBeNull();
+    expect(findByAction(harness.tree, 'toggle-left-rail')).not.toBeNull();
+
+    (findByAction(harness.tree, 'toggle-left-rail')?.props.onClick as () => void)();
+    await settleWorkspace();
+    expect(findAllByClass(harness.tree, 'att-asset-rail')).toHaveLength(1);
+
+    // The right rail's own header owns its collapse control, with the same edge restore.
+    (findByAction(harness.tree, 'rail-collapse-right')?.props.onClick as () => void)();
+    renderWorkspace();
+    expect(findAllByClass(harness.tree, 'att-chat-rail')).toHaveLength(0);
+    expect(findAttrValue(harness.tree, 'data-at-terminal-resizer', 'right')).toBeNull();
+    expect(findByAction(harness.tree, 'toggle-right-rail')).not.toBeNull();
+
+    (findByAction(harness.tree, 'toggle-right-rail')?.props.onClick as () => void)();
+    renderWorkspace();
+    expect(findAllByClass(harness.tree, 'att-chat-rail')).toHaveLength(1);
+  });
+
+  it('closes a centre tab on middle click and exposes the rail overflow menu actions', async () => {
+    const harness = createHarness();
+    primeHappyPath(harness);
+    harness.apply();
+    const { injected, settleWorkspace, renderWorkspace } = mountRealWorkspace(harness);
+    await settleWorkspace();
+
+    // The overflow menu carries the same action ids the old header icons had, so a caller (and
+    // the shortcuts registry) can still trigger them even though they are one click deeper.
+    expect(findByAction(harness.tree, 'rail-more')).not.toBeNull();
+    for (const action of ['import', 'export', 'refresh']) {
+      expect(findByAction(harness.tree, action), `overflow action ${action}`).not.toBeNull();
+    }
+
+    const openSessionTab = injected.openSessionTab as (serverId: string) => boolean;
+    expect(openSessionTab('srv-prod-1')).toBe(true);
+    await settleWorkspace();
+    const tabButton = findByAttribute(harness.tree, 'data-at-terminal-tab') as ElementLike | null;
+    expect(tabButton).not.toBeNull();
+    const tabId = String(tabButton?.props['data-at-terminal-tab']);
+
+    // The capsule owns the gesture: find the wrapper around that tab and fire a middle click.
+    let wrapper: ElementLike | null = null;
+    walk(harness.tree, (node) => {
+      if (wrapper === null && typeof node.props.className === 'string' && node.props.className.includes('att-workspace-tab-wrap') && typeof node.props.onAuxClick === 'function') {
+        wrapper = node;
+      }
+    });
+    expect(wrapper).not.toBeNull();
+    (wrapper!.props.onAuxClick as (event: { button: number; preventDefault(): void }) => void)({
+      button: 1,
+      preventDefault() {}
+    });
+    renderWorkspace();
+    expect(findAttrValue(harness.tree, 'data-at-terminal-tab', tabId)).toBeNull();
+  });
+
+  it('provides right-click context menu in the left asset rail and opens asset-form tabs in centre', async () => {
+    const harness = createHarness();
+    primeHappyPath(harness);
+    let savedPayload: unknown = null;
+    harness.setRpcHandler('servers.save', (params) => {
+      savedPayload = params;
+      return { id: 'srv-prod-1', label: 'web-01-updated' };
+    });
+    harness.apply();
+    const { settleWorkspace, renderWorkspace } = mountRealWorkspace(harness);
+    await settleWorkspace();
+
+    // Groups start folded; open the prod group before reaching its row.
+    const group = findAttrValue(harness.tree, 'data-at-terminal-group', 'prod');
+    expect(group).not.toBeNull();
+    (group!.props.onClick as () => void)();
+    renderWorkspace();
+
+    // Right-click a server row in the left rail
+    const row = findAttrValue(harness.tree, 'data-at-terminal-rail-row', 'srv-prod-1');
+    expect(row).not.toBeNull();
+    (row!.props.onContextMenu as (e: unknown) => void)({ preventDefault() {}, clientX: 20, clientY: 30 });
+    renderWorkspace();
+
+    expect(findByAction(harness.tree, 'menu-connect')).not.toBeNull();
+    expect(findByAction(harness.tree, 'menu-edit')).not.toBeNull();
+    expect(findByAction(harness.tree, 'menu-copy')).not.toBeNull();
+    expect(findByAction(harness.tree, 'menu-remove')).not.toBeNull();
+
+    // Click Edit -> opens asset-form tab in the centre tab strip
+    (findByAction(harness.tree, 'menu-edit')?.props.onClick as () => void)();
+    await settleWorkspace();
+
+    expect(findAttrValue(harness.tree, 'data-at-terminal-tab-kind', 'asset-form')).not.toBeNull();
+    expect(findAllByClass(harness.tree, 'server-form-shell')).toHaveLength(1);
+
+    // Edit label -> marks tab dirty -> Save closes the asset-form tab
+    const labelInput = findByAction(harness.tree, 'server-form-label');
+    (labelInput!.props.onChange as (e: unknown) => void)({ target: { value: 'web-01-updated' } });
+    await settleWorkspace();
+    expect(findAllByClass(harness.tree, 'att-workspace-tab-dirty')).toHaveLength(1);
+
+    // Submit via form onSubmit
+    const form = findAllByClass(harness.tree, 'server-form')[0];
+    (form!.props.onSubmit as (e: { preventDefault(): void }) => void)({ preventDefault() {} });
+    await settleWorkspace();
+
+    expect(savedPayload).not.toBeNull();
+    expect(findAttrValue(harness.tree, 'data-at-terminal-tab-kind', 'asset-form')).toBeNull();
+  });
+
+  it('opens a dedicated centre file editor tab from workspace openFileTab and guards dirty close', async () => {
+    const harness = createHarness();
+    primeHappyPath(harness);
+    harness.setRpcHandler('sftp.readFile', () => ({
+      path: '/etc/hosts',
+      text: '127.0.0.1 localhost\n',
+      eol: 'lf',
+      size: 20,
+      modifiedAt: 100,
+      truncated: false
+    }));
+    harness.apply();
+    const { injected, settleWorkspace, renderWorkspace } = mountRealWorkspace(harness);
+    await settleWorkspace();
+
+    const openFileTab = injected.openFileTab as (input: {
+      sessionId: string;
+      hostTerminalId: string;
+      serverId: string;
+      serverLabel: string;
+      path: string;
+      mode: 'view' | 'edit';
+    }) => string;
+    const fileTabId = openFileTab({
+      sessionId: 'sess-1',
+      hostTerminalId: 'pty-1',
+      serverId: 'srv-prod-1',
+      serverLabel: 'web-01',
+      path: '/etc/hosts',
+      mode: 'edit'
+    });
+    await settleWorkspace();
+
+    expect(findAttrValue(harness.tree, 'data-at-terminal-tab-kind', 'file')).not.toBeNull();
+    const editor = findByAttribute(harness.tree, 'data-at-terminal-sftp-editor');
+    expect(editor).not.toBeNull();
+
+    // Modify buffer -> tab shows dirty indicator -> closing asks confirmation
+    (editor!.props.onChange as (e: unknown) => void)({ target: { value: '127.0.0.1 localhost\n10.0.0.1 web-01\n' } });
+    await settleWorkspace();
+    expect(findAllByClass(harness.tree, 'att-workspace-tab-dirty')).toHaveLength(1);
+
+    const closeBtn = findAllByClass(harness.tree, 'att-workspace-tab-close')[0];
+    (closeBtn!.props.onClick as (e: { stopPropagation(): void }) => void)({ stopPropagation() {} });
+    renderWorkspace();
+    expect(findAllByClass(harness.tree, 'att-dialog')).toHaveLength(1);
+
+    // Cancel close -> tab stays open
+    (findByAction(harness.tree, 'confirm-cancel')?.props.onClick as () => void)();
+    await settleWorkspace();
+    expect(findAttrValue(harness.tree, 'data-at-terminal-tab', fileTabId)).not.toBeNull();
+
+    // Confirm close -> tab closes cleanly
+    (closeBtn!.props.onClick as (e: { stopPropagation(): void }) => void)({ stopPropagation() {} });
+    renderWorkspace();
+    (findByAction(harness.tree, 'confirm-accept')?.props.onClick as () => void)();
+    await settleWorkspace();
+    expect(findAttrValue(harness.tree, 'data-at-terminal-tab', fileTabId)).toBeNull();
+  });
+
+  it('wraps embedded chat slot in .att-chat-body separate from .att-chat-sessionbar', async () => {
+    const harness = createHarness();
+    primeHappyPath(harness);
+    harness.apply();
+    const mainEntry = harness.slotRegisters.find(
+      (candidate) => candidate.options.name === 'main' && candidate.options.key === 'at-terminal'
+    );
+    const injected = (mainEntry!.options.inject as () => Record<string, unknown>)();
+    const hooks = injected.hooks as { workspace: { getSnapshot(): unknown } };
+    const Workspace = mainEntry!.component as (props: Record<string, unknown>) => unknown;
+    const readyChat = {
+      status: 'ready',
+      sessionId: 'chat-1',
+      reference: { sessionId: 'chat-1', release: () => undefined },
+      agentPreset: 'at-ops',
+      sessions: [{ id: 'chat-1', title: '巡检', blank: false }]
+    };
+    const renderReady = () => {
+      harness.tree = deepRender(
+        harness,
+        Workspace({
+          ...injected,
+          useWorkspace: (selector: (s: unknown) => unknown) => selector(hooks.workspace.getSnapshot()),
+          useChatSession: (selector: (s: unknown) => unknown) => selector(readyChat),
+          SessionProvider: (p: Record<string, unknown>) =>
+            harness.shim.react.createElement('div', { className: 'provider-wrap' }, p.children),
+          renderSlot: () => harness.shim.react.createElement('div', { className: 'chat-slot-inner' })
+        })
+      );
+    };
+    renderReady();
+    harness.shim.drainEffects();
+    await flush();
+    renderReady();
+
+    expect(findAllByClass(harness.tree, 'att-chat-sessionbar')).toHaveLength(1);
+    expect(findAllByClass(harness.tree, 'att-chat-body')).toHaveLength(1);
+    expect(findByAction(harness.tree, 'rail-collapse-right')).not.toBeNull();
+    expect(findByAction(harness.tree, 'toggle-right-rail')).toBeNull();
+  });
+
+  it('keeps overlay modals fixed above the HUD, preserves custom icon sizes, and styles DSH 0.3 factory slots', () => {
+    const css = readFileSync(join(process.cwd(), 'dsh/client.styles.js'), 'utf8');
+    expect(css).toMatch(/\.att-overlay\s*\{\s*position:\s*fixed;\s*inset:\s*0;\s*z-index:\s*1100;/);
+    expect(css).toContain('.att-icon:not([width])');
+    expect(css).toContain('.att-chat-body > [data-slot-factory] > *');
+    expect(css).toMatch(/\.att-monitor-badge-static-dot\s*\{\s*display:\s*inline-block;/);
   });
 });

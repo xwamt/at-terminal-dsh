@@ -158,9 +158,44 @@ export async function callRpc(
   return body.result;
 }
 
-/** Fetch real-time hardware metrics from the Host. */
-export async function getHardwareMetricsRpc(serverId?: string): Promise<HardwareMetrics> {
-  return (await callRpc('monitor.metrics.get', { serverId })) as HardwareMetrics;
+/**
+ * In-flight `monitor.metrics.get` requests, keyed by `serverId` ('' is the local machine).
+ *
+ * The HUD (4s) and the monitor page (3s) both show metrics for whichever server is active, so
+ * they routinely ask the same question within the same few hundred milliseconds. Each answer is
+ * a full probe on the remote host — not a cached state read — so two callers means two SSH
+ * command executions for one screen. Sharing the pending promise collapses that to one.
+ *
+ * The entry is removed in `finally`, so the map only ever holds requests that are still running:
+ * the next poll after a completion starts a fresh probe instead of replaying a stale answer.
+ */
+const hardwareMetricsInFlight = new Map<string, Promise<HardwareMetrics>>();
+
+/** Fetch real-time hardware metrics from the Host, coalescing concurrent calls per server. */
+export function getHardwareMetricsRpc(serverId?: string): Promise<HardwareMetrics> {
+  // `undefined` and `''` both mean "the local machine" — one key, one probe.
+  const key = serverId ?? '';
+  const existing = hardwareMetricsInFlight.get(key);
+  if (existing !== undefined) return existing;
+
+  /*
+   * Not an `async` function on purpose: an async wrapper would return a *new* Promise adopting
+   * this one, so two concurrent callers would not literally share the object. Callers may rely
+   * on the dedup being visible (`first === second`), and it also makes the map value exactly
+   * what every caller receives.
+   */
+  const pending = (async (): Promise<HardwareMetrics> => {
+    try {
+      return (await callRpc('monitor.metrics.get', { serverId })) as HardwareMetrics;
+    } finally {
+      // No same-key caller can replace this entry while it is pending — that is what the map
+      // guarantees — so this is exactly the slot this request owns. Clearing in `finally` covers
+      // both success and failure; a rejected probe must not pin every later poll to it.
+      hardwareMetricsInFlight.delete(key);
+    }
+  })();
+  hardwareMetricsInFlight.set(key, pending);
+  return pending;
 }
 
 /** Fetch agent execution status snapshot from the Host. */
@@ -191,6 +226,45 @@ export function listenMonitorEvents(
     es.addEventListener('monitor-control', handler as EventListener);
     return () => {
       es.removeEventListener('monitor-control', handler as EventListener);
+      es.close();
+    };
+  } catch {
+    return () => {};
+  }
+}
+
+export interface SftpProgressEvent {
+  transferId: string;
+  kind: 'download' | 'upload';
+  loaded: number;
+  total: number;
+  percent: number;
+}
+
+/**
+ * Listen for `sftp-progress` SSE events pushed by the Host for a specific `transferId`.
+ */
+export function listenSftpProgress(
+  transferId: string,
+  onProgress: (progress: RpcProgressInfo) => void
+): () => void {
+  if (typeof EventSource === 'undefined' || !transferId) return () => {};
+  try {
+    const es = new EventSource(`${CHANNEL_PREFIX}/events`);
+    const handler = (event: MessageEvent) => {
+      try {
+        const data = JSON.parse(event.data) as Partial<SftpProgressEvent>;
+        if (data?.transferId === transferId && typeof data.loaded === 'number' && typeof data.total === 'number') {
+          const percent = typeof data.percent === 'number'
+            ? data.percent
+            : (data.total > 0 ? Math.min(100, Math.round((data.loaded / data.total) * 100)) : 0);
+          onProgress({ loaded: data.loaded, total: data.total, percent });
+        }
+      } catch {}
+    };
+    es.addEventListener('sftp-progress', handler as EventListener);
+    return () => {
+      es.removeEventListener('sftp-progress', handler as EventListener);
       es.close();
     };
   } catch {

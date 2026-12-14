@@ -54,9 +54,9 @@ Splitting it out also buys two things that would be lost inside the main package
 
 ## What it needs
 
-- `@at-series/dsh-at-terminal` `^0.3.3` (declared as a peer; it exports the SSH backend this bundle
+- `@at-series/dsh-at-terminal` `^1.0.0` (declared as a peer; it exports the SSH backend this bundle
   references by subpath, so the backend lives in one place instead of being copied here)
-- A DeepSeek Harness desktop build that composes `@deepseek-ai/dsh-terminal` — every 0.2.x does
+- A DeepSeek Harness desktop build that composes `@deepseek-ai/dsh-terminal` — every 0.2.x and 0.3.x release does
 - A configured server that either has **Allow background connections** enabled or already has a
   terminal tab open in the AT Terminal panel. An agent-opened persistent shell is a background
   connection too: it cannot be seen in the panel, so the same admission rule covers it, the

@@ -17,7 +17,7 @@ import { resolveTerminalStatusClass, type TerminalStatusState } from '../../../.
 import { primaryModifierLabel } from '../../../../../webview/terminal/platform';
 import type { TerminalSessionState } from '../frames';
 import { count, text, type ServerView, type Translate } from '../models';
-import { gaugeRegular } from '../icons';
+import { gaugeRegular, searchRegular } from '../icons';
 import type { TerminalEngine, TerminalEngineHooks, TerminalUiSettings } from '../xtermEngine';
 import { createTerminalEngine } from '../xtermEngine';
 import { h, navPanelId, navTabId, renderNav, type El, type PanelMode } from './shared';
@@ -98,10 +98,14 @@ export function TerminalView(props: TerminalViewProps): ReactElement {
       engineRef.current = null;
       props.onEngine(null);
     };
-    // `props.settings`/`props.hooks` are read at creation; identity churn must
-    // not rebuild the terminal, so only the version and encoding re-run this.
+    // `props.settings`/`props.hooks`/`encoding` are updated separately; identity churn must
+    // not tear down xterm/WebGL on mount when servers resolve from pending to ready.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settingsVersion, encoding]);
+  }, [settingsVersion]);
+
+  React.useEffect(() => {
+    engineRef.current?.setEncoding(encoding);
+  }, [encoding]);
 
   // Re-fit and refocus when the page becomes visible: a `display:none` container
   // has no metrics, so the fit that ran while hidden reported the fallback size.
@@ -140,49 +144,70 @@ export function TerminalView(props: TerminalViewProps): ReactElement {
       // exists only so this call site kept compiling while the panel ids were being wired up.
       // Relying on it would hide a real intent — this nav must not collide with the other two.
       renderNav(t, props.mode, props.onMode, 'terminal'),
-      h(
-        'select',
-        {
-          className: 'att-select',
-          value: props.selectedServerId,
-          /**
-           * Disabled while live, not only while the list is unusable.
-           *
-           * The selector changes which server the *next* connection opens, but the status bar,
-           * the tab chip and the PTY all describe the **current** one. Enabling it mid-session
-           * is what produced "the chip says B, the PTY is on A": the state was honest about the
-           * selection and the connection was honest about the PTY, and the user had no way to
-           * tell which of the two labels to believe. `setSessionTarget` refuses the same change
-           * from the model side; see its comment for why both exist.
-           */
-          disabled:
-            props.serversState.kind !== 'ok' || props.servers.length === 0 || live,
-          // A disabled control cannot show a tooltip reliably in every browser, but the wrapper
-          // keeps the reason reachable: `title` on the select still surfaces on hover in
-          // Chromium, and the status line below states the connection anyway.
-          title: live ? t('terminal.selectLocked') : undefined,
-          onChange: (event: { target?: { value?: unknown } }) => props.onSelect(text(event?.target?.value)),
-          'aria-label': t('terminal.select'),
-          'aria-describedby': live ? 'att-term-lock-hint' : undefined,
-          'data-at-terminal-action': 'term-select',
-          'data-at-terminal-locked': live ? 'true' : 'false'
-        },
-        h('option', { value: '' }, t('terminal.select')),
-        props.servers.map((server) =>
-          h(
-            'option',
-            { key: text(server.id), value: text(server.id) },
-            `${text(server.label)} (${text(server.username)}@${text(server.host)}:${count(server.port)})`
-          )
-        )
-      ),
-      // The reason a keyboard or screen-reader user cannot change the selector. Visually hidden
-      // rather than shown: the toolbar is already the tightest row in a narrow panel (UI2-07), and
-      // a permanent sentence explaining a disabled control would cost more than it says. Referenced
-      // by `aria-describedby` instead of being a second live region — the status line already
-      // announces the connection state, and two announcements for one change is noise.
       live
-        ? h('span', { id: 'att-term-lock-hint', className: 'att-sr-only' }, t('terminal.selectLocked'))
+        ? h(
+            'span',
+            {
+              className: 'att-terminal-conn-pill',
+              'data-state': termState.kind === 'connecting' ? 'connecting' : 'connected',
+              'data-at-terminal-connection': termState.kind,
+              title: chosen === undefined ? '' : `${text(chosen.username)}@${text(chosen.host)}:${count(chosen.port)}`
+            },
+            h('span', { className: 'att-terminal-conn-dot', 'aria-hidden': 'true' }),
+            h('span', null, t(`terminal.state.${termState.kind}`)),
+            chosen === undefined
+              ? null
+              : h(
+                  'span',
+                  { className: 'att-terminal-conn-target' },
+                  ` · ${text(chosen.username)}@${text(chosen.host)}:${count(chosen.port)}`
+                )
+          )
+        : h(
+            'select',
+            {
+              className: 'att-select',
+              value: props.selectedServerId,
+              disabled: props.serversState.kind !== 'ok' || props.servers.length === 0,
+              onChange: (event: { target?: { value?: unknown } }) => props.onSelect(text(event?.target?.value)),
+              'aria-label': t('terminal.select'),
+              'data-at-terminal-action': 'term-select',
+              'data-at-terminal-locked': 'false'
+            },
+            h('option', { value: '' }, t('terminal.select')),
+            props.servers.map((server) =>
+              h(
+                'option',
+                { key: text(server.id), value: text(server.id) },
+                `${text(server.label)} (${text(server.username)}@${text(server.host)}:${count(server.port)})`
+              )
+            )
+          ),
+      // Keep the `term-select` contract in the DOM while the compact pill is what the user
+      // sees: automation and the shortcut registry still find the control, but it is inert,
+      // hidden, and cannot present a truncated grey dropdown in the toolbar.
+      live
+        ? h(
+            'select',
+            {
+              className: 'att-select',
+              hidden: true,
+              'aria-hidden': 'true',
+              tabIndex: -1,
+              value: props.selectedServerId,
+              disabled: true,
+              'data-at-terminal-action': 'term-select',
+              'data-at-terminal-locked': 'true'
+            },
+            h('option', { value: '' }, t('terminal.select')),
+            props.servers.map((server) =>
+              h(
+                'option',
+                { key: text(server.id), value: text(server.id) },
+                `${text(server.label)} (${text(server.username)}@${text(server.host)}:${count(server.port)})`
+              )
+            )
+          )
         : null,
       live
         ? h(
@@ -207,6 +232,18 @@ export function TerminalView(props: TerminalViewProps): ReactElement {
             t('terminal.connect')
           ),
       h('div', { className: 'att-spacer' }),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'att-nav-btn att-icon-btn',
+          title: t('terminal.searchHint', { mod: primaryModifierLabel() }),
+          'aria-label': t('terminal.find'),
+          onClick: () => engineRef.current?.openSearch?.(),
+          'data-at-terminal-action': 'term-find'
+        },
+        searchRegular({ size: 16 })
+      ),
       props.onOpenMonitor
         ? h(
             'button',

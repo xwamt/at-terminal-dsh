@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DIRECTORY_TRANSFER_CONCURRENCY, SftpSession } from '../../src/sftp/SftpSession';
+import { DIRECTORY_TRANSFER_CONCURRENCY, SYMLINK_STAT_CONCURRENCY, SftpSession } from '../../src/sftp/SftpSession';
 import { SftpConflictError } from '../../src/sftp/SftpErrors';
 import type { ServerConfig } from '../../src/config/schema';
 
@@ -337,5 +337,46 @@ describe('SftpSession symlink listing', () => {
     expect(entries.find((entry) => entry.name === 'broken')?.targetType).toBeUndefined();
     expect(entries.find((entry) => entry.name === 'plain.txt')).toMatchObject({ type: 'file' });
     expect(entries.find((entry) => entry.name === 'plain.txt')?.targetType).toBeUndefined();
+  });
+
+  it('stats symlink targets 32 at a time instead of the four-file transfer limit', async () => {
+    const names = Array.from({ length: 40 }, (_item, index) => `link-${index}`);
+    const tree: Record<string, FakeRow[]> = { '/srv': names.map((name) => symlinkRow(name)) };
+    const pending: Array<() => void> = [];
+    let active = 0;
+    let peak = 0;
+    const stat = vi.fn((_path: string, callback: (error?: Error, stats?: unknown) => void) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      pending.push(() => {
+        active -= 1;
+        callback(undefined, { size: 1, mtime: 1, isDirectory: () => false });
+      });
+    });
+    const sftp = session({ readdir: readdirFromTree(tree), stat });
+
+    const result = sftp.listDirectory('/srv');
+    await waitUntil(() => stat.mock.calls.length >= SYMLINK_STAT_CONCURRENCY);
+
+    // Pinned so tuning one constant can never silently drag the other along: symlink
+    // stats are metadata-only and fan out to 32, file transfers stay at 4.
+    expect(SYMLINK_STAT_CONCURRENCY).toBe(32);
+    expect(DIRECTORY_TRANSFER_CONCURRENCY).toBe(4);
+    expect(stat).toHaveBeenCalledTimes(SYMLINK_STAT_CONCURRENCY);
+    expect(peak).toBe(SYMLINK_STAT_CONCURRENCY);
+
+    let completed = 0;
+    while (completed < names.length) {
+      await waitUntil(() => pending.length > 0);
+      pending.shift()!();
+      completed += 1;
+      await waitUntil(() => pending.length > 0 || completed === names.length);
+    }
+
+    const entries = await result;
+    expect(entries).toHaveLength(names.length);
+    expect(entries.every((entry) => entry.targetType === 'file')).toBe(true);
+    expect(stat).toHaveBeenCalledTimes(names.length);
+    expect(peak).toBe(SYMLINK_STAT_CONCURRENCY);
   });
 });

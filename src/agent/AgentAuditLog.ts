@@ -67,6 +67,12 @@ export type AgentAuditRecorder = Pick<AgentAuditLog, 'record'>;
  */
 const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024;
 
+function isEnoent(error: unknown): boolean {
+  return (
+    typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ENOENT'
+  );
+}
+
 export class AgentAuditLog {
   private readonly filePath: string;
   private readonly channel: AgentAuditChannel;
@@ -75,6 +81,14 @@ export class AgentAuditLog {
   private readonly maxFileBytes: number;
   /** Serializes appends so concurrent tool calls cannot interleave half-lines. */
   private tail: Promise<void> = Promise.resolve();
+  /**
+   * Steady-state writes only pay for `appendFile`: the directory is created once per
+   * process, and the file size is tracked in memory between rotations instead of being
+   * re-stat'ed for every audit row.
+   */
+  private dirEnsured = false;
+  /** Estimated byte size of the current audit file; `undefined` until the first stat. */
+  private estimatedBytes: number | undefined;
 
   constructor(options: AgentAuditLogOptions) {
     this.filePath = join(options.storageDir, AGENT_AUDIT_FILE_NAME);
@@ -93,16 +107,37 @@ export class AgentAuditLog {
     });
     this.channel.appendLine(line);
     this.tail = this.tail
-      .then(async () => {
-        await this.fs.mkdir(dirname(this.filePath), { recursive: true });
-        await this.rotateIfOversized();
-        await this.fs.appendFile(this.filePath, `${line}\n`, 'utf8');
-      })
+      .then(() => this.writeLine(`${line}\n`))
       .catch(() => undefined);
   }
 
+  private async writeLine(data: string): Promise<void> {
+    if (!this.dirEnsured) {
+      await this.fs.mkdir(dirname(this.filePath), { recursive: true });
+      this.dirEnsured = true;
+    }
+    await this.rotateIfOversized();
+    try {
+      await this.fs.appendFile(this.filePath, data, 'utf8');
+    } catch (error) {
+      if (!isEnoent(error)) throw error;
+      /**
+       * The directory (or a parent) disappeared after the initial mkdir — a cleaned-up
+       * temp profile, a deleted globalStorage folder. Rebuild it once and retry; a second
+       * failure is a real disk problem and the outer `.catch` keeps it from failing the
+       * tool call. The file is gone, so the size estimate restarts at zero too.
+       */
+      this.dirEnsured = false;
+      this.estimatedBytes = 0;
+      await this.fs.mkdir(dirname(this.filePath), { recursive: true });
+      this.dirEnsured = true;
+      await this.fs.appendFile(this.filePath, data, 'utf8');
+    }
+    this.estimatedBytes = (this.estimatedBytes ?? 0) + Buffer.byteLength(data, 'utf8');
+  }
+
   /**
-   * Move the current file aside when the next append would cross the bound.
+   * Move the current file aside before the next append once it has reached the bound.
    *
    * The check and the append run inside the same serialized tail, so two concurrent tool
    * calls cannot both decide to rotate (the second would rename the freshly written file).
@@ -114,9 +149,32 @@ export class AgentAuditLog {
     const measure = this.fs.stat;
     const move = this.fs.rename;
     if (measure === undefined || move === undefined) return;
-    const info = await measure.call(this.fs, this.filePath).catch(() => undefined);
-    if (info === undefined || info.size < this.maxFileBytes) return;
-    await move.call(this.fs, this.filePath, `${this.filePath}.1`).catch(() => undefined);
+
+    let info: { size: number } | undefined;
+    if (this.estimatedBytes === undefined) {
+      // First write: learn the on-disk size once (0 when the file does not exist yet).
+      info = await measure.call(this.fs, this.filePath).catch(() => undefined);
+      this.estimatedBytes = info?.size ?? 0;
+    }
+    if (this.estimatedBytes < this.maxFileBytes) return;
+
+    // Confirm against the real file before renaming: the in-memory estimate can drift if
+    // something truncated or removed the file between appends.
+    if (info === undefined) {
+      info = await measure.call(this.fs, this.filePath).catch(() => undefined);
+    }
+    if (info !== undefined && info.size < this.maxFileBytes) {
+      this.estimatedBytes = info.size;
+      return;
+    }
+    if (info === undefined) return;
+    try {
+      await move.call(this.fs, this.filePath, `${this.filePath}.1`);
+      this.estimatedBytes = 0;
+    } catch {
+      // Leave the estimate at/above the limit so the next record retries the rotation
+      // instead of letting a transient rename failure grow the file without bound.
+    }
   }
 
   /** Resolves once every entry recorded so far has been written to disk. */

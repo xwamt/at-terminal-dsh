@@ -15,19 +15,19 @@ export interface HardwareMetricsCollectorOptions {
   now?: () => number;
 }
 
-const METRICS_PROBE_SCRIPT = `sh -c '
+export const METRICS_PROBE_SCRIPT = `sh -c '
 echo "===UPTIME==="
 uptime 2>/dev/null || true
 echo "===STAT==="
-cat /proc/stat 2>/dev/null || true
+grep "^cpu" /proc/stat 2>/dev/null || true
 echo "===MEM==="
 cat /proc/meminfo 2>/dev/null || free -b 2>/dev/null || sysctl -n hw.memsize 2>/dev/null || true
 echo "===DISK==="
-df -k -P 2>/dev/null || true
+df_out=$(df -k -P -x tmpfs -x devtmpfs -x squashfs 2>/dev/null) && printf "%s\n" "$df_out" || df -k -P 2>/dev/null || true
 echo "===NET==="
 cat /proc/net/dev 2>/dev/null || netstat -ibn 2>/dev/null || true
 echo "===PS==="
-ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu 2>/dev/null || ps -eo pid,user,%cpu,%mem,comm -r 2>/dev/null | head -n 6 || true
+{ ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu 2>/dev/null || ps -eo pid,user,%cpu,%mem,comm -r 2>/dev/null; } | head -n 6 || true
 '`;
 
 interface CpuTicksSample {

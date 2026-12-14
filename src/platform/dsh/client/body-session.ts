@@ -20,7 +20,7 @@
 
 import React, { type ReactElement } from 'react';
 
-import { callRpc, postDiagnostic } from './channel';
+import { callRpc, listenSftpProgress, postDiagnostic } from './channel';
 import {
   BodyLocale,
   fileActionsFrom,
@@ -150,6 +150,17 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
     typeof props.openMonitorTab === 'function'
       ? (props.openMonitorTab as (options?: { serverId?: string; target?: 'hardware' | 'agent_execution' }) => boolean)
       : undefined;
+  const openFileTab =
+    typeof props.openFileTab === 'function'
+      ? (props.openFileTab as (input: {
+          sessionId: string;
+          hostTerminalId: string;
+          serverId: string;
+          serverLabel: string;
+          path: string;
+          mode: SftpFileMode;
+        }) => void)
+      : undefined;
 
   /**
    * The host's shared menu, when present. Same two-probe rule as the assets body: the service
@@ -277,6 +288,8 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
    */
   const [sftpRevision, setSftpRevision] = React.useState(0);
   const [sftpVisited, setSftpVisited] = React.useState(session.page === 'sftp');
+  /** Set when the user picks an ancestor in the breadcrumb; null follows the terminal's cwd. */
+  const [sftpBrowsePath, setSftpBrowsePath] = React.useState<string | null>(null);
   const [sftpBusy, setSftpBusy] = React.useState(false);
   const [sftpFailure, setSftpFailure] = React.useState<{ code: string; message: string } | null>(null);
   const [sftpExpanded, setSftpExpanded] = React.useState<string[]>(() => [
@@ -377,8 +390,12 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
   // tab B. `sftpRevision` rides along so a reconnect (which mints a new host terminalId) re-reads
   // the tree instead of keeping the dead session's listing.
   const sftpScope = React.useMemo(
-    () => ({ terminalId: session.hostTerminalId, revision: sftpRevision }),
-    [session.hostTerminalId, sftpRevision]
+    () => ({
+      terminalId: session.hostTerminalId,
+      revision: sftpRevision,
+      ...(sftpBrowsePath === null ? {} : { path: sftpBrowsePath })
+    }),
+    [session.hostTerminalId, sftpRevision, sftpBrowsePath]
   );
   const sftpState = useHostRead<unknown>('sftp.list', sftpRevision, sftpVisited, sftpScope);
   const sftpList = sftpState.kind === 'ok' ? sftpListing(sftpState.result) : null;
@@ -506,6 +523,18 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
   function openSftpFile(path: string, mode: SftpFileMode): void {
     setSftpSelected(path);
     setSftpFailure(null);
+    if (openFileTab !== undefined) {
+      const serverLabel = chosen === undefined ? session.serverId : (chosen.label === '' ? chosen.host : chosen.label);
+      openFileTab({
+        sessionId: key,
+        hostTerminalId: session.hostTerminalId,
+        serverId: session.serverId,
+        serverLabel,
+        path,
+        mode
+      });
+      return;
+    }
     // The identity is remembered here, not on read success: a read that fails is still the
     // file the user tried to open, and coming back should retry that file rather than a blank
     // tree.
@@ -615,10 +644,11 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
   function saveSftpFile(overwrite: boolean): void {
     const pane = sftpFile;
     if (pane === null || pane.kind !== 'ready') return;
+    const savedDraft = pane.draft;
     setSftpFile({ ...pane, save: { kind: 'pending' } });
     callRpc('sftp.writeFile', {
       path: pane.path,
-      text: pane.draft,
+      text: savedDraft,
       eol: pane.file.eol,
       expectedSize: pane.file.size,
       expectedModifiedAt: pane.file.modifiedAt,
@@ -635,8 +665,8 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
                 // The stat the *server* reported, not the size of the buffer: a CRLF file
                 // written back is larger than the LF-only text that produced it, and the
                 // next save must be checked against what is really there.
-                file: { ...current.file, text: current.draft, size: written.size, modifiedAt: written.modifiedAt },
-                dirty: false,
+                file: { ...current.file, text: savedDraft, size: written.size, modifiedAt: written.modifiedAt },
+                dirty: current.draft !== savedDraft,
                 save: { kind: 'saved', size: written.size }
               }
         );
@@ -677,7 +707,7 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
       bytes = new Uint8Array(binary.length);
       for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
     }
-    return new Blob([bytes as unknown as BlobPart], { type: 'application/octet-stream' });
+    return new Blob([bytes as unknown as BlobPart], { type: 'application/x-at-terminal-file' });
   }
 
   /**
@@ -706,7 +736,7 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
         {
           read: async () => base64Blob(base64),
           name,
-          mediaType: 'application/octet-stream'
+          mediaType: 'application/x-at-terminal-file'
         },
         'download'
       );
@@ -738,6 +768,7 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
   /** Ask the Host for a file's bytes and hand them to the browser. */
   function downloadSftpFile(path: string): void {
     const fileName = path.split('/').filter(Boolean).pop() || 'remote-file';
+    const transferId = `sftp-dl-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     setSftpDownloading(true);
     setSftpFailure(null);
     setSftpTransferProgress({
@@ -749,26 +780,26 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
       detail: t('sftp.downloading')
     });
 
+    const stopProgress = listenSftpProgress(transferId, ({ loaded, total, percent }) => {
+      const detail = total > 0
+        ? `${formatFileSize(loaded)} / ${formatFileSize(total)}`
+        : formatFileSize(loaded);
+      setSftpTransferProgress({
+        kind: 'download',
+        name: fileName,
+        loaded,
+        total,
+        percent,
+        detail
+      });
+    });
+
     callRpc(
       'sftp.download',
-      { path, terminalId: session.hostTerminalId },
-      {
-        onDownloadProgress: ({ loaded, total, percent }) => {
-          const detail = total > 0
-            ? `${formatFileSize(loaded)} / ${formatFileSize(total)}`
-            : formatFileSize(loaded);
-          setSftpTransferProgress({
-            kind: 'download',
-            name: fileName,
-            loaded,
-            total,
-            percent,
-            detail
-          });
-        }
-      }
+      { path, terminalId: session.hostTerminalId, transferId }
     ).then(
       async (result) => {
+        stopProgress();
         const payload = (result ?? {}) as { name?: unknown; base64?: unknown; size?: unknown };
         const name = typeof payload.name === 'string' && payload.name !== '' ? payload.name : fileName;
         const size = typeof payload.size === 'number' ? payload.size : 0;
@@ -811,6 +842,7 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
         }
       },
       (error: unknown) => {
+        stopProgress();
         setSftpTransferProgress(null);
         setSftpDownloading(false);
         setSftpFailure(asFailure(error));
@@ -853,26 +885,31 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
       } catch (error) {
         return `${file.name}: ${asFailure(error).message}`;
       }
-      const send = (overwrite: boolean): Promise<unknown> =>
-        callRpc(
-          'sftp.upload',
-          { path: target, base64, terminalId: session.hostTerminalId, overwrite },
-          {
-            onUploadProgress: ({ loaded, total, percent }) => {
-              const fileLoaded = Math.min(file.size, Math.round((loaded / total) * file.size));
-              const prefix = totalFiles > 1 ? `(${fileIndex + 1}/${totalFiles}) ` : '';
-              const detail = `${prefix}${formatFileSize(fileLoaded)} / ${formatFileSize(file.size)}`;
-              setSftpTransferProgress({
-                kind: 'upload',
-                name: file.name,
-                loaded: fileLoaded,
-                total: file.size,
-                percent,
-                detail
-              });
-            }
-          }
-        );
+      const send = async (overwrite: boolean): Promise<unknown> => {
+        const transferId = `sftp-ul-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const stopProgress = listenSftpProgress(transferId, ({ loaded, total, percent }) => {
+          const effectiveTotal = total > 0 ? total : file.size;
+          const fileLoaded = effectiveTotal > 0 ? Math.min(file.size, Math.round((loaded / effectiveTotal) * file.size)) : file.size;
+          const prefix = totalFiles > 1 ? `(${fileIndex + 1}/${totalFiles}) ` : '';
+          const detail = `${prefix}${formatFileSize(fileLoaded)} / ${formatFileSize(file.size)}`;
+          setSftpTransferProgress({
+            kind: 'upload',
+            name: file.name,
+            loaded: fileLoaded,
+            total: file.size,
+            percent,
+            detail
+          });
+        });
+        try {
+          return await callRpc(
+            'sftp.upload',
+            { path: target, base64, terminalId: session.hostTerminalId, overwrite, transferId }
+          );
+        } finally {
+          stopProgress();
+        }
+      };
       try {
         await send(false);
         return null;
@@ -922,10 +959,30 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
     })();
   }
 
+  /** Re-root the tree at one ancestor, without moving the server-side cwd. */
+  function navigateSftp(path: string): void {
+    setSftpFailure(null);
+    setSftpExpanded([]);
+    setSftpChildren({});
+    setSftpBrowsePath(path);
+    setSftpRevision((value) => value + 1);
+  }
+
   async function goUpSftp(): Promise<void> {
     setSftpBusy(true);
     setSftpFailure(null);
     try {
+      // While a breadcrumb has detached the view from the terminal's cwd, `sftp.goUp` would
+      // move the *server* directory — the wrong layer. Walk one level up in the browsing path.
+      if (sftpBrowsePath !== null) {
+        const current = sftpList?.path || sftpBrowsePath;
+        const parent = dirname(current);
+        setSftpExpanded([]);
+        setSftpChildren({});
+        setSftpBrowsePath(parent === current || parent === '' ? '/' : parent);
+        setSftpRevision((value) => value + 1);
+        return;
+      }
       await callRpc('sftp.goUp', { terminalId: session.hostTerminalId });
       setSftpExpanded([]);
       setSftpChildren({});
@@ -949,7 +1006,7 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
    * the session are not serializable and would outlive the listing they belong to.
    */
   function sftpTargetFor(row: SftpRow): MenuTarget {
-    const root = sftpList?.rootPath ?? '';
+    const root = sftpList === null ? '' : sftpList.path || sftpList.rootPath;
     if (row.kind === 'parent') {
       return {
         kind: SFTP_ENTRY_MENU_TARGET,
@@ -1291,7 +1348,7 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
 
   const children: unknown[] = [];
 
-  const uploadTarget = sftpList === null ? '' : sftpList.rootPath;
+  const uploadTarget = sftpList === null ? '' : sftpList.path || sftpList.rootPath;
   /**
    * U3: from 560px on, the tree stays beside the file instead of being replaced by it.
    * The threshold is on the **panel**, not the window; `sftpPanelWidth` is measured by
@@ -1312,7 +1369,7 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
     // The rows are computed here rather than in the view because the recursion lives in
     // `flattenSftpTree`, which is unit-tested without a DOM; the view only maps rows.
     rows: flattenSftpTree({
-      rootPath: sftpList === null ? '' : sftpList.rootPath,
+      rootPath: sftpList === null ? '' : sftpList.path || sftpList.rootPath,
       entries: sftpList === null ? [] : sftpList.entries,
       expanded: sftpExpanded,
       children: sftpChildren,
@@ -1328,6 +1385,7 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
     },
     onToggle: toggleSftpDirectory,
     onGoUp: () => void goUpSftp(),
+    onNavigate: navigateSftp,
     onRefresh: () => reloadSftp(true),
     selectedPath: sftpSelected,
     onSelect: setSftpSelected,
@@ -1350,7 +1408,7 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
     onRowContextMenu: (event, row) => {
       const listing = sftpList;
       if (listing === null || listing.kind !== 'active') return;
-      let targetDir = listing.rootPath;
+      let targetDir = listing.path || listing.rootPath;
       if (row.kind === 'entry') {
         const entry = row.entry as SftpEntryView;
         if (entry.type === 'directory') {
@@ -1373,7 +1431,7 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
       setSftpMenu({
         x: event.clientX,
         y: event.clientY,
-        targetDir: listing.rootPath
+        targetDir: listing.path || listing.rootPath
       });
     }
   });
@@ -1469,7 +1527,8 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
           );
         }
       } else {
-        const canGoUp = sftpList !== null && sftpList.rootPath !== '' && sftpList.rootPath !== '/';
+        const currentDir = sftpList === null ? '' : sftpList.path || sftpList.rootPath;
+        const canGoUp = currentDir !== '' && currentDir !== '/';
         menuItems.push(
           menuItem('new-file', t('sftp.newFile'), () => openNewFileDialog(sftpMenu.targetDir)),
           menuItem('upload', t('sftp.upload'), () => triggerUpload(sftpMenu.targetDir))
@@ -1615,6 +1674,8 @@ export function AtTerminalSessionBody(props: Record<string, unknown> = {}): Reac
         // this exact function (see the document listener above).
         onClose: closeSftpFile,
         onDownload: () => downloadSftpFile(sftpFile.path),
+        downloading: sftpDownloading,
+        downloadPercent: sftpTransferProgress?.kind === 'download' ? sftpTransferProgress.percent : undefined,
         // Wide layout: the tree node built above is rendered as the left column. Narrow:
         // `null`, so the file pane keeps the page to itself exactly as before U3.
         tree: sftpSplit ? sftpTreeElement : null,
