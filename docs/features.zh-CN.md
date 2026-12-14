@@ -63,7 +63,7 @@ DSH 版仍然包含基础版工作流：
 - 运维和部署脚本。
 - 需要 AI 辅助解释或重构的远程文件。
 
-## Agent 工具
+## MCP 和 Agent 工具
 
 AT Terminal for DSH 通过 DSH 的 `ctx.tools` 直接注册工具；凭据和主机信任保留在 DSH Host 进程内。
 

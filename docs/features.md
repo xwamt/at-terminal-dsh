@@ -65,7 +65,7 @@ This workflow is useful for:
 - Operations and deployment scripts.
 - Remote files that need AI-assisted explanation or refactoring.
 
-## Agent Tools
+## MCP And Agent Tools
 
 AT Terminal for DSH registers its tools directly through DSH's `ctx.tools`; credentials and host trust stay inside the DSH Host process.
 
